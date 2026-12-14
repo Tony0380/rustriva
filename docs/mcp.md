@@ -42,7 +42,7 @@ Point a trusted local client at `http://127.0.0.1:43819/mcp`. Send `Authorizatio
 | `browser_snapshot` | No arguments. Read the title, a bounded text sample and up to 60 controls with `index`, `role` and `name`. |
 | `browser_click`, `browser_fill` | Click by `index`. Fill with `index` and `text`. Take a fresh snapshot before **each** action. |
 
-Read `structuredContent` on success and check `isError` before using a result. For a form, navigate, wait for a snapshot with the expected title and field, fill it, then read a second snapshot. Confirm the submit action with the user before clicking. Verify the resulting page. An index can be reused for a different control in a later snapshot. Never cache indices or share them between agents.
+Read `structuredContent` on success and check `isError` before using a result. For a form, navigate, wait for a snapshot with the expected title and field, fill it, then read a second snapshot. Confirm the submit action with the user before clicking. Verify the resulting page. The server assigns fresh indices for each snapshot, even on the same document. Treat each number as an opaque, single-use reference. Invalid attempts consume the current snapshot. Never cache indices or share them between agents or processes.
 
 ## Scope and limits
 

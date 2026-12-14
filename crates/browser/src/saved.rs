@@ -9,20 +9,29 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const REGULAR: u128 = 1;
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const INVALID: &str = "Invalid or unsupported saved workspace data.";
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct Layout {
-    pub name: String,
-    pub selected: usize,
-    pub tabs: Vec<Option<String>>,
+pub struct SavedTab {
+    pub id: u32,
+    pub address: Option<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Layout {
+    pub id: u32,
+    pub name: String,
+    pub selected: usize,
+    pub tabs: Vec<SavedTab>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Book {
+    pub issued: u32,
     pub language: String,
     pub active: usize,
     pub layouts: Vec<Layout>,
@@ -31,12 +40,17 @@ pub struct Book {
 impl Default for Book {
     fn default() -> Self {
         Self {
+            issued: 2,
             language: "en".into(),
             active: 0,
             layouts: vec![Layout {
+                id: 1,
                 name: "Personal".into(),
                 selected: 0,
-                tabs: vec![None],
+                tabs: vec![SavedTab {
+                    id: 2,
+                    address: None,
+                }],
             }],
         }
     }
@@ -50,9 +64,12 @@ impl Book {
         {
             return Err(INVALID.into());
         }
+        let mut seen = std::collections::HashSet::new();
+        let mut fresh = |id| id > 0 && id <= self.issued && seen.insert(id);
         let mut remaining = 48;
         for layout in &self.layouts {
-            if layout.name.is_empty()
+            if !fresh(layout.id)
+                || layout.name.is_empty()
                 || layout.name.trim() != layout.name
                 || layout.name.chars().any(char::is_control)
                 || layout.name.chars().count() > 40
@@ -62,7 +79,11 @@ impl Book {
                 return Err(INVALID.into());
             }
             remaining -= layout.tabs.len();
-            for raw in layout.tabs.iter().flatten() {
+            for tab in &layout.tabs {
+                if !fresh(tab.id) {
+                    return Err(INVALID.into());
+                }
+                let Some(raw) = &tab.address else { continue };
                 if raw.len() > 4096 || WebAddress::parse(raw).is_none_or(|url| url.as_str() != raw)
                 {
                     return Err(INVALID.into());
@@ -79,6 +100,73 @@ struct Saved<T> {
     version: u8,
     intent: u128,
     book: T,
+}
+
+// Version one stored only positions. Preserve its exact order and assign the
+// IDs the previous runtime would have used. Upgrade only on an explicit Save.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyBook {
+    language: String,
+    active: usize,
+    layouts: Vec<LegacyLayout>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyLayout {
+    name: String,
+    selected: usize,
+    tabs: Vec<Option<String>>,
+}
+
+fn decode(bytes: &[u8]) -> Result<Saved<Book>, String> {
+    #[derive(Deserialize)]
+    struct Header {
+        version: u8,
+    }
+    let header: Header = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
+    match header.version {
+        VERSION => serde_json::from_slice(bytes).map_err(|_| INVALID.into()),
+        1 => {
+            let legacy: Saved<LegacyBook> = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
+            // The one MiB record bound also bounds the number of allocated IDs.
+            let mut issued = 0;
+            let mut issue = || {
+                issued += 1;
+                issued
+            };
+            let layouts = legacy
+                .book
+                .layouts
+                .into_iter()
+                .map(|layout| Layout {
+                    id: issue(),
+                    name: layout.name,
+                    selected: layout.selected,
+                    tabs: layout
+                        .tabs
+                        .into_iter()
+                        .map(|address| SavedTab {
+                            id: issue(),
+                            address,
+                        })
+                        .collect(),
+                })
+                .collect();
+            Ok(Saved {
+                version: VERSION,
+                intent: legacy.intent,
+                book: Book {
+                    issued,
+                    language: legacy.book.language,
+                    active: legacy.book.active,
+                    layouts,
+                },
+            })
+        }
+        _ => Err(INVALID.into()),
+    }
 }
 
 pub struct Profile {
@@ -98,11 +186,7 @@ impl Profile {
             if snapshot.payload.len() > 1024 * 1024 {
                 return Err(INVALID.into());
             }
-            let saved: Saved<Book> =
-                serde_json::from_slice(&snapshot.payload).map_err(|_| INVALID)?;
-            if saved.version != VERSION {
-                return Err(INVALID.into());
-            }
+            let saved = decode(&snapshot.payload)?;
             saved.book.validate()?;
             // Confirm the exact snapshot and revision against the local
             // receipt. No second copy of tab addresses goes in the ledger.
@@ -163,14 +247,33 @@ mod tests {
         let (mut profile, mut book) = Profile::open(dir.path()).unwrap();
         assert_eq!(book.language, "en");
         assert_eq!(book.layouts[0].name, "Personal");
-        assert_eq!(book.layouts[0].tabs, [None]);
+        assert_eq!(book.layouts[0].tabs.len(), 1);
+        assert!(book.layouts[0].tabs[0].address.is_none());
         let tab = Some("https://example.test/".to_owned());
-        book.layouts[0].tabs.push(tab.clone());
+        book.issued = 7;
+        book.layouts[0].tabs.push(SavedTab {
+            id: 3,
+            address: tab.clone(),
+        });
         book.layouts[0].selected = 1;
         book.layouts.push(Layout {
+            id: 4,
             name: "Studio".into(),
             selected: 2,
-            tabs: vec![tab.clone(), None, tab.clone()],
+            tabs: vec![
+                SavedTab {
+                    id: 5,
+                    address: tab.clone(),
+                },
+                SavedTab {
+                    id: 6,
+                    address: None,
+                },
+                SavedTab {
+                    id: 7,
+                    address: tab.clone(),
+                },
+            ],
         });
         book.language = "it".into();
         book.active = 1;
@@ -181,7 +284,14 @@ mod tests {
         assert_eq!(restored.active, 1);
         assert_eq!(restored.layouts[0].selected, 1);
         assert_eq!(restored.layouts[1].selected, 2);
-        assert_eq!(restored.layouts[1].tabs, [tab.clone(), None, tab]);
+        assert_eq!(
+            restored.layouts[1]
+                .tabs
+                .iter()
+                .map(|t| t.address.clone())
+                .collect::<Vec<_>>(),
+            [tab.clone(), None, tab]
+        );
     }
 
     #[test]
@@ -208,10 +318,11 @@ mod tests {
             "javascript:void(0)",
             &format!("{origin}{}", "a".repeat(4097 - origin.len())),
         ] {
-            book.layouts[0].tabs[0] = Some(address.into());
+            book.layouts[0].tabs[0].address = Some(address.into());
             assert_eq!(profile.save(&book).unwrap_err(), INVALID);
         }
-        book.layouts[0].tabs[0] = Some(format!("{origin}{}", "a".repeat(4096 - origin.len())));
+        book.layouts[0].tabs[0].address =
+            Some(format!("{origin}{}", "a".repeat(4096 - origin.len())));
         assert!(book.validate().is_ok());
         book.layouts[0].selected = 1;
         assert!(profile.save(&book).is_err());
@@ -219,16 +330,34 @@ mod tests {
         let (profile, restored) = Profile::open(dir.path()).unwrap();
         assert_eq!(profile.revision, 1);
         assert_eq!(restored.layouts[0].name, "Personal");
-        assert_eq!(restored.layouts[0].tabs, [None]);
+        assert_eq!(restored.layouts[0].tabs.len(), 1);
+        assert!(restored.layouts[0].tabs[0].address.is_none());
     }
 
     #[test]
     fn limits_apply_across_workspaces() {
         let mut book = Book::default();
-        book.layouts[0].tabs = vec![None; 3];
-        book.layouts.resize(16, book.layouts[0].clone());
+        book.layouts.clear();
+        book.issued = 65;
+        for i in 0..16 {
+            let id = i * 4 + 1;
+            book.layouts.push(Layout {
+                id,
+                name: "Group".into(),
+                selected: 0,
+                tabs: (1..=3)
+                    .map(|d| SavedTab {
+                        id: id + d,
+                        address: None,
+                    })
+                    .collect(),
+            });
+        }
         assert!(book.validate().is_ok());
-        book.layouts[15].tabs.push(None);
+        book.layouts[15].tabs.push(SavedTab {
+            id: 65,
+            address: None,
+        });
         assert!(book.validate().is_err());
         book.layouts[15].tabs.clear();
         assert!(book.validate().is_err());
@@ -254,7 +383,7 @@ mod tests {
             let mut data =
                 serde_json::json!({"version": VERSION, "intent": 1, "book": Book::default()});
             match fault {
-                "version" => data["version"] = 2.into(),
+                "version" => data["version"] = 3.into(),
                 "unexpected" => data["book"]["layouts"][0]["private"] = true.into(),
                 "selection" => data["book"]["active"] = 1.into(),
                 _ => {}
@@ -270,6 +399,49 @@ mod tests {
             let recovered = Store::open(dir.path(), REGULAR).unwrap();
             assert!(recovered.load(REGULAR).unwrap().payload == payload);
         }
+    }
+
+    #[test]
+    fn old_records_upgrade_only_on_save_and_keep_the_original_receipt() {
+        let dir = tempdir().unwrap();
+        let mut store = Store::open(dir.path(), REGULAR).unwrap();
+        let old = br#"{"version":1,"intent":77,"book":{"language":"it","active":0,"layouts":[{"name":"Sample","selected":1,"tabs":[null,"https://example.test/"]}]}}"#;
+        let digest = Sha256::digest(old);
+        store.commit(REGULAR, 77, 0, &digest, old).unwrap();
+        drop(store);
+        let (mut profile, book) = Profile::open(dir.path()).unwrap();
+        assert_eq!(profile.store.load(REGULAR).unwrap().payload, old);
+        assert_eq!(book.layouts[0].tabs[1].id, 3);
+        assert_eq!(book.layouts[0].selected, 1);
+        assert_eq!(book.language, "it");
+        profile.save(&book).unwrap();
+        assert_eq!(
+            profile.store.lookup(REGULAR, 77, 0, &digest).unwrap(),
+            Some(Receipt { revision: 1 })
+        );
+        drop(profile);
+        let (profile, book) = Profile::open(dir.path()).unwrap();
+        assert_eq!(profile.revision, 2);
+        assert_eq!(book.issued, 3);
+        assert_eq!(
+            book.layouts[0].tabs[1].address.as_deref(),
+            Some("https://example.test/")
+        );
+    }
+
+    #[test]
+    fn invalid_or_duplicate_object_ids_are_rejected() {
+        let mut b = Book::default();
+        for bad in [0, 1, 3] {
+            b.layouts[0].tabs[0].id = bad;
+            assert!(b.validate().is_err());
+        }
+        b.layouts[0].tabs[0].id = 2;
+        b.layouts[0].tabs.push(SavedTab {
+            id: 2,
+            address: None,
+        });
+        assert!(b.validate().is_err());
     }
 
     #[test]

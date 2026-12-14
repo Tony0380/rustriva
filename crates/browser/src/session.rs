@@ -1,5 +1,5 @@
-//! Runtime IDs are unique for a process. Saved order is independent of native handles.
-use crate::saved::{Book, Layout};
+//! Workspace and tab IDs survive explicit saves. Native handles and titles do not.
+use crate::saved::{Book, Layout, SavedTab};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -27,24 +27,19 @@ pub struct Session {
 impl Session {
     /// Restore a validated book without creating a WebView or navigating.
     pub fn from_book(book: Book) -> Self {
-        let mut next = 0;
-        let mut alloc = || {
-            next += 1;
-            next
-        };
         let spaces = book
             .layouts
             .into_iter()
             .map(|layout| Workspace {
-                id: alloc(),
+                id: layout.id,
                 name: layout.name,
                 selected: layout.selected,
                 tabs: layout
                     .tabs
                     .into_iter()
-                    .map(|address| Tab {
-                        id: alloc(),
-                        address,
+                    .map(|tab| Tab {
+                        id: tab.id,
+                        address: tab.address,
                         title: String::new(),
                     })
                     .collect(),
@@ -54,21 +49,30 @@ impl Session {
             language: book.language,
             current: book.active,
             spaces,
-            next,
+            next: book.issued,
         }
     }
 
     pub fn book(&self) -> Book {
         Book {
+            issued: self.next,
             language: self.language.clone(),
             active: self.current,
             layouts: self
                 .spaces
                 .iter()
                 .map(|space| Layout {
+                    id: space.id,
                     name: space.name.clone(),
                     selected: space.selected,
-                    tabs: space.tabs.iter().map(|tab| tab.address.clone()).collect(),
+                    tabs: space
+                        .tabs
+                        .iter()
+                        .map(|tab| SavedTab {
+                            id: tab.id,
+                            address: tab.address.clone(),
+                        })
+                        .collect(),
                 })
                 .collect(),
         }
@@ -115,6 +119,9 @@ impl Session {
         {
             return Err("Workspace limit or invalid name.".into());
         }
+        self.next
+            .checked_add(2)
+            .ok_or("Session ID limit reached.")?;
         let tab = self.blank()?;
         self.next = self
             .next
@@ -214,6 +221,26 @@ mod tests {
         assert_eq!(restored.space().selected, 0);
         assert_eq!(restored.space().tabs[1].address, addr);
         assert_ne!(restored.tab().id, restored.space().tabs[1].id);
+    }
+
+    #[test]
+    fn restore_keeps_gaps_and_never_reissues_a_closed_tab() {
+        let mut s = Session::from_book(Book::default());
+        let first = s.tab().id;
+        s.create("Study".into()).unwrap();
+        let space = s.space().id;
+        let tab = s.tab().id;
+        s.add().unwrap();
+        let closed = s.tab().id;
+        s.close(closed).unwrap();
+        let mut again = Session::from_book(s.book());
+        assert_eq!((again.space().id, again.tab().id), (space, tab));
+        assert_eq!(again.spaces[0].tabs[0].id, first);
+        again.add().unwrap();
+        assert!(again.tab().id > closed);
+        again.next = u32::MAX - 1;
+        assert!(again.create("Overflow".into()).is_err());
+        assert_eq!(again.next, u32::MAX - 1);
     }
 
     #[test]

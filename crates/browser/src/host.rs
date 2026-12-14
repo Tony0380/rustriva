@@ -1,6 +1,9 @@
 //! The UI thread owns every WebView. Only the local toolbar has an IPC handler.
+mod check;
+
 use crate::{
-    options::{Access, Options, address, origin},
+    engine::{Controller, Read},
+    options::{Access, Check, Options, address, origin},
     page,
     saved::{Book, Profile},
     session::Session,
@@ -35,8 +38,9 @@ type Reply = Sender<Result<Value, String>>;
 enum Message {
     Shell(String),
     Agent(Action, Reply, Instant),
-    Loaded(u32),
-    Title(u32, String),
+    Changed(u32),
+    Title(Read, String),
+    Document(Read, Option<String>, Value, Reply, Instant),
     Quit(Result<(), String>),
 }
 
@@ -49,8 +53,9 @@ struct Host {
     profile: Option<Profile>,
     access: Access,
     session: Session,
-    snapshot: Option<(u32, String)>,
+    controller: Controller,
     visible: Option<u32>,
+    disposable: bool,
 }
 
 fn regular_directory() -> Result<PathBuf, String> {
@@ -114,8 +119,8 @@ fn branding() -> Result<(Icon, String), String> {
 }
 
 pub fn run(options: Options) -> Result<(), String> {
-    let check = options.hidden && options.transport.is_none();
-    let scratch = (check || options.transport.is_some())
+    let check = options.check;
+    let scratch = (check.is_some() || options.transport.is_some())
         .then(|| tempfile::Builder::new().prefix("rustriva-agent-").tempdir())
         .transpose()
         .map_err(|_| "Cannot create isolated agent directory.")?;
@@ -123,13 +128,14 @@ pub fn run(options: Options) -> Result<(), String> {
         Some(temp) => temp.path().to_owned(),
         None => regular_directory()?,
     };
-    let result = desktop(options, &dir, check).and_then(|()| {
-        if check {
+    let result = desktop(options, &dir).and_then(|()| {
+        if matches!(check, Some(Check::Toolbar)) {
             let (_, book) = Profile::open(&dir)?;
             if book.active != 1
                 || book.layouts.len() != 2
                 || book.layouts[1].name != "Synthetic"
-                || book.layouts[1].tabs != [None, None]
+                || book.layouts[1].tabs.len() != 2
+                || book.layouts[1].tabs.iter().any(|tab| tab.address.is_some())
                 || book.layouts[1].selected != 1
                 || book.language != "it"
             {
@@ -152,7 +158,12 @@ pub fn run(options: Options) -> Result<(), String> {
     result
 }
 
-fn desktop(options: Options, dir: &std::path::Path, check: bool) -> Result<(), String> {
+fn desktop(options: Options, dir: &std::path::Path) -> Result<(), String> {
+    let check = options.check.is_some();
+    let mut probe = match options.check {
+        Some(Check::Engine(port)) => Some(check::Probe::new(port)),
+        _ => None,
+    };
     let agent = options.transport.is_some();
     std::fs::create_dir_all(dir).map_err(|_| "Cannot create application directory.")?;
     let (profile, book) = if agent {
@@ -201,8 +212,9 @@ fn desktop(options: Options, dir: &std::path::Path, check: bool) -> Result<(), S
         profile,
         access: options.access,
         session: Session::from_book(book),
-        snapshot: None,
+        controller: Controller::default(),
         visible: None,
+        disposable: agent || check,
     };
     if let Some(transport) = options.transport {
         let proxy = events.create_proxy();
@@ -222,11 +234,15 @@ fn desktop(options: Options, dir: &std::path::Path, check: bool) -> Result<(), S
     if check {
         let proxy = events.create_proxy();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(20));
-            let _ = proxy.send_event(Message::Quit(Err("Toolbar check timed out.".into())));
+            std::thread::sleep(Duration::from_secs(35));
+            let _ = proxy.send_event(Message::Quit(Err("Desktop check timed out.".into())));
         });
     }
-    let mut result = Ok(());
+    let mut result = if check {
+        Err("Desktop check closed early.".into())
+    } else {
+        Ok(())
+    };
     let mut next_read = Instant::now();
     events.run_return(|event, _, control| {
         if matches!(control, ControlFlow::ExitWithCode(_)) {
@@ -249,11 +265,22 @@ fn desktop(options: Options, dir: &std::path::Path, check: bool) -> Result<(), S
                 event: WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. },
                 ..
             } => host.layout(),
+            Event::UserEvent(event) if probe.is_some() => {
+                match probe.as_mut().unwrap().step(&mut host, dir, event) {
+                    Ok(false) => {}
+                    outcome => {
+                        result = outcome.map(|_| ());
+                        *control = ControlFlow::Exit;
+                        return;
+                    }
+                }
+            }
             Event::UserEvent(Message::Shell(raw)) if check && raw == "ready" => {
                 host.render();
                 let _ = host.toolbar.evaluate_script(include_str!("check-shell.js"));
             }
             Event::UserEvent(Message::Shell(raw)) if check && raw == "verified" => {
+                result = Ok(());
                 *control = ControlFlow::Exit;
                 return;
             }
@@ -297,6 +324,8 @@ impl Host {
             self.layout();
             if let Some(view) = self.views.get(&id) {
                 let _ = view.set_visible(true);
+                self.read_location(id);
+                self.refresh_title(id);
             } else {
                 let _ = self.toolbar.focus();
             }
@@ -344,6 +373,40 @@ impl Host {
         true
     }
 
+    // Wry events are hints, not commits. Read the current view instead of
+    // accepting a title or a location from a potentially retired document.
+    fn refresh_title(&mut self, id: u32) {
+        let Some(view) = self.views.get(&id) else {
+            return;
+        };
+        let read = self.controller.read_title(id);
+        let proxy = self.proxy.clone();
+        let _ = view.evaluate_script_with_callback("document.title.slice(0, 280)", move |raw| {
+            if let Ok(title) = serde_json::from_str::<String>(&raw) {
+                let text = title
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .take(140)
+                    .collect();
+                let _ = proxy.send_event(Message::Title(read.clone(), text));
+            }
+        });
+    }
+
+    fn set_title(&mut self, read: Read, title: String) -> bool {
+        let id = self.session.tab().id;
+        if !self.controller.accept_title(id, &read) {
+            return false;
+        }
+        if let Some(tab) = self.session.get_mut(id)
+            && tab.title != title
+        {
+            tab.title = title;
+            self.render();
+        }
+        true
+    }
+
     fn navigate(&mut self, raw: &str) -> Result<(), String> {
         let url = address(raw)
             .filter(|s| self.access.allows(s))
@@ -356,20 +419,15 @@ impl Host {
             let title = self.proxy.clone();
             let access = self.access.clone();
             let view = configure(WebViewBuilder::new_with_web_context(&mut self.context))
-                .with_incognito(self.profile.is_none())
+                .with_incognito(self.disposable)
                 .with_bounds(bounds(&self.window, true, false))
                 .with_visible(false)
                 .with_navigation_handler(move |s| access.allows(&s))
                 .with_on_page_load_handler(move |_, _| {
-                    let _ = load.send_event(Message::Loaded(id));
+                    let _ = load.send_event(Message::Changed(id));
                 })
-                .with_document_title_changed_handler(move |value| {
-                    let text = value
-                        .chars()
-                        .filter(|ch| !ch.is_control())
-                        .take(140)
-                        .collect();
-                    let _ = title.send_event(Message::Title(id, text));
+                .with_document_title_changed_handler(move |_| {
+                    let _ = title.send_event(Message::Changed(id));
                 })
                 .with_url(url)
                 .build_as_child(&self.window)
@@ -398,7 +456,7 @@ impl Host {
                     json!({"active":self.session.tab().id,"tabs":self.session.space().tabs}),
                 );
             }
-            _ => self.snapshot = None,
+            _ => self.controller.invalidate(),
         }
         match action {
             CreateWorkspace { name } => self.session.create(name)?,
@@ -428,7 +486,7 @@ impl Host {
         Ok(json!({"active":self.session.tab().id,"workspace":self.session.space().id}))
     }
 
-    fn document(&mut self, action: Action, reply: Reply) -> Result<(), String> {
+    fn document(&mut self, action: Action, reply: Reply, deadline: Instant) -> Result<(), String> {
         let id = self.session.tab().id;
         self.read_location(id);
         let view = self.views.get(&id).ok_or("Navigate to a page first.")?;
@@ -437,34 +495,37 @@ impl Host {
             return Err("This document is outside the authorized origins.".into());
         }
         let site = origin(&url).ok_or(FAILED)?;
-        let script = if matches!(action, Action::Snapshot) {
-            let mut bytes = [0u8; 16];
-            getrandom::fill(&mut bytes).map_err(|_| FAILED)?;
-            let nonce = format!("{:032x}", u128::from_be_bytes(bytes));
-            self.snapshot = Some((id, nonce.clone()));
-            page::snapshot(&site, &nonce)
-        } else {
-            let (_, nonce) = self
-                .snapshot
-                .take()
-                .filter(|(tab, _)| *tab == id)
-                .ok_or("Request a new page snapshot.")?;
-            match action {
-                Action::Click { index } => page::click(&site, &nonce, index),
-                Action::Fill { index, text } => page::fill(&site, &nonce, index, &text),
-                _ => return Err("Invalid document action.".into()),
+        let (script, nonce) = match action {
+            Action::Snapshot => {
+                let mut bytes = [0u8; 16];
+                getrandom::fill(&mut bytes).map_err(|_| FAILED)?;
+                let nonce = format!("{:032x}", u128::from_be_bytes(bytes));
+                (page::snapshot(&site, &nonce), Some(nonce))
             }
+            Action::Click { index } => {
+                let (nonce, local) = self.controller.consume(id, index)?;
+                (page::click(&site, &nonce, local), None)
+            }
+            Action::Fill { index, text } => {
+                let (nonce, local) = self.controller.consume(id, index)?;
+                (page::fill(&site, &nonce, local, &text), None)
+            }
+            _ => return Err("Invalid document action.".into()),
         };
+        let read = self.controller.read_document(id);
+        let proxy = self.proxy.clone();
         view.evaluate_script_with_callback(&script, move |raw| {
             let value = (raw.len() <= 131072)
                 .then(|| serde_json::from_str::<Value>(&raw).ok())
-                .flatten();
-            let result = value
-                .filter(|value| value.get("ok") == Some(&Value::Bool(true)))
-                .ok_or_else(|| {
-                    "Page changed or control unavailable. Request a fresh snapshot.".into()
-                });
-            let _ = reply.send(result);
+                .flatten()
+                .unwrap_or(Value::Null);
+            let _ = proxy.send_event(Message::Document(
+                read.clone(),
+                nonce.clone(),
+                value,
+                reply.clone(),
+                deadline,
+            ));
         })
         .map_err(|_| FAILED.to_owned())
     }
@@ -506,17 +567,24 @@ impl Host {
                     self.notice(if raw == "save" { "saveError" } else { "error" });
                 }
             }
-            Message::Title(id, title) => {
-                if let Some(tab) = self.session.get_mut(id) {
-                    tab.title = title;
+            Message::Changed(id) => {
+                if self.visible == Some(id) {
+                    self.read_location(id);
+                    self.refresh_title(id);
                     self.render();
                 }
             }
-            Message::Loaded(id) => {
-                // A completion can follow a usable snapshot. The document script also
-                // checks document identity and URL, even for same-URL reloads.
-                self.read_location(id);
-                self.render();
+            Message::Title(read, title) => {
+                self.set_title(read, title);
+            }
+            Message::Document(read, nonce, value, reply, deadline) => {
+                let result = if Instant::now() >= deadline {
+                    Err("Command expired.".into())
+                } else {
+                    self.controller
+                        .finish(self.session.tab().id, read, nonce, value)
+                };
+                let _ = reply.send(result);
             }
             Message::Agent(action, reply, deadline) => {
                 let result = if Instant::now() >= deadline {
@@ -525,7 +593,7 @@ impl Host {
                     action,
                     Action::Snapshot | Action::Click { .. } | Action::Fill { .. }
                 ) {
-                    match self.document(action, reply.clone()) {
+                    match self.document(action, reply.clone(), deadline) {
                         Ok(()) => return,
                         Err(e) => Err(e),
                     }

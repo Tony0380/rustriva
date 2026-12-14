@@ -3,7 +3,14 @@ use rustriva_mcp::Transport;
 use std::collections::BTreeSet;
 use url::Url;
 
+#[derive(Clone, Copy)]
+pub enum Check {
+    Toolbar,
+    Engine(u16),
+}
+
 pub struct Options {
+    pub check: Option<Check>,
     pub transport: Option<Transport>,
     pub hidden: bool,
     pub access: Access,
@@ -42,6 +49,28 @@ impl Access {
 
 impl Options {
     pub fn parse(args: Vec<String>) -> Result<Self, String> {
+        let check = match args.as_slice() {
+            [flag] if flag == "--check-shell" => Some(Check::Toolbar),
+            [flag, port] if flag == "--check-engine" => Some(Check::Engine(
+                port.parse::<u16>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or("Expected a nonzero fixture port.")?,
+            )),
+            _ => None,
+        };
+        if let Some(check) = check {
+            let mut sites = BTreeSet::new();
+            if let Check::Engine(port) = check {
+                sites.insert(format!("http://127.0.0.1:{port}"));
+            }
+            return Ok(Self {
+                check: Some(check),
+                transport: None,
+                hidden: true,
+                access: Access::Agent(sites),
+            });
+        }
         let mut args = args.into_iter();
         let mut transport = None;
         let mut hidden = false;
@@ -79,6 +108,7 @@ impl Options {
             Access::Regular
         };
         Ok(Self {
+            check: None,
             transport,
             hidden,
             access,
@@ -113,6 +143,22 @@ mod tests {
             "--mcp --allow-origin https://example.org/path",
             "--mcp --allow-origin https://a:b@example.org",
             "--mcp --allow-origin *",
+        ] {
+            assert!(parse(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn native_checks_accept_only_a_loopback_fixture_and_no_transport() {
+        let options = parse("--check-engine 8123").unwrap();
+        assert!(options.hidden && options.transport.is_none());
+        assert!(options.access.allows("http://127.0.0.1:8123/duplicate"));
+        assert!(!options.access.allows("https://example.org/"));
+        for bad in [
+            "--check-engine 0",
+            "--check-engine https://example.org",
+            "--check-engine 80 --mcp",
+            "--check-shell --mcp",
         ] {
             assert!(parse(bad).is_err());
         }

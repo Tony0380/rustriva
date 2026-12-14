@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #![cfg_attr(all(test, not(any(windows, target_os = "macos"))), allow(dead_code))]
 
+#[cfg(any(windows, target_os = "macos", test))]
+mod engine;
 #[cfg(any(windows, target_os = "macos"))]
 mod host;
 #[cfg(any(windows, target_os = "macos", test))]
@@ -17,19 +19,11 @@ fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["--help"] || args == ["-h"] {
         println!(
-            "Rustriva\n\nUsage: rustriva --check-shell\n       rustriva [--mcp | --mcp-http PORT] [--allow-origin ORIGIN ...] [--hidden]\n\nMCP uses a disposable browser session. List each permitted HTTP(S) origin explicitly.\nHTTP mode binds to loopback and requires RUSTRIVA_MCP_TOKEN. --hidden is for agent tests."
+            "Rustriva\n\nUsage: rustriva --check-shell\n       rustriva --check-engine PORT\n       rustriva [--mcp | --mcp-http PORT] [--allow-origin ORIGIN ...] [--hidden]\n\nMCP uses a disposable browser session. List each permitted HTTP(S) origin explicitly.\nHTTP mode binds to loopback and requires RUSTRIVA_MCP_TOKEN. --hidden is for agent tests."
         );
         return std::process::ExitCode::SUCCESS;
     }
-    let outcome = if args == ["--check-shell"] {
-        host::run(options::Options {
-            transport: None,
-            hidden: true,
-            access: options::Access::Regular,
-        })
-    } else {
-        options::Options::parse(args).and_then(host::run)
-    };
+    let outcome = options::Options::parse(args).and_then(host::run);
     match outcome {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(message) => {

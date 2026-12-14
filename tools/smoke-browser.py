@@ -8,6 +8,7 @@ import itertools
 import json
 from pathlib import Path
 import sys
+import subprocess
 import threading
 from urllib.parse import parse_qs, urlsplit
 
@@ -34,13 +35,17 @@ def require(condition, message):
 
 class Fixture(BaseHTTPRequestHandler):
     versions = itertools.count(1)
+    duplicates = 0
 
     def log_message(self, *_):
         pass
 
     def do_GET(self):
         url = urlsplit(self.path)
-        if url.path in ("/form", "/other"):
+        if url.path == "/duplicate":
+            type(self).duplicates += 1
+            title, body = f"Instance {type(self).duplicates}", "<p>Disposable instance</p>"
+        elif url.path in ("/form", "/other"):
             title = "Sample form" if url.path == "/form" else "Other form"
             body = f"<p>Request {next(self.versions)}</p>{FORM}"
         elif url.path == "/result" and parse_qs(url.query) == {"sample": [VALUE]}:
@@ -181,6 +186,14 @@ async def exercise_page(client, origin):
     await client.call("navigate", url=origin + "/other")
     await client.denied("click", index=stale)
     other = await client.page("Other form", "Request ")
+    # A new snapshot at identical control positions must not reauthorize a stale index.
+    await client.denied("click", index=stale)
+    other = await client.page("Other form", "Request ")
+    old_input = control(other, "Sample", "textbox")
+    current = await client.page("Other form", "Request ")
+    require(old_input != control(current, "Sample", "textbox"), "Control index was reused")
+    await client.denied("fill", index=old_input, text="stale")
+    other = await client.page("Other form", "Request ")
     await client.call("fill", index=control(other, "Sample", "textbox"), text=VALUE)
     other = await client.page("Other form", "Request ")
     require(VALUE not in other["text"], "Snapshot exposed the input value")
@@ -207,6 +220,9 @@ async def smoke(executable, origin):
         await client.call("select_tab", id=new)
         await exercise_page(client, origin)
 
+        await client.call("navigate", url=origin + "/form")
+        before_switch = await client.page("Sample form", "Request ")
+        stale_input = control(before_switch, "Sample", "textbox")
         await client.call("create_workspace", name=WORKSPACE)
         _, created = await client.inventory("workspaces")
         added = created.keys() - workspaces.keys()
@@ -220,7 +236,13 @@ async def smoke(executable, origin):
         await client.denied("select_tab", id=new)
         await client.denied("close_tab", id=new)
         require((await client.inventory("tabs"))[0] == selected, "Foreign operation changed selection")
+        await client.call("navigate", url=origin + "/form")
+        duplicate = await client.page("Sample form", "Request ")
+        require(duplicate["text"] != before_switch["text"], "Duplicate tab shared a document")
         await client.call("select_workspace", id=home)
+        current = await client.page("Sample form", "Request ")
+        require(current["text"] == before_switch["text"], "Switch reloaded the original page")
+        await client.denied("fill", index=stale_input, text="stale")
         active, restored = await client.inventory("tabs")
         require(active == new and restored.keys() == opened.keys(), "Tab restoration failed")
         await client.call("close_tab", id=new)
@@ -243,7 +265,16 @@ def main():
         thread.start()
         try:
             origin = f"http://127.0.0.1:{server.server_port}"
-            asyncio.run(asyncio.wait_for(smoke(args.executable.resolve(), origin), 120))
+            executable = args.executable.resolve()
+            check = subprocess.run(
+                [str(executable), "--check-engine", str(server.server_port)], timeout=50,
+                stdin=subprocess.DEVNULL, capture_output=True,
+            )
+            require(check.returncode == 0 and b"PASS: two live views" in check.stdout,
+                    f"Native workspace check failed with exit {check.returncode}")
+            require(Fixture.duplicates == 2, "Unexpected navigation during restore")
+            print("PASS: duplicate documents, delayed callback, ordered IDs and lazy restore")
+            asyncio.run(asyncio.wait_for(smoke(executable, origin), 120))
         finally:
             server.shutdown()
             thread.join(timeout=3)
@@ -253,7 +284,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except asyncio.TimeoutError:
+    except (asyncio.TimeoutError, subprocess.TimeoutExpired):
         sys.exit("FAIL: browser smoke test timed out")
     except Rejected as error:
         sys.exit(f"FAIL: browser rejected {error}")

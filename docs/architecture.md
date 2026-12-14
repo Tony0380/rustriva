@@ -64,9 +64,11 @@ Regular mode keeps one development profile under `%LOCALAPPDATA%\Rustriva\Develo
 
 **The engine** owns live pages, HTTP sessions, cookies, site storage, processes, isolation, certificates, and permission prompts. Give each profile its own browser context. Never open Edge's live profile directory.
 
-**Rustriva** owns workspace identity and the desired tab arrangement. The prototype uses process-local IDs. Persistent IDs must survive restarts and remain independent of names, URLs, and temporary Chromium IDs.
+**Rustriva** owns workspace identity and the desired tab arrangement. [Layout format v2](../crates/browser/src/saved.rs) persists the workspace and tab IDs of an explicit save and the highest number issued. IDs belong to one profile. Duplicate URLs and names remain distinct. Closing the highest numbered tab does not release its ID for reuse after saving. Native views, titles, agent control indices and callbacks are excluded from the record.
 
-**The bridge** carries profile, window, workspace, tab, generation, and operation IDs with commands and events. Discard delayed responses after a switch. Checking only the current workspace ID misses a switch from A to B and back to A. The [core contracts](../crates/core/tests/contracts.rs) exercise generations and stale receipts. The development window still uses session-local IDs and has yet to adopt the full multi-window protocol.
+The reader verifies the stored revision and receipt. It maps v1 positions to the original runtime order in memory and writes v2 only on an explicit save. Older development builds cannot read the upgraded profile. The [core reducer](../crates/core/src/reducer.rs) validates multi-window candidates separately. The desktop currently keeps one layout per workspace.
+
+**The bridge** carries profile, window, workspace, tab, generation, and operation IDs with commands and events. Discard delayed responses after a switch. Checking only the current workspace ID misses a switch from A to B and back to A. The [core contracts](../crates/core/tests/contracts.rs) exercise generations and stale receipts. The [desktop controller](../crates/browser/src/engine.rs) treats native notifications as hints. The UI thread reads the selected view and accepts only the latest title and document operations for that activation. Switching away and back invalidates both reads. Full multi-window reconciliation, close vetoes and loss recovery remain open.
 
 **Recovery** keeps a reference to the native session and a verifiable layout. Assign a single owner for reopening tabs so native session recovery and Rustriva cannot both open the same page.
 
