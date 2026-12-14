@@ -1,5 +1,6 @@
 //! The UI thread owns every WebView. Only the local toolbar has an IPC handler.
 mod check;
+mod worker;
 
 use crate::{
     engine::{Controller, Read},
@@ -43,7 +44,7 @@ enum Message {
     Changed(u32),
     Title(Read, String),
     Document(Read, Option<String>, Value, Reply, Instant),
-    PreviewReady(import::Outcome),
+    ImportResult(Value),
     Quit(Result<(), String>),
 }
 
@@ -59,7 +60,10 @@ struct Host {
     controller: Controller,
     visible: Option<u32>,
     disposable: bool,
-    preview_pending: bool,
+    imports: Option<worker::Worker>,
+    import_path: PathBuf,
+    import_fixture: Option<u16>,
+    import_dialog: bool,
 }
 
 fn regular_directory() -> Result<PathBuf, String> {
@@ -183,6 +187,10 @@ fn desktop(options: Options, dir: &std::path::Path) -> Result<(), String> {
         Some(Check::Engine(port)) => Some(check::Probe::new(port)),
         _ => None,
     };
+    let import_fixture = match options.check {
+        Some(Check::Import(port)) => Some(port),
+        _ => None,
+    };
     let agent = options.transport.is_some();
     std::fs::create_dir_all(dir).map_err(|_| "Cannot create application directory.")?;
     let (profile, book) = if agent {
@@ -234,7 +242,10 @@ fn desktop(options: Options, dir: &std::path::Path) -> Result<(), String> {
         controller: Controller::default(),
         visible: None,
         disposable: agent || check,
-        preview_pending: false,
+        imports: None,
+        import_path: dir.join("Imports"),
+        import_fixture,
+        import_dialog: false,
     };
     if options.exit_on_stdin_close {
         let stop = events.create_proxy();
@@ -306,9 +317,37 @@ fn desktop(options: Options, dir: &std::path::Path) -> Result<(), String> {
             }
             Event::UserEvent(Message::Shell(raw)) if check && raw == "ready" => {
                 host.render();
-                let _ = host.toolbar.evaluate_script(include_str!("check-shell.js"));
+                let script = if import_fixture.is_some() {
+                    include_str!("check-import.js")
+                } else {
+                    include_str!("check-shell.js")
+                };
+                let _ = host.toolbar.evaluate_script(script);
             }
-            Event::UserEvent(Message::Shell(raw)) if check && raw == "verified" => {
+            Event::UserEvent(Message::Shell(raw))
+                if import_fixture.is_some() && (raw == "import-ok" || raw == "import-failed") =>
+            {
+                result = if raw == "import-ok"
+                    && host.views.is_empty()
+                    && !host.import_dialog
+                    && host.session.book() == Book::default()
+                {
+                    host.imports
+                        .as_mut()
+                        .filter(|w| !w.busy)
+                        .ok_or_else(|| FAILED.to_owned())
+                        .and_then(worker::Worker::finish)
+                        .and_then(|measurements| measurements.verify(&host.import_path))
+                        .map(|report| println!("PASS: import {report}"))
+                } else {
+                    Err("The desktop import check failed.".into())
+                };
+                *control = ControlFlow::Exit;
+                return;
+            }
+            Event::UserEvent(Message::Shell(raw))
+                if matches!(options.check, Some(Check::Toolbar)) && raw == "verified" =>
+            {
                 result = Ok(());
                 *control = ControlFlow::Exit;
                 return;
@@ -334,9 +373,11 @@ fn desktop(options: Options, dir: &std::path::Path) -> Result<(), String> {
 
 impl Host {
     fn layout(&self) {
-        let _ = self
-            .toolbar
-            .set_bounds(bounds(&self.window, false, self.visible.is_none()));
+        let _ = self.toolbar.set_bounds(bounds(
+            &self.window,
+            false,
+            self.import_dialog || self.visible.is_none(),
+        ));
         if let Some(view) = self.visible.and_then(|id| self.views.get(&id)) {
             let _ = view.set_bounds(bounds(&self.window, true, false));
         }
@@ -352,7 +393,7 @@ impl Host {
             self.visible = next;
             self.layout();
             if let Some(view) = self.views.get(&id) {
-                let _ = view.set_visible(true);
+                let _ = view.set_visible(!self.import_dialog);
                 self.read_location(id);
                 self.refresh_title(id);
             } else {
@@ -452,7 +493,7 @@ impl Host {
             let load = self.proxy.clone();
             let title = self.proxy.clone();
             let access = self.access.clone();
-            let view = configure(WebViewBuilder::new_with_web_context(&mut self.context))
+            let builder = configure(WebViewBuilder::new_with_web_context(&mut self.context))
                 .with_incognito(self.disposable)
                 .with_bounds(bounds(&self.window, true, false))
                 .with_visible(false)
@@ -462,10 +503,21 @@ impl Host {
                 })
                 .with_document_title_changed_handler(move |_| {
                     let _ = title.send_event(Message::Changed(id));
-                })
-                .with_url(url)
-                .build_as_child(&self.window)
-                .map_err(|_| FAILED)?;
+                });
+            // Install WebView2 request interception before the first MCP
+            // navigation. Other views keep their existing initial navigation.
+            let filter = cfg!(windows) && self.profile.is_none();
+            let builder = if filter {
+                builder
+            } else {
+                builder.with_url(&url)
+            };
+            let view = builder.build_as_child(&self.window).map_err(|_| FAILED)?;
+            #[cfg(windows)]
+            if filter {
+                crate::network::install(&view, &self.access)?;
+                view.load_url(&url).map_err(|_| FAILED)?;
+            }
             self.views.insert(id, view);
         }
         Ok(())
@@ -564,7 +616,65 @@ impl Host {
         .map_err(|_| FAILED.to_owned())
     }
 
+    fn import(&mut self, request: import::Request) -> Result<(), String> {
+        if self.profile.is_none() || (self.disposable && self.import_fixture.is_none()) {
+            return Err(FAILED.into());
+        }
+        let job = match request {
+            import::Request::PreviewImport {} => match self.import_fixture {
+                Some(port) => import::Job::Fixture(port),
+                None => match import::choose(&self.window, &self.session.language) {
+                    Some(paths) => import::Job::Files(paths),
+                    None => import::Job::Request(import::Request::CancelImport {}),
+                },
+            },
+            other => import::Job::Request(other),
+        };
+        if self.imports.is_none() {
+            self.imports = Some(worker::Worker::start(
+                self.import_path.clone(),
+                self.proxy.clone(),
+            )?);
+        }
+        self.imports.as_mut().ok_or(FAILED)?.send(job)
+    }
+
+    fn import_result(&mut self, view: Value) {
+        if let Some(worker) = &mut self.imports {
+            worker.busy = false;
+        }
+        self.import_dialog = !view.is_null();
+        if let Some(tab) = self.visible.and_then(|id| self.views.get(&id)) {
+            let _ = tab.set_visible(!self.import_dialog);
+        }
+        self.layout();
+        let _ = self.toolbar.focus();
+        let _ = self
+            .toolbar
+            .evaluate_script(&format!("window.renderImport({view})"));
+    }
+
     fn shell(&mut self, raw: &str) -> Result<(), String> {
+        if raw.starts_with('{')
+            && let Ok(request) = serde_json::from_str::<import::Request>(raw)
+        {
+            if self.imports.as_ref().is_some_and(|worker| worker.busy) {
+                return Ok(());
+            }
+            let cancel = matches!(request, import::Request::CancelImport {});
+            if self.import(request).is_err() && self.profile.is_some() {
+                self.imports = None;
+                self.import_result(if cancel {
+                    Value::Null
+                } else {
+                    json!({"kind":"error","error":"uncertain"})
+                });
+            }
+            return Ok(());
+        }
+        if self.import_dialog {
+            return Err(FAILED.into());
+        }
         match raw {
             "ready" => self.render(),
             "language" => {
@@ -594,21 +704,6 @@ impl Host {
                         self.views.remove(&id);
                     }
                     self.render();
-                } else if import::requested(raw) {
-                    if self.disposable || self.preview_pending {
-                        return Err(FAILED.into());
-                    }
-                    if let Some(paths) = import::choose(&self.window, &self.session.language) {
-                        let proxy = self.proxy.clone();
-                        std::thread::Builder::new()
-                            .name("import-preview".into())
-                            .spawn(move || {
-                                let result = import::read(&paths);
-                                let _ = proxy.send_event(Message::PreviewReady(result));
-                            })
-                            .map_err(|_| FAILED)?;
-                        self.preview_pending = true;
-                    }
                 } else {
                     let action = serde_json::from_str::<Action>(raw).map_err(|_| FAILED)?;
                     self.action(action)?;
@@ -620,10 +715,7 @@ impl Host {
 
     fn handle(&mut self, event: Message) {
         match event {
-            Message::PreviewReady(result) => {
-                self.preview_pending = false;
-                import::show(&self.window, &self.session.language, result);
-            }
+            Message::ImportResult(view) => self.import_result(view),
             Message::Shell(raw) => {
                 if self.shell(&raw).is_err() {
                     self.notice(if raw == "save" { "saveError" } else { "error" });

@@ -1,0 +1,79 @@
+//! Request interception for disposable WebView2 content views only.
+#![cfg(windows)]
+
+use webview2_com::{
+    CoTaskMemPWSTR,
+    Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+        ICoreWebView2_22, ICoreWebView2WebResourceRequestedEventArgs,
+    },
+    WebResourceRequestedEventHandler,
+};
+use windows::{
+    Win32::Foundation::E_UNEXPECTED,
+    core::{Interface, PWSTR, Result, w},
+};
+use wry::{WebView, WebViewExtWindows};
+
+/// Install once on a new, blank content view on Wry's UI thread. Discard the
+/// view on error. The predicate must be synchronous and must not call WebView2.
+#[allow(unsafe_code)]
+pub fn install(view: &WebView, allows: impl Fn(&str) -> bool + 'static) -> Result<()> {
+    let controller = view.controller();
+    // SAFETY: Wry owns this live controller and its environment on the UI
+    // apartment. The filter and response use static NUL-terminated strings.
+    // There is no body stream to retain or reset between blocked requests.
+    let webview = unsafe { controller.CoreWebView2()? }.cast::<ICoreWebView2_22>()?;
+    let denied = unsafe {
+        view.environment().CreateWebResourceResponse(
+            None,
+            403,
+            w!("Forbidden"),
+            w!("Cache-Control: no-store\r\nContent-Length: 0\r\n"),
+        )?
+    };
+    let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+        // SAFETY: WebView2 delivers owned references on the same UI apartment.
+        // Use the event arguments only during this callback. Do not rely on an
+        // HRESULT alone to cancel traffic if a local response cannot be set.
+        if let Some(args) = args {
+            if request_uri(&args).is_some_and(|uri| allows(&uri)) {
+                return Ok(());
+            }
+            if unsafe { args.SetResponse(&denied) }.is_ok() {
+                return Ok(());
+            }
+        }
+        unsafe { controller.Close()? };
+        Err(E_UNEXPECTED.into())
+    }));
+
+    // SAFETY: the token out-parameter is writable for the duration of the call.
+    // WebView2 retains the handler. Wry explicitly closes the controller on
+    // drop, releasing the subscription and its captured COM references.
+    let mut token = 0;
+    unsafe {
+        webview.add_WebResourceRequested(&handler, &mut token)?;
+        webview.AddWebResourceRequestedFilterWithRequestSourceKinds(
+            w!("*"),
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+            COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+        )
+    }
+}
+
+#[allow(unsafe_code)]
+fn request_uri(args: &ICoreWebView2WebResourceRequestedEventArgs) -> Option<String> {
+    let mut uri = PWSTR::null();
+    // SAFETY: get_Uri writes a NUL-terminated COM allocation to our local
+    // out-parameter. Keep the owner alive through decoding and free it once,
+    // including on invalid UTF-16. Any missing or unreadable URI is denied.
+    unsafe {
+        args.Request().ok()?.Uri(&mut uri).ok()?;
+        if uri.is_null() {
+            return None;
+        }
+        let owned = CoTaskMemPWSTR::from(uri);
+        owned.as_ref().as_pcwstr().to_string().ok()
+    }
+}

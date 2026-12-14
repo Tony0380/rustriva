@@ -1,5 +1,6 @@
-//! Offline Microsoft identity checks. No provider, network or credential access.
+//! Local import consent and offline identity checks. No network or credential access.
 
+pub mod local;
 pub mod provisioning;
 pub mod synthetic;
 

@@ -56,9 +56,12 @@ Favorites HTML or session JSON ── read-only inspector ── coverage and co
 | [Store](../crates/store/src/lib.rs) | Commits explicit saves with one profile writer, a revision and a replay receipt. |
 | [MCP](mcp.md) | Dispatches opt-in agent commands over stdio or authenticated loopback HTTP. Agent mode uses a temporary context with no layout database. |
 | [Import](../crates/edge-import/src/lib.rs) and [inspector](../crates/inspect/src/main.rs) | Read specified inputs offline. The library tracks original occurrences and unavailable categories. The CLI reports counts. |
+| Transfer | Maps explicit inputs to ordered items. A [desktop worker](../crates/browser/src/host/worker.rs) serializes reviews and commits to an independent SQLite ledger. The toolbar receives counts, opaque handles and status codes. |
 | Identity and trust | Test capability, cancellation, diagnostics and build routing contracts with synthetic inputs. Live account and policy services remain future integrations. |
 
 Regular mode keeps one development profile under `%LOCALAPPDATA%\Rustriva\Preview-0.2` or `~/Library/Application Support/Rustriva/Preview-0.2`. The engine manages website data independently of layout saves. **Save** records full addresses, including query strings, without application-level encryption. Reopening restores placeholders until the user submits an address. The preview supports 16 workspaces and 128 logical tabs with up to 48 loaded views. Page history and form contents stay out of the layout. Windows uses a dedicated WebView2 directory. On macOS 14 and later the regular preview uses a separate WebKit data store identifier. Disposable checks and agent views use incognito storage.
+
+Version 0.3 reuses this 0.2 profile. Only confirmed imports write item data under its separate `Imports` directory. History can initialize an empty ledger. A local review binds consent to this regular profile and policy. Imported layouts have no live views. Application-level encryption is absent. Agent sessions cannot request these operations.
 
 ### State ownership
 

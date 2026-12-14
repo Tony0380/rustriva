@@ -1,6 +1,6 @@
-//! Read-only summary of explicitly supplied exports. No title, path or URL
-//! survives in the return value, including its Debug representation.
-use crate::{Exclusions, ImportError, MAX_BYTES, inventory::read_with_budget};
+//! Read-only parsing of explicitly supplied exports. The content-free
+//! summary and the private inventory share the same validation budget.
+use crate::{Exclusions, ImportError, Inventory, MAX_BYTES, inventory::read_with_budget};
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use std::fmt;
 
@@ -28,6 +28,15 @@ pub struct Preview {
 /// Validate both inputs as one request. The caller must bound file reads at
 /// MAX_BYTES + 1 and pass only the bytes the user explicitly selected.
 pub fn preview(favorites: Option<&[u8]>, session: Option<&[u8]>) -> Result<Preview, ImportError> {
+    Ok(bounded_inventory(favorites, session)?.summary())
+}
+
+/// Keep the same validated occurrences for local mapping and review.
+/// The returned inventory contains source data. Never log or send it to a UI.
+pub fn bounded_inventory(
+    favorites: Option<&[u8]>,
+    session: Option<&[u8]>,
+) -> Result<Inventory, ImportError> {
     if favorites.is_none() && session.is_none() {
         return Err(ImportError::MissingInput);
     }
@@ -55,7 +64,7 @@ pub fn preview(favorites: Option<&[u8]>, session: Option<&[u8]>) -> Result<Previ
         // The existing v1 reader remains the authority on schema and semantics.
         budget.check_json(text)?;
     }
-    Ok(read_with_budget(html, json, &mut budget)?.summary())
+    read_with_budget(html, json, &mut budget)
 }
 
 pub(crate) struct Budget {

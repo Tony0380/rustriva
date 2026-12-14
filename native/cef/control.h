@@ -6,6 +6,23 @@
 
 namespace {
 
+#if !defined(RUSTRIVA_HELPER)
+// Only the profile rehearsal may reuse a state directory. Its random marker
+// lives inside the trial's own first-launch state and never goes to a page.
+bool CanResumeTrial(const std::filesystem::path& root) {
+  const auto* key = std::getenv("RUSTRIVA_CONTROL_REOPEN");
+  if (!key || std::string(key).size() != 32 ||
+      std::string(key).find_first_not_of("0123456789abcdef") !=
+          std::string::npos) {
+    return false;
+  }
+  const auto state = root / "state";
+  return std::filesystem::is_regular_file(root / "companion" / "config.js") &&
+         !std::filesystem::is_symlink(state) &&
+         std::filesystem::is_regular_file(state / key);
+}
+#endif
+
 // No network, external resources, user input, or page-provided URLs.
 std::string Fixture() {
   constexpr char html[] =
@@ -147,12 +164,16 @@ class Control final : public CefApp,
     if (!tabs_.try_emplace(id).second) {
       Fail(30);
     } else if (!entry_.empty()) {
-      trace_ += "\ncreated";
+      trace_ += "\ncreated " + std::to_string(id);
       if (tabs_.size() == 1) {
         first_ = id;
         CefPostDelayedTask(TID_UI, base::BindOnce(&Control::FinishProbe, this), 2000);
       } else if (second_ == -1) {
         second_ = id;
+      } else if (copy_ == -1) {
+        copy_ = id;
+      } else {
+        anchor_ = id;
       }
     } else if (stage_ == Start) {
       first_ = id;
@@ -253,6 +274,31 @@ class Control final : public CefApp,
       } else if (id == second_ && stage_ == CheckingVeto && title == "vetoed") {
         trace_ += "\nretained A";
         stage_ = Duplicating;
+      } else if (id == copy_ && (title == "transfer" || title == "restart")) {
+        // The title only synchronizes the synthetic test. Check the actual
+        // native hosts after detach and again after the MV3 worker restarts.
+        const auto original = CefBrowserHost::GetBrowserByIdentifier(second_);
+        const auto anchor = CefBrowserHost::GetBrowserByIdentifier(anchor_);
+        const auto copy = CefBrowserHost::GetBrowserByIdentifier(copy_);
+        if (!original || !anchor || !copy || !copy->IsSame(browser)) {
+          Fail(43);
+          return;
+        }
+        const auto handle = copy->GetHost()->GetWindowHandle();
+        const auto left = CompareWindows(
+            original->GetHost()->GetWindowHandle(), handle, false);
+        const auto right = CompareWindows(
+            anchor->GetHost()->GetWindowHandle(), handle, false);
+        if (!left || !right || std::string(left) != "\ndistinct roots" ||
+            std::string(right) != "\nsame root" ||
+            !copy->GetHost()->GetRequestContext()->IsSharingWith(
+                anchor->GetHost()->GetRequestContext())) {
+          Fail(44);
+          return;
+        }
+        trace_ += "\n" + title.ToString() + " " + std::to_string(id);
+        browser->GetMainFrame()->ExecuteJavaScript(
+            "document.title='confirmed'", page_, 0);
       }
       return;
     }
@@ -311,7 +357,7 @@ class Control final : public CefApp,
     if (!tabs_.erase(id)) {
       Fail(34);
     } else if (!entry_.empty()) {
-      trace_ += "\nclosed";
+      trace_ += "\nclosed " + std::to_string(id);
       if (tabs_.empty() && stage_ != Failed) {
         result_ = 0;
       }
@@ -525,6 +571,8 @@ class Control final : public CefApp,
   std::string trace_ = CEF_VERSION;
   int first_ = -1;
   int second_ = -1;
+  int copy_ = -1;
+  int anchor_ = -1;
   std::map<int, Tab> tabs_;
   Stage stage_ = Start;
   int result_ = 24;

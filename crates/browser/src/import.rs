@@ -1,49 +1,60 @@
-//! Only the native file chooser supplies paths. The toolbar receives no file data.
-use rustriva_edge_import::{ImportError, MAX_BYTES, Preview, preview};
+//! The native toolbar receives only counts, coarse errors and one-use handles.
+//! Parsing, approval state and SQLite live on a serialized background worker.
+use rustriva_edge_import::{ImportError, MAX_BYTES, Preview};
+use rustriva_identity::local::{Action, LocalSession, Review};
+use rustriva_transfer::{Counts, Destination, Error, Plan, Policy, Receipt};
+use serde::Deserialize;
+use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     fs::File,
     io::Read,
     path::{Path, PathBuf},
+    time::{Instant, SystemTime},
 };
 
-#[derive(serde::Deserialize)]
+mod check;
+pub use check::Measurements;
+
+// This preview exposes exactly one regular profile. No agent or private
+// context can construct the native bridge.
+const PROFILE: u128 = 1;
+type Result<T> = std::result::Result<T, &'static str>;
+
+#[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum Request {
+pub enum Request {
     PreviewImport {},
+    ImportHistory {},
+    ApplyImport { token: String, duplicate: bool },
+    UndoImport { token: String },
+    CancelImport {},
 }
 
-pub fn requested(raw: &str) -> bool {
-    serde_json::from_str::<Request>(raw).is_ok()
+pub enum Job {
+    Request(Request),
+    Files(Vec<PathBuf>),
+    Fixture(u16),
 }
 
-#[derive(Debug)]
-pub enum Problem {
-    Selection,
-    Read,
-    Format(ImportError),
-}
-
-pub type Outcome = Result<Preview, Problem>;
-
-fn bounded(path: &Path) -> Result<Vec<u8>, Problem> {
-    let metadata = path.symlink_metadata().map_err(|_| Problem::Read)?;
-    if !metadata.is_file() {
-        return Err(Problem::Read);
+fn bounded(path: &Path) -> Result<Vec<u8>> {
+    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Err("read");
     }
-    let file = File::open(path).map_err(|_| Problem::Read)?;
+    let file = File::open(path).map_err(|_| "read")?;
     let mut buffer = Vec::new();
     file.take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut buffer)
-        .map_err(|_| Problem::Read)?;
+        .map_err(|_| "read")?;
     if buffer.len() > MAX_BYTES {
-        return Err(Problem::Format(ImportError::TooLarge));
+        return Err("large");
     }
     Ok(buffer)
 }
 
-pub fn read(paths: &[PathBuf]) -> Outcome {
+fn inputs(paths: &[PathBuf]) -> Result<Inputs> {
     if !(1..=2).contains(&paths.len()) {
-        return Err(Problem::Selection);
+        return Err("selection");
     }
     let (mut favorites, mut session) = (None, None);
     for path in paths {
@@ -51,98 +62,276 @@ pub fn read(paths: &[PathBuf]) -> Outcome {
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
-        let destination = match suffix.to_ascii_lowercase().as_str() {
+        let slot = match suffix.to_ascii_lowercase().as_str() {
             "html" | "htm" if favorites.is_none() => &mut favorites,
             "json" if session.is_none() => &mut session,
-            _ => return Err(Problem::Selection),
+            _ => return Err("selection"),
         };
-        *destination = Some(path);
+        *slot = Some(path);
     }
-    let html = favorites.map(|p| bounded(p)).transpose()?;
-    let json = session.map(|p| bounded(p)).transpose()?;
-    preview(html.as_deref(), json.as_deref()).map_err(Problem::Format)
+    Ok(Inputs {
+        html: favorites.map(|p| bounded(p)).transpose()?,
+        json: session.map(|p| bounded(p)).transpose()?,
+    })
 }
 
-fn describe(language: &str, result: &Outcome) -> String {
-    let tr = |en, it| if language == "it" { it } else { en };
-    let p = match result {
-        Err(Problem::Read) => return tr("Cannot read the selected file.", "Impossibile leggere il file selezionato.").into(),
-        Err(Problem::Selection) => return tr(
-            "Select one Edge favorites file (.html), one Rustriva session (.json), or both.",
-            "Scegli un file dei preferiti di Edge (.html), una sessione Rustriva (.json) o entrambi.",
-        ).into(),
-        Err(Problem::Format(reason)) => return match reason {
-            ImportError::TooLarge => tr("Each file must be 16 MiB or smaller.", "Ogni file deve essere di 16 MiB o meno."),
-            ImportError::PreviewLimit => tr("Too many items or a field is too long.", "Troppi elementi o un campo troppo lungo."),
-            ImportError::InvalidFavorites => tr("Choose an HTML favorites export.", "Scegli un file HTML esportato dai preferiti."),
-            ImportError::PrivateWindow => tr("Private windows cannot be imported.", "Le finestre private non possono essere importate."),
-            ImportError::UnsafeAddress => tr("The session contains an unsupported address.", "La sessione contiene un indirizzo non supportato."),
-            _ => tr("Choose a valid Rustriva v1 session file.", "Scegli un file di sessione Rustriva v1 valido."),
-        }.into(),
-        Ok(value) => value,
-    };
-    let count = |n: usize, en: [&str; 2], it: [&str; 2]| {
-        let i = usize::from(n != 1);
-        let unit = if language == "it" { it[i] } else { en[i] };
-        format!("{n} {unit}")
-    };
-    let mut parts = Vec::new();
-    if p.has_favorites {
-        parts.push(format!(
-            "{}\n{} · {} · {}",
-            tr("Edge favorites", "Preferiti di Edge"),
-            count(p.folders, ["folder", "folders"], ["cartella", "cartelle"]),
-            count(
-                p.favorites,
-                ["favorite", "favorites"],
-                ["preferito", "preferiti"]
-            ),
-            count(
-                p.skipped_links,
-                ["link excluded", "links excluded"],
-                ["link escluso", "link esclusi"]
-            )
-        ));
+struct Inputs {
+    html: Option<Vec<u8>>,
+    json: Option<Vec<u8>>,
+}
+
+fn error(e: Error) -> &'static str {
+    match e {
+        Error::Input(e) => match e {
+            ImportError::TooLarge => "large",
+            ImportError::PreviewLimit => "limit",
+            ImportError::InvalidFavorites => "favorites",
+            ImportError::PrivateWindow => "private",
+            ImportError::UnsafeAddress => "unsafe",
+            ImportError::MissingInput => "selection",
+            _ => "session",
+        },
+        Error::Expired | Error::Stale | Error::Confirmation | Error::CopyRequired => "stale",
+        Error::Conflict { .. } => "conflict",
+        Error::Policy => "policy",
+        Error::DiskFull => "disk",
+        Error::InUse => "busy",
+        Error::Unavailable => "uncertain",
+        Error::Invalid | Error::RecoveryRequired | Error::ProfileMismatch => "recovery",
     }
-    if p.has_session {
-        parts.push(format!(
-            "{}\n{} · {} · {} · {}\n{} · {}",
-            tr("Rustriva session", "Sessione Rustriva"),
-            count(p.windows, ["window", "windows"], ["finestra", "finestre"]),
-            count(p.tabs, ["tab", "tabs"], ["scheda", "schede"]),
-            count(
-                p.pinned,
-                ["pinned tab", "pinned tabs"],
-                ["scheda fissata", "schede fissate"]
-            ),
-            count(p.groups, ["group", "groups"], ["gruppo", "gruppi"]),
-            count(
-                p.labeled_windows,
-                ["labeled window", "labeled windows"],
-                ["finestra con etichetta", "finestre con etichetta"]
-            ),
-            count(
-                p.ambiguous_windows,
-                ["ambiguous window", "ambiguous windows"],
-                ["finestra ambigua", "finestre ambigue"]
-            )
-        ));
-        parts.push(
-            tr(
-                "Closed workspaces and synced tabs are unavailable.",
-                "Le aree di lavoro chiuse e le schede sincronizzate non sono disponibili.",
-            )
-            .into(),
-        );
+}
+
+fn token() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| "busy")?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
+fn summary(c: Counts) -> Value {
+    json!({"folders":c.folders,"favorites":c.favorites,"skipped":c.skipped_links,
+        "windows":c.layouts,"tabs":c.tabs,"pinned":c.pinned,"groups":c.groups})
+}
+
+fn preview(p: Preview) -> Value {
+    json!({"has_favorites":p.has_favorites,"has_session":p.has_session,
+        "folders":p.folders,"favorites":p.favorites,"skipped":p.skipped_links,
+        "windows":p.windows,"tabs":p.tabs,"pinned":p.pinned,"groups":p.groups,
+        "labeled":p.labeled_windows,"ambiguous":p.ambiguous_windows})
+}
+
+struct Approval {
+    token: String,
+    plan: Plan,
+    review: Review,
+}
+struct Undo {
+    receipt: Receipt,
+    revision: u64,
+    review: Review,
+    created: Instant,
+    issued: SystemTime,
+}
+pub struct Flow {
+    directory: PathBuf,
+    owner: LocalSession,
+    pending: Option<Approval>,
+    reversals: HashMap<String, Undo>,
+    pub measurements: Measurements,
+}
+
+impl Flow {
+    pub fn new(directory: PathBuf) -> Self {
+        Self {
+            directory,
+            owner: LocalSession::regular(PROFILE, Policy::default().epoch),
+            pending: None,
+            reversals: HashMap::new(),
+            measurements: Measurements::default(),
+        }
     }
-    parts.push(
-        tr(
-            "Preview only. No pages opened or data saved.",
-            "Solo anteprima. Nessuna pagina aperta e nessun dato salvato.",
+
+    fn destination(&self) -> Result<Destination> {
+        Destination::open(&self.directory, PROFILE).map_err(error)
+    }
+
+    fn reset(&mut self) {
+        self.pending = None;
+        self.reversals.clear();
+        self.owner.revoke();
+    }
+
+    pub fn dispatch(&mut self, job: Job) -> Value {
+        match self.execute(job) {
+            Ok(view) => view,
+            Err(code) => {
+                self.reset();
+                json!({"kind":"error","error":code})
+            }
+        }
+    }
+
+    fn execute(&mut self, job: Job) -> Result<Value> {
+        match job {
+            Job::Request(Request::ApplyImport { token, duplicate }) => {
+                self.apply(&token, duplicate)
+            }
+            Job::Request(Request::UndoImport { token }) => self.undo(&token),
+            Job::Request(Request::CancelImport {}) => {
+                if self.pending.is_some() {
+                    self.measurements.cancellations += 1;
+                }
+                self.reset();
+                Ok(Value::Null)
+            }
+            Job::Request(Request::ImportHistory {}) => self.history(),
+            Job::Request(Request::PreviewImport {}) => Err("selection"),
+            Job::Files(paths) => self.prepare(inputs(&paths)?),
+            Job::Fixture(port) => self.prepare(check::fixture(port)),
+        }
+    }
+
+    fn prepare(&mut self, inputs: Inputs) -> Result<Value> {
+        self.reset();
+        let plan = Destination::preview_at(
+            &self.directory,
+            PROFILE,
+            inputs.html.as_deref(),
+            inputs.json.as_deref(),
+            Policy::default(),
         )
-        .into(),
-    );
-    parts.join("\n\n")
+        .map_err(error)?;
+        let token = token()?;
+        let view = json!({"kind":"preview","token":token,"summary":preview(plan.preview()),"duplicate":plan.duplicate()});
+        let review = self.owner.review(Action::Apply(plan.fingerprint()));
+        self.pending = Some(Approval {
+            token,
+            plan,
+            review,
+        });
+        Ok(view)
+    }
+
+    fn apply(&mut self, handle: &str, duplicate: bool) -> Result<Value> {
+        let Approval {
+            token,
+            plan,
+            review,
+        } = self.pending.take().ok_or("stale")?;
+        if handle != token || duplicate != plan.duplicate() {
+            return Err("stale");
+        }
+        let policy = Policy::default();
+        let fingerprint = plan.fingerprint();
+        self.owner
+            .authorize(review, PROFILE, policy.epoch, Action::Apply(fingerprint))
+            .map_err(|_| "policy")?;
+        self.reset();
+        let start = Instant::now();
+        let receipt = self
+            .destination()?
+            .apply(&plan, fingerprint, duplicate, policy)
+            .map_err(error)?;
+        let apply = start.elapsed();
+        self.owner.owns(receipt.profile).map_err(|_| "recovery")?;
+        if receipt.undone_at.is_some() {
+            return Err("stale");
+        }
+        let start = Instant::now();
+        let reopened = self.destination().map_err(|_| "uncertain")?;
+        reopened.verify(&plan).map_err(|_| "uncertain")?;
+        let reopen = start.elapsed();
+        let history = reopened.history().map_err(|_| "uncertain")?;
+        if history.first() != Some(&receipt) {
+            return Err("uncertain");
+        }
+        self.measurements.applied(receipt, apply, reopen);
+        Ok(json!({"kind":"applied","summary":summary(receipt.counts),"number":history.len()}))
+    }
+
+    fn history(&mut self) -> Result<Value> {
+        self.reset();
+        let destination = self.destination()?;
+        let revision = destination.status().map_err(error)?.revision;
+        let receipts = destination.history().map_err(error)?;
+        let mut batches = Vec::with_capacity(receipts.len());
+        for (index, receipt) in receipts.iter().copied().enumerate() {
+            self.owner.owns(receipt.profile).map_err(|_| "recovery")?;
+            let undone = receipt.undone_at.is_some();
+            let id = if undone {
+                None
+            } else {
+                let handle = token()?;
+                let review = self.owner.review(Action::Undo {
+                    batch: receipt.batch,
+                    revision,
+                });
+                self.reversals.insert(
+                    handle.clone(),
+                    Undo {
+                        receipt,
+                        revision,
+                        review,
+                        created: Instant::now(),
+                        issued: SystemTime::now(),
+                    },
+                );
+                Some(handle)
+            };
+            batches.push(json!({"token":id,"number":receipts.len()-index,"summary":summary(receipt.counts),"undone":undone}));
+        }
+        Ok(json!({"kind":"history","batches":batches}))
+    }
+
+    fn undo(&mut self, handle: &str) -> Result<Value> {
+        let Undo {
+            receipt,
+            revision,
+            review,
+            created,
+            issued,
+        } = self.reversals.remove(handle).ok_or("stale")?;
+        if created.elapsed().as_secs() >= 300
+            || !issued.elapsed().is_ok_and(|age| age.as_secs() < 300)
+        {
+            return Err("stale");
+        }
+        let batch = receipt.batch;
+        let mut destination = self.destination()?;
+        if destination.status().map_err(error)?.revision != revision {
+            return Err("stale");
+        }
+        let history = destination.history().map_err(error)?;
+        let index = history
+            .iter()
+            .position(|row| *row == receipt)
+            .ok_or("stale")?;
+        self.owner.owns(receipt.profile).map_err(|_| "recovery")?;
+        self.owner
+            .authorize(
+                review,
+                PROFILE,
+                Policy::default().epoch,
+                Action::Undo { batch, revision },
+            )
+            .map_err(|_| "policy")?;
+        self.reset();
+        let start = Instant::now();
+        let undone = destination.undo(batch, revision).map_err(error)?;
+        let elapsed = start.elapsed();
+        drop(destination);
+        let reopened = self.destination().map_err(|_| "uncertain")?;
+        if undone.undone_at.is_none()
+            || reopened.read(batch).map_err(|_| "uncertain")?.is_some()
+            || !reopened
+                .history()
+                .map_err(|_| "uncertain")?
+                .contains(&undone)
+        {
+            return Err("uncertain");
+        }
+        self.measurements.undone(elapsed);
+        Ok(json!({"kind":"undone","number":history.len()-index,"summary":summary(receipt.counts)}))
+    }
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -159,86 +348,5 @@ pub fn choose(window: &tao::window::Window, language: &str) -> Option<Vec<PathBu
         .pick_files()
 }
 
-#[cfg(any(windows, target_os = "macos"))]
-pub fn show(window: &tao::window::Window, language: &str, result: Outcome) {
-    let title = if language == "it" {
-        "Anteprima importazione"
-    } else {
-        "Import preview"
-    };
-    let level = if result.is_ok() {
-        rfd::MessageLevel::Info
-    } else {
-        rfd::MessageLevel::Warning
-    };
-    rfd::MessageDialog::new()
-        .set_parent(window)
-        .set_level(level)
-        .set_title(title)
-        .set_description(describe(language, &result))
-        .show();
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn fixture(name: &str) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures")
-            .join(name)
-    }
-
-    #[test]
-    fn preview_reads_the_two_selected_formats_in_either_order_and_only_returns_counts() {
-        let pair = [fixture("session-v1.json"), fixture("favorites.html")];
-        let first = read(&pair).unwrap();
-        let mut reversed = pair.clone();
-        reversed.reverse();
-        assert_eq!(first, read(&reversed).unwrap());
-        assert_eq!(
-            (first.folders, first.favorites, first.skipped_links),
-            (3, 4, 1)
-        );
-        assert_eq!(
-            (first.windows, first.tabs, first.pinned, first.groups),
-            (2, 4, 1, 1)
-        );
-        assert!(!read(&pair[..1]).unwrap().has_favorites);
-        assert!(!read(&pair[1..]).unwrap().has_session);
-        let it = describe("it", &Ok(first));
-        assert!(it.contains("4 schede · 1 scheda fissata · 1 gruppo"));
-        assert!(it.contains("1 link escluso"));
-        let en = describe("en", &Ok(first));
-        assert!(
-            en.contains("4 tabs · 1 pinned tab · 1 group\n1 labeled window · 1 ambiguous window")
-        );
-        assert!(en.contains("1 link excluded"));
-        assert!(!describe("en", &Ok(first)).contains("Portal"));
-    }
-
-    #[test]
-    fn paths_are_never_accepted_from_ipc_and_malformed_selections_fail_closed() {
-        assert!(requested(r#"{"preview_import":{}}"#));
-        assert!(!requested(r#"{"preview_import":{"path":"any"}}"#));
-        assert!(matches!(read(&[]), Err(Problem::Selection)));
-        assert!(matches!(
-            read(&[fixture("session-v1.json"), fixture("session-v1.json")]),
-            Err(Problem::Selection)
-        ));
-        assert!(matches!(
-            read(&[fixture("anything.txt")]),
-            Err(Problem::Selection)
-        ));
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("large.HTML");
-        File::create(&path)
-            .unwrap()
-            .set_len(MAX_BYTES as u64 + 1)
-            .unwrap();
-        assert!(matches!(
-            read(&[path]),
-            Err(Problem::Format(ImportError::TooLarge))
-        ));
-    }
-}
+mod tests;

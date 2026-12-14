@@ -168,9 +168,197 @@ byId("options").onclick = () => {
     byId("compact").focus();
 };
 byId("compact").onclick = () => send("compact", { enabled: !state.compact });
-byId("preview").onclick = () => {
-    hidePanel(true);
-    if (!state.agent) send("preview_import", {});
+
+// The native chooser and store live in Rust. Only counts, status codes and
+// opaque operation tokens cross this boundary. Never derive consent from counts.
+const importDialog = byId("import-dialog");
+const importBody = byId("import-body");
+const importAction = byId("import-action");
+const importDismiss = byId("import-dismiss");
+const importBatches = byId("import-batches");
+const duplicate = byId("duplicate");
+let importPending;
+
+function importControls() {
+    byId("preview").disabled = byId("import-history").disabled = state.agent || Boolean(importPending);
+}
+
+function importScroll() {
+    if (importDialog.open) importBody.tabIndex = importBody.scrollHeight > importBody.clientHeight ? 0 : -1;
+}
+
+function requestImport(kind, args = {}) {
+    if (state.agent || importPending) return;
+    importPending = kind;
+    importControls();
+    if (importDialog.open) {
+        byId("import-progress").textContent = labels.working;
+        importDialog.querySelectorAll("button, input").forEach(control => control.disabled = true);
+    } else {
+        hidePanel(true);
+        window.notice("working");
+    }
+    send(kind, args);
+}
+
+const openPreview = () => requestImport("preview_import");
+const openHistory = () => requestImport("import_history");
+const closeImport = () => requestImport("cancel_import");
+byId("preview").onclick = openPreview;
+byId("import-history").onclick = openHistory;
+importDialog.oncancel = event => {
+    event.preventDefault();
+    closeImport();
+};
+
+function counts(summary, ...keys) {
+    return keys.map(key => {
+        const n = summary[key];
+        const units = labels.importUnits[key] || copy.en.importUnits[key];
+        return n.toLocaleString(state.language) + " " + units[n === 1 ? 0 : 1];
+    }).join(" · ");
+}
+
+function showCounts(s, preview) {
+    byId("import-summary").hidden = false;
+    byId("favorites-label").textContent = labels.favoritesLabel;
+    byId("session-label").textContent = labels.sessionLabel;
+    const favorites = byId("favorites-counts");
+    const session = byId("session-counts");
+    favorites.parentElement.hidden = !preview && !s.folders && !s.favorites;
+    session.parentElement.hidden = !preview && !s.windows && !s.tabs;
+    favorites.textContent = preview && !s.has_favorites ? labels.noFile
+        : counts(s, "folders", "favorites") + (preview ? " · " + counts(s, "skipped") : "");
+    session.textContent = preview && !s.has_session ? labels.noFile
+        : counts(s, "windows", "tabs", "pinned", "groups");
+    byId("session-coverage").textContent = preview && s.has_session ? counts(s, "labeled", "ambiguous") : "";
+    if (preview && s.has_session) {
+        byId("import-limits").hidden = false;
+        byId("import-limits").textContent = labels.importLimits;
+    }
+}
+
+function importPage(title, detail, action, confirm) {
+    byId("import-title").textContent = title;
+    byId("import-detail").textContent = detail;
+    importAction.textContent = action;
+    importAction.onclick = confirm;
+}
+
+function reviewImport(view) {
+    const s = view.summary;
+    showCounts(s, true);
+    importDismiss.textContent = labels.cancel;
+    if (!s.favorites && !s.folders && !s.windows) {
+        importPage(labels.importTitle, labels.noItems, labels.importAction, null);
+        importAction.disabled = true;
+        return;
+    }
+    if (view.duplicate) {
+        byId("import-repeat").hidden = false;
+        byId("import-repeat").querySelector("span").textContent = labels.duplicate;
+        importAction.disabled = true;
+        duplicate.onchange = () => importAction.disabled = !duplicate.checked || Boolean(importPending);
+    }
+    importPage(labels.importTitle, labels.importDetail, view.duplicate ? labels.duplicateAction : labels.importAction, () => {
+        if (!view.duplicate || duplicate.checked) {
+            requestImport("apply_import", { token: view.token, duplicate: duplicate.checked });
+        }
+    });
+}
+
+function showHistory(view) {
+    importPage(labels.history, view.batches.length ? labels.historyDetail : labels.historyEmpty, labels.refresh, openHistory);
+    importBatches.hidden = !view.batches.length;
+    for (const batch of view.batches) {
+        const row = document.createElement("li");
+        const title = document.createElement("strong");
+        const detail = document.createElement("div");
+        title.textContent = labels.batch(batch.number);
+        detail.textContent = counts(batch.summary, "folders", "favorites", "windows", "tabs");
+        row.append(title, detail);
+        if (batch.undone) {
+            const status = document.createElement("span");
+            status.textContent = labels.undone;
+            row.append(status);
+        } else {
+            const undo = button(labels.undo, () => {
+                if (!importPending) showImport({ kind: "undo", batch, history: view });
+            });
+            label(undo, labels.undo + " · " + title.textContent);
+            row.append(undo);
+        }
+        importBatches.append(row);
+    }
+}
+
+function showImportError(code) {
+    const title = ["conflict", "stale", "staleUndo", "uncertain"].includes(code) ? labels[code] : labels.importError;
+    const retry = ["stale", "read", "selection", "format", "large", "limit", "favorites", "session", "private", "unsafe"];
+    const detail = Object.hasOwn(copy.en.importErrors, code)
+        ? labels.importErrors[code] || copy.en.importErrors[code] : labels.importErrors.uncertain;
+    if (retry.includes(code)) importPage(title, detail, labels.chooseFiles, openPreview);
+    else importPage(title, detail, labels.history, openHistory);
+}
+
+function showImport(view, returnTo) {
+    // Drop old callbacks, including their tokens, on every transition.
+    byId("import-progress").textContent = "";
+    byId("import-summary").hidden = byId("import-limits").hidden = byId("import-repeat").hidden = true;
+    importBatches.replaceChildren();
+    importBatches.hidden = true;
+    duplicate.checked = duplicate.disabled = importAction.disabled = importDismiss.disabled = false;
+    duplicate.onchange = importAction.onclick = null;
+    importDismiss.textContent = labels.close;
+    importDismiss.onclick = closeImport;
+    importDismiss.removeAttribute("aria-describedby");
+    if (!view) {
+        importDialog.close();
+        byId("options").focus();
+        return;
+    }
+    importDialog.dataset.view = view.kind;
+    switch (view.kind) {
+        case "preview": reviewImport(view); break;
+        case "history": showHistory(view); break;
+        case "undo": {
+            const { batch, history } = view;
+            showCounts(batch.summary, false);
+            importDismiss.textContent = labels.keep;
+            importDismiss.setAttribute("aria-describedby", "import-title import-detail");
+            importDismiss.onclick = () => showImport(history, history.batches.indexOf(batch));
+            importPage(labels.undoTitle(batch.number), labels.undoDetail, labels.undoAction,
+                () => requestImport("undo_import", { token: batch.token }));
+            break;
+        }
+        case "applied":
+        case "undone": {
+            const applied = view.kind === "applied";
+            if (view.summary) showCounts(view.summary, false);
+            importPage(applied ? labels.importSaved(view.number) : labels.importUndone(view.number),
+                applied ? labels.savedDetail : labels.undoneDetail, labels.history, openHistory);
+            break;
+        }
+        default: showImportError(view.error);
+    }
+    importBody.scrollTop = 0;
+    if (!importDialog.open) importDialog.showModal();
+    importScroll();
+    if (returnTo !== undefined) importBatches.children[returnTo].querySelector("button").focus();
+    else if (view.kind === "undo") importDismiss.focus();
+    else byId("import-title").focus();
+}
+
+window.renderImport = view => {
+    if (byId("message").dataset.code === "working") byId("message").hidden = true;
+    if (importPending === "undo_import" && view?.error === "stale") {
+        view = { kind: "error", error: "staleUndo" };
+    } else if (importPending === "apply_import" && view?.error === "conflict") {
+        view = { kind: "error", error: "uncertain" };
+    }
+    importPending = undefined;
+    importControls();
+    if (!state.agent) showImport(view);
 };
 
 function tabTitle(tab) {
@@ -398,6 +586,7 @@ function revealTab() {
     item?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 window.addEventListener("resize", () => {
+    importScroll();
     updateOverflow();
     revealTab();
 });
@@ -431,7 +620,8 @@ window.render = next => {
     if (changed || languageChanged || spacesChanged) workspaceList();
     byId("agent").hidden = !state.agent;
     byId("save").hidden = state.agent;
-    byId("preview").disabled = state.agent;
+    importControls();
+    if (state.agent && importDialog.open) showImport(null);
     byId("compact").setAttribute("aria-checked", String(state.compact));
     bar.classList.toggle("compact", state.compact);
     if (changed || languageChanged || tabsChanged || groupsChanged) tabList(changed);
@@ -460,7 +650,10 @@ window.render = next => {
         label(scrollRight, labels.scrollRight);
         byId("settings").setAttribute("aria-label", labels.options);
         byId("compact").textContent = labels.compact;
-        byId("preview").querySelector("span").textContent = labels.preview;
+        for (const [id, text] of [["preview", labels.preview], ["import-history", labels.history]]) {
+            label(byId(id), text);
+            byId(id).querySelector("span").textContent = text;
+        }
         byId("new-group").textContent = labels.newGroup;
         byId("ungroup").textContent = labels.ungroup;
         byId("confirm").textContent = labels.confirm;
@@ -503,6 +696,23 @@ byId("save").onclick = () => raw("save");
 byId("add").onclick = () => send("new_tab");
 for (const id of ["back", "forward", "reload"]) byId(id).onclick = () => send(id);
 document.addEventListener("keydown", event => {
+    if (importDialog.open) {
+        if (event.key === "Escape" && !event.isComposing) {
+            event.preventDefault();
+            if (!event.repeat) closeImport();
+        } else if (event.key === "Tab" && !event.ctrlKey && !event.altKey && !event.metaKey) {
+            // Wrap before the WebView can pass focus to another native child.
+            const first = importBody.tabIndex === 0 ? importBody : importBatches.querySelector("button")
+                || (byId("import-repeat").hidden ? importDismiss : duplicate);
+            const last = importAction.disabled ? importDismiss : importAction;
+            if (importPending || document.activeElement === byId("import-title")
+                || document.activeElement === (event.shiftKey ? first : last)) {
+                event.preventDefault();
+                if (!importPending) (event.shiftKey ? last : first).focus();
+            }
+        } else if (event.repeat && ["Enter", " "].includes(event.key)) event.preventDefault();
+        return;
+    }
     if (!state || event.defaultPrevented || event.isComposing || event.repeat || event.altKey) return;
     const plain = !event.ctrlKey && !event.metaKey && !event.shiftKey;
     if (plain && event.key === "Escape") {

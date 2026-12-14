@@ -9,7 +9,9 @@ pub use inventory::{
     Coverage, Exclusion, Exclusions, FavoriteKind, FavoriteOccurrence, GroupOccurrence, Inventory,
     TabOccurrence, UnavailableReason, read_inventory,
 };
-pub use preview::{MAX_PREVIEW_FIELD_BYTES, MAX_PREVIEW_NODES, Preview, preview};
+pub use preview::{
+    MAX_PREVIEW_FIELD_BYTES, MAX_PREVIEW_NODES, Preview, bounded_inventory, preview,
+};
 pub use session::read_session;
 
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;

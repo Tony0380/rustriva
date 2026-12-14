@@ -307,6 +307,7 @@ class Bridge:
         self.verifier = verifier
         self.history = b""
         self.count = 0
+        self.bindings = []
         self.lock = threading.Lock()
 
     def observe(self, record):
@@ -335,27 +336,58 @@ class Bridge:
                                     stderr=subprocess.DEVNULL, timeout=5)
             require(result.returncode == 0 and result.stdout.strip() == str(self.count + 1).encode(),
                     "Rust rejected tab identity or placement")
+            for _, tab, *_ in rows:
+                if tab not in self.bindings:
+                    self.bindings.append(tab)
             self.count += 1
             self.history = prefix
             return True
 
 
-def check_combined(status, receipt, helpers):
+def created_ids(events, count):
+    ids = [e[8:] for e in events if e.startswith(b"created ")]
+    require(len(ids) == len(set(ids)) == count and all(
+        v.isdigit() and len(v) <= 10 and not v.startswith(b"0") and int(v) <= 2147483647
+        for v in ids), "invalid CEF browser IDs")
+    return ids
+
+
+def check_combined(status, receipt, helpers, bindings):
     require(status == 0, f"combined control exited with code {status}")
     require(all(helpers[role] > 0 for role in ("renderer", "gpu-process", "utility")),
             "incomplete combined helper sample")
     events = (receipt or b"").split(b"\n")
+    require(len(bindings) == len(set(bindings)) == 3, "missing tab identities")
+    popup, a, b, c = created_ids(events, 4)
     # Renderer context callbacks can arrive on either side of the load callback.
     # Distinguish those from the browser's ordered lifecycle.
     require(events.count(b"restricted") == 4, "incomplete renderer observations")
-    require([e for e in events if e not in (b"restricted", b"closed")] == [
-        VERSION.encode(), b"created", b"entry", b"created", b"entry", b"positioned",
-        b"page", b"installed", b"armed", b"veto A", b"retained A", b"created",
-        b"page", b"same root", b"created", b"page", b"distinct roots",
-    ] and events.count(b"closed") == 4, "unexpected combined CEF lifecycle")
+    require([e for e in events if e != b"restricted" and not e.startswith(b"closed ")] == [
+        VERSION.encode(), b"created " + popup, b"entry", b"created " + a, b"entry", b"positioned",
+        b"page", b"installed", b"armed", b"veto A", b"retained A", b"created " + b,
+        b"page", b"same root", b"created " + c, b"page", b"distinct roots",
+        b"transfer " + b, b"restart " + b,
+    ], "unexpected combined CEF lifecycle")
+    closed = [e[7:] for e in events if e.startswith(b"closed ")]
+    require(closed[:2] == [popup, b] and sorted(closed[2:]) == sorted([a, c])
+            and events.index(b"closed " + b) > events.index(b"restart " + b),
+            "unexpected combined retirement")
+    # Compare the documented ID equality independently of the physical move.
+    # Never use the fixture order as a command routing table.
+    return sum(int(native) == tab for native, tab in zip((a, b, c), bindings))
 
 
-def combined_trials(exe, root, trials=3):
+def check_profile(receipt, tab):
+    events = receipt.split(b"\n")
+    identity, = created_ids(events, 1)
+    require(events.count(b"restricted") == 1 and
+            [e for e in events if e != b"restricted"] == [
+                VERSION.encode(), b"created " + identity, b"entry", b"closed " + identity,
+            ], "unexpected CEF profile lifecycle")
+    return int(identity) == tab
+
+
+def combined_trials(exe, root, trials=3, *, require_matching_ids=False):
     here = Path(__file__).resolve().parent
     spec = importlib.util.spec_from_file_location("companion", here.parent / "companion/probe.py")
     companion = importlib.util.module_from_spec(spec)
@@ -370,6 +402,7 @@ def combined_trials(exe, root, trials=3):
             if not self.server.bridge.observe(record):
                 super().record(record)
 
+    matched = 0
     for index in range(1, trials + 1):
         directory = root / f"combined-{index}"
         with companion.fixture(directory, CombinedFixture, combined=True) as (server, _, _):
@@ -391,11 +424,22 @@ def combined_trials(exe, root, trials=3):
                 finally:
                     if child.poll() is None:
                         child.kill()
-            check_combined(status, (directory / "passed").read_bytes() if status == 0 else None,
-                           helpers)
-            print(f"Combined trial {index}: same native root, veto, transfer, gap, restart, "
+            equal = check_combined(status, (directory / "passed").read_bytes() if status == 0 else None,
+                                   helpers, server.bridge.bindings)
+            matched += equal
+            print(f"Combined trial {index}: CEF/extension IDs equal {equal}/3, same native root, veto, "
+                  f"native transfer, gap, restart, "
                   f"{server.bridge.count} Rust inventories, {proof['before']} + {proof['after']} events, "
                   f"helpers {dict(helpers)}", flush=True)
+    try:
+        matched += companion.profile_trials(exe, root, trials, check_profile)
+    except companion.Failed as error:
+        raise ValueError(f"CEF profile trial: {error}") from None
+    total = trials * 8
+    print(f"CEF/extension tab ID equality: {matched}/{total}", flush=True)
+    if matched != total:
+        print("BLOCKED: CEF identifiers cannot directly address extension tabs.", flush=True)
+        require(not require_matching_ids, "CEF and extension tab IDs differ")
 
 
 def main():
@@ -406,9 +450,12 @@ def main():
     parser.add_argument("--signtool", default="signtool.exe")
     parser.add_argument("--combined", action="store_true",
                         help="Also test native CEF with the first-party MV3 companion")
+    parser.add_argument("--require-matching-ids", action="store_true",
+                        help="Fail if any CEF identifier differs from the extension tab ID")
     parser.add_argument("--require-same-window", action="store_true",
                         help="Fail if the native duplicate uses another top-level window")
     args = parser.parse_args()
+    require(not args.require_matching_ids or args.combined, "ID checks require --combined")
     require(not args.combined or args.action in ("windows", "macos") and shutil.which("rustc"),
             "combined trials require a native OS and rustc")
     require(not args.require_same_window or args.action in ("windows", "macos"),
@@ -442,7 +489,7 @@ def main():
         for trial in range(3):
             run(exe, root / f"trial-{trial}", require_same_window=args.require_same_window)
         if args.combined:
-            combined_trials(exe, root)
+            combined_trials(exe, root, require_matching_ids=args.require_matching_ids)
 
 
 if __name__ == "__main__":

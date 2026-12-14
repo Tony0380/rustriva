@@ -1,0 +1,21 @@
+[package]
+name = "rustriva-transfer"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+rustriva-core.workspace = true
+rustriva-store.workspace = true
+rustriva-edge-import.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+getrandom = "0.4"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

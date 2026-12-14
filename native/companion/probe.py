@@ -6,9 +6,11 @@ from contextlib import contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import platform
 import queue
+import re
 import secrets
 import subprocess
 import sys
@@ -123,6 +125,14 @@ class Fixture(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def handle(self):
+        try:
+            super().handle()
+        except ConnectionError:
+            # A deliberately interrupted browser can drop a speculative socket.
+            # Only a complete, validated report advances the trial.
+            pass
+
     def send(self, code, body=b""):
         self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -208,16 +218,20 @@ def fixture(directory, handler=Fixture, *, combined=False):
             thread.join(timeout=3)
 
 
+def chrome_args(executable, directory, origin, run):
+    profile, extension = directory / "profile", directory / "companion"
+    return [executable, "--headless=new", "--no-first-run", "--no-default-browser-check",
+            "--disable-background-networking", "--disable-component-update", "--disable-sync",
+            "--disable-background-mode", f"--user-data-dir={profile}", f"--disk-cache-dir={directory / 'cache'}",
+            f"--disable-extensions-except={extension}", f"--load-extension={extension}",
+            origin + "/start/" + run]
+
+
 def trial(executable, root, index):
     directory = root / f"trial-{index}"
-    with fixture(directory) as (server, origin, extension):
-        profile = directory / "profile"
-        profile.mkdir()
-        args = [executable, "--headless=new", "--no-first-run", "--no-default-browser-check",
-                "--disable-background-networking", "--disable-component-update", "--disable-sync",
-                "--disable-background-mode", f"--user-data-dir={profile}", f"--disk-cache-dir={directory / 'cache'}",
-                f"--disable-extensions-except={extension}", f"--load-extension={extension}",
-                origin + "/start/" + server.run]
+    with fixture(directory) as (server, origin, _):
+        (directory / "profile").mkdir()
+        args = chrome_args(executable, directory, origin, server.run)
         with subprocess.Popen(args, cwd=directory, stdin=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as process:
             try:
@@ -229,6 +243,136 @@ def trial(executable, root, index):
                     process.terminate()
                     process.wait(timeout=10)
     print(f"PASS trial {index}: {proof['before']} events before restart, {proof['after']} after", flush=True)
+
+
+VERSIONS = {"seed": "0.1.0", "update": "0.1.1", "interrupt": "0.1.2",
+            "recover": "0.1.2", "reopen": "0.1.0"}
+FAILURES = ("metadata", "inventory", "storage", "document", "receipt")
+
+
+def validate_profile(record, launch, version):
+    require(type(record) is dict, "Invalid profile record")
+    if "failed" in record:
+        require(record["failed"] in FAILURES, "Unknown profile failure")
+        raise Failed("Profile check failed at " + record["failed"])
+    require(set(record) == {"launch", "version", "tab", "document"} and
+            record["launch"] == launch and record["version"] == version and
+            type(record["tab"]) is int and 0 <= record["tab"] <= 2147483647 and
+            isinstance(record["document"], str) and
+            re.fullmatch(r"[0-9A-F]{32}", record["document"]),
+            "Invalid profile observation")
+    return record["tab"], record["document"]
+
+
+class ProfileFixture(Fixture):
+    def do_GET(self):
+        if self.valid_host() and self.path == "/start/" + self.server.run:
+            received = self.headers.get_all("Cookie", [])
+            if received != self.server.cookies or self.server.loaded:
+                self.server.reports.put_nowait(Failed("Unexpected cookie or duplicate load"))
+                self.send(403)
+                return
+            self.server.loaded = True
+        super().do_GET()
+
+    def record(self, record):
+        server = self.server
+        try:
+            require(server.loaded, "Missing profile load")
+            pair = validate_profile(record, server.launch, VERSIONS[server.launch])
+            server.reports.put_nowait(pair)
+        except Failed as error:
+            server.reports.put_nowait(error)
+            raise ValueError() from None
+
+
+def publish_version(directory, version):
+    manifest = json.loads((HERE / "manifest.json").read_text(encoding="utf-8"))
+    manifest["version"] = version
+    path = directory / "companion/manifest.json"
+    staged = path.with_suffix(".new")
+    staged.write_text(json.dumps(manifest), encoding="utf-8")
+    staged.replace(path)
+
+
+def profile_launch(executable, directory, server, origin, launch, marker, reopen, stages, cef_check):
+    server.launch = launch
+    server.run = stages[launch]
+    server.loaded = False
+    server.cookies = [] if launch == "seed" else ["owner=" + marker]
+    script = directory / "companion"
+    if launch == "seed":
+        script.mkdir(parents=True, exist_ok=True)
+        (script / "worker.js").write_bytes((HERE / "profile.js").read_bytes())
+        config = dict(origin=origin, identity=server.extension.split("//")[1],
+                      marker=marker, stages={v: k for k, v in stages.items()}, cefProbe=bool(cef_check))
+        (script / "config.js").write_text(
+            "".join(f"const {name} = {json.dumps(value)};\n" for name, value in config.items()),
+            encoding="utf-8")
+    if launch in ("seed", "update", "interrupt"):
+        publish_version(directory, VERSIONS[launch])
+    env = os.environ.copy()
+    if cef_check:
+        env.pop("RUSTRIVA_CONTROL_REOPEN", None)
+        if launch != "seed":
+            env["RUSTRIVA_CONTROL_REOPEN"] = reopen
+            (directory / "finished").unlink(missing_ok=True)
+            (directory / "passed").unlink(missing_ok=True)
+        env.update(RUSTRIVA_CONTROL_ROOT=str(directory), RUSTRIVA_CONTROL_RUN=server.run,
+                   RUSTRIVA_CONTROL_PORT=str(server.server_port))
+        args = [executable]
+    else:
+        args = chrome_args(executable, directory, origin, server.run)
+    with subprocess.Popen(args, cwd=directory, env=env, stdin=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as child:
+        matched = False
+        try:
+            try:
+                observed = server.reports.get(timeout=30)
+            except queue.Empty:
+                raise Failed("Profile timeout during " + launch) from None
+            if isinstance(observed, Failed):
+                raise observed
+            require(child.poll() is None or not cef_check and launch != "interrupt", "Early exit")
+            if launch == "interrupt":
+                child.kill()
+                require(child.wait(timeout=15) != 0, "Missing browser interruption")
+            else:
+                if cef_check:
+                    (directory / "finished").touch(exist_ok=False)
+                require(child.wait(timeout=20) == 0, "Profile close failed")
+                if cef_check:
+                    matched = cef_check((directory / "passed").read_bytes(), observed[0])
+                    if launch == "seed":
+                        (directory / "state" / reopen).touch(exist_ok=False)
+            require(server.reports.empty(), "Unexpected profile reports")
+            return observed[1], matched
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
+def profile_trials(executable, root, trials, cef_check=None):
+    total = 0
+    for index in range(1, trials + 1):
+        base = root / f"profiles-{index}"
+        with fixture(base / "A", ProfileFixture, combined=bool(cef_check)) as (server, origin, _):
+            profiles = {key: (secrets.token_hex(16), secrets.token_hex(16),
+                              {stage: secrets.token_hex(16) for stage in VERSIONS}) for key in "AB"}
+            documents = set()
+            matched = 0
+            for key, launch in (("A", "seed"), ("B", "seed"), ("A", "update"), ("A", "interrupt"),
+                                ("A", "recover"), ("B", "reopen")):
+                document, equal = profile_launch(executable, base / key, server, origin, launch,
+                                                 *profiles[key], cef_check)
+                require(document not in documents, "Stale profile document")
+                documents.add(document)
+                matched += equal
+        total += matched
+        comparison = f", CEF/extension IDs equal {matched}/5" if cef_check else ""
+        print(f"PASS profile trial {index}: two roots, two unpacked version changes, "
+              f"clean reopen, interrupted process recovery, six documents{comparison}", flush=True)
+    return total
 
 
 def main():
@@ -243,6 +387,7 @@ def main():
         print(f"Chrome for Testing {VERSION} {build}, archive verified", flush=True)
         for index in range(1, args.trials + 1):
             trial(executable, root, index)
+        profile_trials(executable, root, args.trials)
     print("PASS: disposable profiles removed")
 
 

@@ -9,17 +9,21 @@ members = [
     "crates/mcp",
     "crates/store",
     "crates/trust",
+    "crates/transfer",
+    "crates/webview2-filter",
 ]
 default-members = ["crates/inspect"]
 resolver = "3"
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 publish = false
 license = "MIT"
 
 [workspace.dependencies]
+rustriva-transfer = { path = "crates/transfer" }
+rustriva-identity = { path = "crates/identity" }
 rustriva-mcp = { path = "crates/mcp" }
 rustriva-store = { path = "crates/store" }
 rustriva-desktop = { path = "crates/desktop" }

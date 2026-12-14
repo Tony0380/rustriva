@@ -70,6 +70,7 @@ pub mod bindings;
 pub mod identity;
 pub mod intents;
 pub mod reducer;
+pub mod transfer;
 pub mod workspaces;
 
 #[derive(Clone, PartialEq, Eq)]

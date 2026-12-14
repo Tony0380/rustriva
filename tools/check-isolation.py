@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+from collections import Counter
 from contextlib import asynccontextmanager, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
@@ -31,6 +32,8 @@ def require(condition, message):
 # No value appears in a URL, title, visible text, workspace name or diagnostic.
 A, B = (prefix + secrets.token_hex(16) for prefix in ("a-", "b-"))
 WORKSPACE = "Isolated workspace"
+PROBES = ("/page", "/redirect", "/frame", "/fetch")
+PROOFS = ("/committed/page", "/committed/redirect", "/committed/frame")
 CASES = {
     "/seed-a": (None, A),
     "/seed-b": (None, B),
@@ -44,8 +47,16 @@ PAGE = """
 <!doctype html><meta charset="utf-8"><title>CASE</title>
 <p id="result"></p>
 <button onclick="window.open('/popup', '_blank'); this.textContent='Attempted'">Popup</button>
-<button onclick="location.assign('BLOCKED/page'); this.textContent='Requested'">Navigate</button>
+<button onclick="location.assign('TARGET/page'); this.textContent='Requested'">Navigate</button>
+<button onclick="location.assign('/bounce'); this.textContent='Redirected'">Redirect</button>
+<button onclick="probe(this)">Frame</button>
 <script>
+function probe(button) {
+    const frame = document.createElement('iframe');
+    frame.src = 'TARGET/frame';
+    document.body.append(frame);
+    button.textContent = 'Frame requested';
+}
 const [expected, write, headerOK] = INPUT;
 const key = 'rustriva_probe';
 function matches(value) {
@@ -62,35 +73,57 @@ try {
         ok = matches(write ?? expected);
     }
 } finally {
-    document.getElementById('result').textContent = ok ? 'Checked successfully' : 'Checked mismatch';
+    const finish = () => {
+        document.getElementById('result').textContent = ok ? 'Checked successfully' : 'Checked mismatch';
+    };
+    if (location.pathname === '/seed-b') {
+        // Run while parsing the first document in a newly created view.
+        fetch('TARGET/fetch', {mode: 'no-cors', credentials: 'include'}).then(finish, finish);
+    } else {
+        finish();
+    }
 }
 </script>
 """
 
 
 class Fixture(BaseHTTPRequestHandler):
+    timeout = 5
+
     def log_message(self, *_):
         pass
 
+    def parse_request(self):
+        parsed = super().parse_request()
+        if not parsed or self.command != "GET":
+            self.server.violation.set()
+        return parsed
+
     def do_GET(self):
-        cookie = self.headers.get("Cookie", "")
-        if self.server.blocked is None and self.path == "/page":
-            # A native navigation veto can happen after the request starts.
-            # A successful document would execute this distinct callback.
-            self.server.page_request.set()
-            if cookie == "rustriva_probe=" + B:
-                self.server.page_cookie.set()
-            elif cookie:
-                self.server.violation.set()
-            body = b'<!doctype html><title>Excluded</title><script>fetch("/committed")</script>'
-        elif self.server.blocked and self.path in CASES:
+        cookies = self.headers.get_all("Cookie", [])
+        if self.server.target is None or self.path in PROOFS + ("/popup", "/bounce"):
+            self.server.observe(self.path, cookies)
+        if self.server.target is None and self.path in PROBES:
+            # Report script execution back to the permitted listener. A second
+            # request to the excluded origin might itself be intercepted.
+            body = (f'<!doctype html><title>Target {self.path}</title>'
+                    '<link rel="icon" href="data:,"><p>Loaded target</p>'
+                    f'<script>fetch("{self.server.source}/committed{self.path}",'
+                    '{mode:"no-cors", credentials:"include"})</script>').encode()
+        elif self.server.target and self.path in CASES:
             expected, write = CASES[self.path]
-            wanted = "" if expected is None else "rustriva_probe=" + expected
-            inputs = json.dumps([expected, write, cookie == wanted])
-            body = (PAGE.replace("CASE", self.path).replace("BLOCKED", self.server.blocked)
+            wanted = [] if expected is None else ["rustriva_probe=" + expected]
+            inputs = json.dumps([expected, write, cookies == wanted])
+            body = (PAGE.replace("CASE", self.path).replace("TARGET", self.server.target)
                     .replace("INPUT", inputs).encode())
+        elif self.server.target and self.path == "/bounce":
+            self.send_response(302)
+            self.send_header("Location", self.server.target + "/redirect")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
         else:
-            if self.server.blocked is None or self.path in ("/popup", "/direct", "/committed"):
+            if not (self.server.target and self.path in PROOFS) and self.path != "/favicon.ico":
                 self.server.violation.set()
             self.send_response(204)
             self.end_headers()
@@ -98,7 +131,7 @@ class Fixture(BaseHTTPRequestHandler):
         try:
             self.send_page(body)
         except ConnectionError:
-            if self.server.blocked is not None:
+            if self.server.target is not None:
                 raise
 
     def send_page(self, body):
@@ -111,19 +144,43 @@ class Fixture(BaseHTTPRequestHandler):
 
 
 class Site(ThreadingHTTPServer):
+    # Drain accepted connections before the final assertion, including ones
+    # cancelled by a navigation veto after the server read the request.
+    daemon_threads = False
+
+    def observe(self, path, cookies):
+        with self.lock:
+            self.requests[path] += 1
+            self.cookies[path] += int(bool(cookies))
+            if cookies and cookies != ["rustriva_probe=" + B]:
+                self.violation.set()
+
+    def counts(self, path=None):
+        with self.lock:
+            if path is None:
+                return self.requests.total(), self.cookies.total()
+            return self.requests[path], self.cookies[path]
+
+    def reset_counts(self):
+        with self.lock:
+            self.requests = Counter()
+            self.cookies = Counter()
+
     def handle_error(self, *_):
         # Never print a request or a traceback, even on a fixture failure.
         self.violation.set()
 
 
 @contextmanager
-def site(blocked=None):
+def site(target=None):
     with Site(("127.0.0.1", 0), Fixture) as server:
-        server.blocked = blocked
+        server.target = target.origin if target else None
         server.origin = f"http://127.0.0.1:{server.server_port}"
+        if target:
+            target.source = server.origin
         server.violation = threading.Event()
-        server.page_request = threading.Event()
-        server.page_cookie = threading.Event()
+        server.lock = threading.Lock()
+        server.reset_counts()
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -131,7 +188,6 @@ def site(blocked=None):
         finally:
             server.shutdown()
             thread.join()
-        require(not server.violation.is_set(), "Unexpected popup, denied request or fixture error")
 
 
 class Client(smoke.Client):
@@ -139,12 +195,16 @@ class Client(smoke.Client):
         reply = await super().request(method, **params)
         encoded = json.dumps(reply)
         require(A not in encoded and B not in encoded, "Storage marker in MCP result")
+        if method == "tools/list":
+            tools = [tool["name"] for tool in reply["tools"]]
+            require(len(tools) == 14 and set(tools) == {"browser_" + name for name in smoke.TOOLS},
+                    "Unexpected agent tool surface")
         return reply
 
 
 class Sandbox:
     def __init__(self, root):
-        # All three processes share the same roots. Giving each one its own
+        # All processes share the same roots. Giving each one its own
         # home could conceal an accidental fallback to the regular profile.
         home = root / "home"
         local = home / "AppData/Local"
@@ -167,13 +227,18 @@ class Sandbox:
         dirs = {p for p in self.scratch.iterdir() if p.name.startswith("rustriva-agent-")}
         require(len(dirs) == count and all(not p.is_symlink() and p.is_dir() for p in dirs),
                 "Unexpected number of disposable profiles")
+        for directory in dirs:
+            require(not any(os.path.lexists(directory / name)
+                            for name in ("Imports", "profile.lock", "profile.sqlite")),
+                    "Desktop profile or import destination opened in agent mode")
         return dirs
 
     @asynccontextmanager
-    async def browser(self, executable, origin, *, active=0):
+    async def browser(self, executable, *origins, active=0):
         before = self.check(active)
+        allowed = [arg for origin in origins for arg in ("--allow-origin", origin)]
         process = await asyncio.create_subprocess_exec(
-            str(executable), "--hidden", "--mcp", "--allow-origin", origin,
+            str(executable), "--hidden", "--mcp", *allowed,
             cwd=self.scratch.parent, env=self.env, limit=2**20,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -184,6 +249,7 @@ class Sandbox:
             await client.initialize()
             require(before < self.check(active + 1), "Live profile replaced")
             yield client
+            self.check(active + 1)
         finally:
             process.stdin.close()
             try:
@@ -216,6 +282,42 @@ async def clean_start(client):
     return spaces, tabs
 
 
+async def probe_network(client, site, *, permitted):
+    for name, marker, path in (("Frame", "Frame requested", "/frame"),
+                               ("Navigate", "Requested", "/page"),
+                               ("Redirect", "Redirected", "/redirect")):
+        page = await client.page("/read-b", "Checked successfully")
+        await client.call("click", index=smoke.control(page, name, "button"))
+        if permitted and path != "/frame":
+            await client.page("Target " + path, "Loaded target")
+        else:
+            await client.page("/read-b", marker)
+        if permitted:
+            for _ in range(100):
+                if site.counts("/committed" + path) == (1, 1):
+                    break
+                await asyncio.sleep(0.05)
+            else:
+                raise IsolationError("Missing document execution in positive control")
+            if path == "/page":
+                await visit(client, site.origin, "/read-b")
+        else:
+            # A snapshot immediately after a click can still see the previous
+            # document. Also count any late requests through process shutdown.
+            await asyncio.sleep(0.5)
+            await client.page("/read-b", marker)
+
+
+async def control(executable, sandbox, site):
+    # Repeat the same actions with explicit consent for both ports. A dead
+    # listener, missing cookie or broken page script must not yield a pass.
+    async with sandbox.browser(executable, site.origin, site.target) as client:
+        await clean_start(client)
+        await visit(client, site.origin, "/seed-b")
+        await visit(client, site.origin, "/read-b")
+        await probe_network(client, site, permitted=True)
+
+
 async def exercise(executable, sandbox, site):
     origin = site.origin
     async with sandbox.browser(executable, origin) as first:
@@ -232,20 +334,25 @@ async def exercise(executable, sandbox, site):
             await second.denied("select_workspace", id=workspace)
             await second.denied("select_tab", id=tab)
             await second.denied("close_tab", id=tab)
+            # Toolbar messages must never become MCP tools. A rejected
+            # synthetic confirmation must not echo its marker in the reply.
+            await second.denied("preview_import")
+            await second.denied("import_history")
+            await second.denied("apply_import", token=B, duplicate=False)
+            await second.denied("undo_import", token=B)
+            await second.denied("cancel_import")
             require(await clean_start(second) == (spaces, tabs), "Denied action changed state")
+            sandbox.check(2)
             await visit(second, origin, "/seed-b")
             await visit(first, origin, "/read-a")
             await visit(second, origin, "/read-b")
             sandbox.check(2)
-            await second.denied("navigate", url=site.blocked + "/direct")
+            await second.denied("navigate", url=site.target + "/direct")
             await second.denied("navigate", url="file:///rustriva-isolation-unavailable")
             page = await second.page("/read-b", "Checked successfully")
             await second.call("click", index=smoke.control(page, "Popup", "button"))
-            page = await second.page("/read-b", "Attempted")
-            await second.call("click", index=smoke.control(page, "Navigate", "button"))
-            # An immediate snapshot can still see the previous document.
-            await asyncio.sleep(0.5)
-            await second.page("/read-b", "Requested")
+            await second.page("/read-b", "Attempted")
+            await probe_network(second, site, permitted=False)
             require((await second.inventory("tabs"))[1].keys() == tabs.keys(), "Extra tab opened")
             await visit(second, origin, "/resume")
         require((await first.inventory("workspaces"))[0] == workspace
@@ -257,6 +364,40 @@ async def exercise(executable, sandbox, site):
         await visit(fresh, origin, "/fresh")
 
 
+def measure(executable, sandbox, source, target, *, permitted):
+    label = "Permitted" if permitted else "Excluded"
+    scenario = control if permitted else exercise
+    try:
+        asyncio.run(asyncio.wait_for(scenario(executable, sandbox, source), 120))
+    finally:
+        for listener, paths in ((target, PROBES + ("/direct",)),
+                                (source, ("/bounce", "/popup") + PROOFS)):
+            for path in paths:
+                requests, cookies = listener.counts(path)
+                print(f"{label} scenario {path} GET={requests} with_cookie={cookies}")
+        requests, cookies = target.counts()
+        print(f"{label} destination total GET={requests} with_cookie={cookies}")
+    sandbox.check(0)
+
+
+def verify(source, target, *, permitted):
+    require(not source.violation.is_set() and not target.violation.is_set(),
+            "Foreign cookie, unexpected request or fixture error")
+    require(source.counts("/bounce") == (1, 1), "Redirect was not exercised")
+    require(target.counts("/direct") == source.counts("/popup") == (0, 0),
+            "Direct MCP or popup request reached a listener")
+    expected = (1, 1) if permitted else (0, 0)
+    require(all(source.counts(path) == expected for path in PROOFS),
+            "Unexpected document execution count")
+    if permitted:
+        require(all(target.counts(path) == expected for path in PROBES),
+                "Missing cross-port request or cookie in positive control")
+    elif sys.platform == "win32":
+        require(target.counts() == (0, 0), "Request reached the excluded Windows destination")
+    elif target.counts()[0]:
+        print("LIMIT: WKWebView sent traffic to the excluded port. See destination counts.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
@@ -265,14 +406,17 @@ def main():
     require(executable.is_file(), "Missing browser executable")
     with tempfile.TemporaryDirectory(prefix="rustriva-iso-") as directory:
         sandbox = Sandbox(Path(directory).resolve())
-        with site() as blocked, site(blocked.origin) as allowed:
-            asyncio.run(asyncio.wait_for(exercise(executable, sandbox, allowed), 120))
-        sandbox.check(0)
-    print("PASS: simultaneous MCP sessions, cookies, local storage, denied MCP targets, "
-          "popup probe, profile cleanup and fresh start")
-    print("Page-initiated navigation to excluded port, "
-          f"requests observed={int(blocked.page_request.is_set())}, "
-          f"same-session cookie observed={int(blocked.page_cookie.is_set())}")
+        # Keep the same listeners and URLs for both runs. Only reset traffic
+        # counts after the positive-control process has exited successfully.
+        with site() as target, site(target) as source:
+            measure(executable, sandbox, source, target, permitted=True)
+            verify(source, target, permitted=True)
+            source.reset_counts()
+            target.reset_counts()
+            measure(executable, sandbox, source, target, permitted=False)
+        verify(source, target, permitted=False)
+    print("PASS: 14 MCP tools, simultaneous sessions, cookies, local storage, "
+          "denied MCP targets, popup, document checks, profile cleanup and fresh start")
 
 
 if __name__ == "__main__":

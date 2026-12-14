@@ -18,13 +18,13 @@ jobs:
             python: python3
             script: tools/package-macos-preview.py
             archive: Rustriva-macOS-arm64.zip
-            previous: target/baseline/target/release/rustriva
+            previous: target/release/rustriva
           - os: windows-2025
             platform: windows-x64
             python: python
             script: tools/package-windows-preview.py
             archive: Rustriva-Windows-x64.zip
-            previous: target/baseline/target/release/rustriva.exe
+            previous: target/release/rustriva.exe
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     env:

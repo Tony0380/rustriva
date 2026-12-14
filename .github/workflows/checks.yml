@@ -60,3 +60,5 @@ jobs:
         run: ${{ matrix.python }} -B tools/smoke-browser.py ${{ matrix.binary }}
       - name: Check concurrent sessions and report navigation side effects
         run: ${{ matrix.python }} -I -B -S tools/check-isolation.py ${{ matrix.binary }}
+      - name: Confirm, reopen and undo imports without loading documents
+        run: ${{ matrix.python }} -I -B -S -W error bench/import_workload.py ${{ matrix.binary }} --runs 1

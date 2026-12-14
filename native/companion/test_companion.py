@@ -20,6 +20,51 @@ COMPLETE = {"status": "pass", "phase": "verified",
 
 
 class CompanionTests(unittest.TestCase):
+    def test_unpacked_versions_change_only_the_version(self):
+        manifest = json.loads((probe.HERE / "manifest.json").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory(prefix="rustriva-version-test-") as work:
+            root = Path(work)
+            (root / "companion").mkdir()
+            for version in ("0.1.0", "0.1.1", "0.1.2"):
+                probe.publish_version(root, version)
+                staged = json.loads((root / "companion/manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(staged, {**manifest, "version": version})
+                self.assertEqual(probe.extension_origin(staged), ORIGIN)
+                self.assertNotIn("update_url", staged)
+
+    def test_profile_report_requires_matching_launch_and_runtime_version(self):
+        report = {"launch": "recover", "version": "0.1.2", "tab": 1, "document": "A1" * 16}
+        self.assertEqual(probe.validate_profile(report, "recover", "0.1.2"), (1, report["document"]))
+        for change in ({"launch": "interrupt"}, {"version": "0.1.1"}, {"tab": True}, {"tab": -1},
+                       {"tab": 2**31}, {"document": "A" * 31}, {"document": "Z" * 32},
+                       {"document": 42}, {"extra": True}, {"failed": "private-canary"}):
+            with self.assertRaises(probe.Failed) as failure:
+                probe.validate_profile({**report, **change}, "recover", "0.1.2")
+            self.assertNotIn("private-canary", str(failure.exception))
+
+    def test_profile_cookie_and_one_load_per_launch(self):
+        with tempfile.TemporaryDirectory(prefix="rustriva-cookie-test-") as work:
+            with probe.fixture(Path(work), probe.ProfileFixture) as (server, _, _):
+                server.cookies, server.loaded = ["owner=expected"], False
+
+                def visit(cookie):
+                    conn = HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+                    try:
+                        conn.request("GET", "/start/" + server.run, headers={"Cookie": cookie})
+                        response = conn.getresponse()
+                        response.read()
+                        return response.status
+                    finally:
+                        conn.close()
+
+                self.assertEqual(visit("owner=foreign"), 403)
+                self.assertFalse(server.loaded)
+                self.assertIsInstance(server.reports.get_nowait(), probe.Failed)
+                self.assertEqual(visit("owner=expected"), 200)
+                self.assertTrue(server.loaded)
+                self.assertEqual(visit("owner=expected"), 403)
+                self.assertIsInstance(server.reports.get_nowait(), probe.Failed)
+
     def test_identity_and_scope(self):
         manifest = json.loads((probe.HERE / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(probe.extension_origin(manifest), ORIGIN)

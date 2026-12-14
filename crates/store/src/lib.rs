@@ -11,6 +11,7 @@ use std::{
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
+pub mod import;
 mod profile;
 pub use profile::{Command, ProfileCommit, ProfileIntent, ProfileReceipt, ProfileStore, Recovered};
 
@@ -109,6 +110,9 @@ impl Store {
     fn open_schema(directory: &Path, profile: u128, schema: Schema) -> Result<Self, StoreError> {
         if profile == 0 {
             return Err(StoreError::InvalidId);
+        }
+        if import::reserved(directory) {
+            return Err(StoreError::RecoveryRequired);
         }
         let lock = directory.join("profile.lock");
         let (writer, first_use) = match File::create_new(&lock) {

@@ -30,11 +30,34 @@
     get("options").click();
     check(focused("compact") && get("preview").offsetWidth > 0 && !get("preview").disabled);
     check(get("preview").textContent === "Preview import…");
+    check(get("import-history").offsetWidth > 0 && name(get("import-history")) === "Import history");
     const regular = state;
     window.render({ ...regular, agent: true });
-    check(get("preview").disabled && get("save").hidden);
+    check(get("preview").disabled && get("import-history").disabled && get("save").hidden);
+    window.renderImport({ kind: "history", batches: [] });
+    check(!get("import-dialog").open);
     window.render(regular);
     check(key("Escape") && focused("options"));
+    // Scripted presentation only. The separate import check crosses the native boundary.
+    const errorView = (code, title, action) => {
+        window.renderImport({ kind: "error", error: code });
+        check(get("import-dialog").open && get("import-title").textContent === title);
+        check(focused("import-title") && get("import-action").textContent === action);
+        check(get("import-summary").hidden && get("import-batches").hidden);
+        window.renderImport(null);
+        check(focused("options"));
+    };
+    errorView("conflict", "Couldn’t undo this import", "Import history");
+    errorView("stale", "Preview out of date", "Choose files…");
+    errorView("staleUndo", "Refresh import history", "Import history");
+    errorView("uncertain", "Check import history", "Import history");
+    errorView("synthetic-private-value", "Import unavailable", "Import history");
+    check(!get("import-dialog").textContent.includes("synthetic-private-value"));
+    window.renderImport({ kind: "preview", token: "synthetic", duplicate: false,
+        summary: { has_favorites: true, has_session: false, folders: 0, favorites: 0, skipped: 1 } });
+    check(get("favorites-counts").textContent === "0 folders · 0 favorites · 1 link excluded");
+    check(get("session-counts").textContent === "No file selected" && get("import-action").disabled);
+    window.renderImport(null);
     get("new-workspace").click();
     check(focused("name") && get("location").hidden);
     get("name").value = "   ";
@@ -68,6 +91,19 @@
     check(name(get("tabs")) === "Schede" && name(pick(1)) === "Nuova scheda · Scheda 2 di 2");
     check(document.activeElement === pick(1) && get("space-name").textContent === "Synthetic");
     check(name(get("name")) === "Nome dell’area di lavoro" && name(get("cancel")) === "Annulla");
+    errorView("conflict", "Impossibile annullare l’importazione", "Cronologia importazioni");
+    errorView("stale", "Anteprima da aggiornare", "Scegli file…");
+    errorView("staleUndo", "Aggiorna la cronologia", "Cronologia importazioni");
+    errorView("recovery", "Importazione non disponibile", "Cronologia importazioni");
+    errorView("private", "Importazione non disponibile", "Scegli file…");
+    check(name(get("import-history")) === "Cronologia importazioni");
+    window.renderImport({ kind: "preview", token: "synthetic", duplicate: false,
+        summary: { has_favorites: false, has_session: true, windows: 1, tabs: 1, pinned: 0, groups: 0,
+            labeled: 1, ambiguous: 0 } });
+    check(get("favorites-counts").textContent === "Nessun file selezionato");
+    check(get("session-counts").textContent === "1 finestra · 1 scheda · 0 schede fissate · 0 gruppi");
+    check(!get("import-action").disabled);
+    window.renderImport(null);
 
     // Simulate a lazy restore in the toolbar only. Never submit the fixture or change the book.
     const original = state;

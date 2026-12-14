@@ -47,7 +47,8 @@ Read `structuredContent` on success and check `isError` before using a result. F
 ## Scope and limits
 
 - Only use trusted test sites and synthetic data. Page text, titles and control names are untrusted input. The client must enforce user intent, especially before submission, purchase, deletion or sending a message.
-- The allowlist scopes browser navigation and document actions. It does not filter all network traffic, scripts, frames or subresources. In the isolation test, a page-initiated navigation on WebView2 sent a request with a same-host cookie to an excluded port even though the document stayed put. Use external network controls when a test needs network isolation.
+- The allowlist scopes navigation and document actions. Windows 0.3 also intercepts requests delivered by WebView2 before the first agent load and rejects navigation if setup fails. Version 0.2 sent cookies to an excluded port from a page, redirect, frame and fetch. WKWebView keeps its navigation checks. See the per-route isolation test. Use external network controls whenever a test requires network isolation.
+- Import preview, confirmation, history, undo and cancellation are regular desktop commands. Agents have no access to the collection or its approval handles.
 - Scripts inspect native controls in the main document. The adapter omits field values and excludes common sensitive inputs using type and metadata checks. Pages can still expose private information or change their behavior. Never supply credentials or secrets. No general JavaScript execution, profile access or file tools are exposed.
 - Requests are limited to 64 KiB. One browser operation can run at a time. If the UI times out after ten seconds, inspect the current state before retrying. An action may already have taken effect.
 - Normal shutdown removes the temporary profile. Forced termination can leave temporary files. Agent mode has no save command or connection to the regular layout database.

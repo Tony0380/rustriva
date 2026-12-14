@@ -2,9 +2,14 @@
 
 **The test case.** A user has separate personal and work profiles. The personal profile has an open workspace and a closed one. The open workspace contains a pinned tab, a collapsed group, and two copies of the same page used for different tasks. The user needs to select what to move, review exclusions, and reopen the same arrangement after restarting. Work data must stay in the work profile. Edge must remain usable throughout.
 
-In a regular 0.2 window choose **Browser options → Preview import**. Select an Edge favorites HTML export, a Rustriva v1 session JSON file, or one of each. The read-only preview shows counts and exclusions without opening pages or changing your layout. Each file is limited to 16 MiB. The picker is disabled for agents.
+In a regular 0.3 window choose **Browser options → Preview import**. Select an Edge favorites HTML export, a Rustriva v1 session JSON file, or one of each. Use synthetic data. Each file is limited to 16 MiB. The preview reads the selected files once and shows counts and exclusions. Cancel to discard the review. The inspector remains read-only.
 
-Try both [favorites.html](../fixtures/favorites.html) and [session-v1.json](../fixtures/session-v1.json) together. Expect four favorites, three folders, one skipped link, four tabs and two windows. The JSON file is a Rustriva interchange format. Live Edge collection, closed workspaces, synced tabs, destination writes and undo are outside this preview.
+1. Select both [favorites.html](../fixtures/favorites.html) and [session-v1.json](../fixtures/session-v1.json). Expect three folders, four favorites, one skipped link, two window layouts and four tabs. The JSON file is a Rustriva interchange format.
+2. Choose **Import to collection** within five minutes to store the reviewed copy locally. The browser verifies the saved items after reopening the collection. Source files, tabs and workspaces stay unchanged. Imported URLs never open during import.
+3. Open **Browser options → Import history** after a restart or an interrupted operation. Check the newest entry before retrying. Selecting the same pair while the first copy is active requires a separate checkbox and **Import another copy**.
+4. Choose **Undo…** on the desired entry and confirm **Undo import**. A changed item prevents the entire undo. An undone entry keeps a receipt. See recovery and conflicts.
+
+This preview stores titles and addresses without application-level encryption. The collection exposes counts, history and undo. Opening its items as live tabs, identifying closed Edge workspaces and reading synced tabs remain future work. Agent sessions have no access to the picker or import commands.
 
 ## Edge compatibility baseline
 
@@ -46,7 +51,7 @@ Only the two readers specified below are implemented. The other paths describe e
 
 | Data | Proposed path | What to verify or disclose |
 | --- | --- | --- |
-| Favorites and folders | HTML preview today, optional `bookmarks` API later | Empty folders, order, Unicode titles, addresses, and duplicates. Dates, icons, and toolbar placement need separate mapping |
+| Favorites and folders | Confirmed HTML copy today, optional `bookmarks` API later | Empty folders, order, Unicode titles, addresses, and duplicates. Dates, icons, and toolbar placement need separate mapping |
 | Open windows and tabs | Rustriva v1 reader today, future producer using `windows` and `tabs` | Preserve position, address, pin state, and selection. Report internal, private, or unreadable pages before transfer |
 | Tab groups | Combine `tabGroups` and `tabs.groupId` in the selected profile | Preserve name, color, and collapsed state. Remap temporary IDs and distinguish saved groups that are closed |
 | Open workspaces | Capture authorized windows and confirm each workspace name and color | No dedicated enumeration API found. Ask for explicit labels where metadata is unavailable |

@@ -21,7 +21,8 @@ def check(*args, timeout=120):
 def main():
     if sys.platform != "win32" or platform.machine().lower() not in ("amd64", "x86_64"):
         sys.exit("Run this preview build on Windows x64.")
-    if PACKAGE.exists() or (OUT / "windows-x64.json").exists():
+    if PACKAGE.exists() or any((OUT / f"windows-x64{suffix}.json").exists()
+                               for suffix in ("", "-imports")):
         sys.exit("A preview or measurement file already exists.")
     check("cargo", "build", "--release", "--locked", "-p", "rustriva", "-p", "rustriva-inspect",
           timeout=900)
@@ -51,6 +52,8 @@ def main():
         for script in ("tools/smoke-browser.py", "tools/check-isolation.py"):
             print(check(sys.executable, "-I", "-B", "-S", script, browser,
                         timeout=320).decode("utf-8").strip())
+        check(sys.executable, "-I", "-B", "-S", "-W", "error", "bench/import_workload.py",
+              browser, "--runs", "3", "--output", OUT / "windows-x64-imports.json", timeout=190)
         check(sys.executable, "-I", "-B", "-S", "-W", "error", "bench/workloads.py",
               browser, "--runs", "3", "--output", OUT / "windows-x64.json", timeout=360)
         print(f"SHA256 {hashlib.sha256(archive.read_bytes()).hexdigest()} {archive.name}")

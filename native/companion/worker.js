@@ -114,6 +114,16 @@ async function state(id, label, initialize = false) {
     return frame.documentId;
 }
 
+async function checkNativeMove(id, documentId) {
+    const [frame] = await scripting.executeScript({
+        target: {tabId:id, documentIds:[documentId]},
+        args: [phase],
+        func: marker => { document.title = marker; },
+    });
+    requireCheck(frame?.documentId === documentId && frame.frameId === 0);
+    await until(async () => (await tabs.get(id)).title === "confirmed");
+}
+
 const tab = (id, active = false, pinned = false, group = -1) => [id, active, pinned, group];
 const seen = (kind, id) => events.some(e => e.id === id && e.kind === kind);
 
@@ -205,6 +215,7 @@ async function start() {
     const expected = [[tab(a,true)], [tab(c,false,true),tab(b,true)]];
     await reconcile([left,right],expected);
     requireCheck(await state(b,"second") === docB && await state(a,"first") === docA);
+    if (combined) await checkNativeMove(b, docB);
 
     phase = "sleep";
     await storage.session.set({checkpoint:{
@@ -222,6 +233,7 @@ async function resume() {
     suspended = true;
     await reconcile([left,right], expected);
     requireCheck(await state(a,"first") === docA && await state(b,"second") === docB);
+    if (combined) await checkNativeMove(b, docB);
 
     phase = "close";
     await tabs.remove(b);

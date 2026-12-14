@@ -7,6 +7,7 @@ use url::Url;
 pub enum Check {
     Toolbar,
     Engine(u16),
+    Import(u16),
 }
 
 pub struct Options {
@@ -52,6 +53,12 @@ impl Options {
     pub fn parse(args: Vec<String>) -> Result<Self, String> {
         let check = match args.as_slice() {
             [flag] if flag == "--check-shell" => Some(Check::Toolbar),
+            [flag, port] if flag == "--check-import" => Some(Check::Import(
+                port.parse()
+                    .ok()
+                    .filter(|n: &u16| *n != 0)
+                    .ok_or("Expected a nonzero fixture port.")?,
+            )),
             [flag, port] if flag == "--check-engine" => Some(Check::Engine(
                 port.parse::<u16>()
                     .ok()
@@ -62,7 +69,7 @@ impl Options {
         };
         if let Some(check) = check {
             let mut sites = BTreeSet::new();
-            if let Check::Engine(port) = check {
+            if let Check::Engine(port) | Check::Import(port) = check {
                 sites.insert(format!("http://127.0.0.1:{port}"));
             }
             return Ok(Self {
@@ -184,6 +191,8 @@ mod tests {
         assert!(options.access.allows("http://127.0.0.1:8123/duplicate"));
         assert!(!options.access.allows("https://example.org/"));
         for bad in [
+            "--check-import 0",
+            "--check-import 80 --mcp",
             "--check-engine 0",
             "--check-engine https://example.org",
             "--check-engine 80 --mcp",

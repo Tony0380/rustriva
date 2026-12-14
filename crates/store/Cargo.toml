@@ -6,6 +6,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+getrandom = "0.4"
 rusqlite = { workspace = true, features = ["backup"] }
 rustriva-core.workspace = true
 serde.workspace = true

@@ -143,6 +143,87 @@ input::placeholder { opacity: 1; color: var(--muted) }
   #creator { padding-left: 3px }
   #assign { max-width: 155px }
 }
+@media (max-width: 640px) {
+  #settings svg { display: none }
+  #settings { font-size: 12px }
+}
+@media (max-width: 540px) {
+  #settings svg { display: block }
+  #settings span { display: none }
+}
+
+#import-dialog {
+  width: min(516px, calc(100vw - 24px)); max-width: none; max-height: calc(100vh - 24px);
+  padding: 0; overflow: hidden; color: var(--ink); background: var(--paper);
+  border: 1px solid var(--border); border-radius: 16px; line-height: 1.5;
+  box-shadow: 0 16px 54px #20150b29, 0 2px 6px #20150b14;
+}
+#import-dialog[open] { display: flex; flex-direction: column }
+body:has(#import-dialog[open]) .welcome { visibility: hidden }
+#import-dialog::backdrop { background: #211a155c }
+#import-body { padding: 24px; overflow-y: auto; overscroll-behavior: contain }
+#import-body:focus-visible { outline: 2px solid var(--accent); outline-offset: -4px; border-radius: 12px }
+#import-title { font-size: 21px; line-height: 1.25; letter-spacing: -.025em; font-weight: 650; margin: 0; outline: none }
+#import-detail { margin: 8px 0 0; color: var(--muted) }
+#import-summary, #import-batches { padding: 0; margin: 20px 0 0; border-top: 1px solid var(--border) }
+#import-summary > div { padding: 14px 0; border-bottom: 1px solid var(--border) }
+#import-summary dt { display: flex; align-items: center; gap: 10px; font-weight: 600 }
+#import-summary svg { color: var(--accent) }
+#import-summary dd { margin: 3px 0 0 28px; font-variant-numeric: tabular-nums }
+#session-coverage:empty { display: none }
+#import-limits { margin: 12px 0 0; font-size: 13px; color: var(--muted) }
+#import-repeat {
+  display: flex; flex-basis: 100%; align-items: start; gap: 10px; cursor: pointer;
+  border-radius: 8px; padding: 12px; color: var(--copper); background: var(--tint); font-weight: 550;
+}
+#duplicate { flex: none; width: 18px; height: 18px; margin: 2px 0 0; accent-color: var(--accent); cursor: pointer }
+#import-batches li { display: grid; grid-template-columns: 1fr auto; gap: 3px 12px; padding: 14px 0 }
+#import-batches li + li { border-top: 1px solid var(--border) }
+#import-batches li:last-child { padding-bottom: 0 }
+#import-batches strong { font-weight: 600 }
+#import-batches li > div, #import-batches li > span { font-size: 13px; color: var(--muted) }
+#import-batches li > :last-child { grid-column: 2; grid-row: 1 / span 2; align-self: center }
+#import-dialog footer {
+  display: flex; flex: none; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px;
+  padding: 15px 24px; border-top: 1px solid var(--border); background: var(--page);
+}
+#import-progress { margin-right: auto; color: var(--muted); font-size: 13px }
+#import-progress:empty { display: none }
+#import-dialog button {
+  padding: 7px 14px; min-height: 38px; height: auto; font-weight: 550; font-size: 14px;
+  background: var(--paper); border: 1px solid var(--border);
+}
+#import-dialog button:hover:enabled { background: var(--field); border-color: var(--muted) }
+#import-dialog #import-action { color: var(--paper); background: var(--accent); border-color: transparent; font-weight: 600 }
+#import-dialog[data-view="undo"] #import-action { background: #ad2727; color: white }
+#import-dialog #import-action:hover:enabled { filter: brightness(1.1) }
+#import-dialog button:focus-visible, #duplicate:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  #import-dialog button:hover:enabled { transform: translateY(-1px) }
+  #import-dialog button:active:enabled { transform: translateY(1px) scale(.985) }
+}
+@media (max-width: 480px) {
+  #import-body { padding: 18px }
+  #import-dialog footer { padding: 12px 18px }
+  #import-dialog button { min-height: 44px }
+  #import-dialog footer > * { width: 100% }
+}
+@media (max-height: 500px) {
+  #import-dialog { font-size: 13px; line-height: 1.35 }
+  #import-body { padding: 10px 18px }
+  #import-title { font-size: 18px }
+  #import-detail, #import-limits, #import-summary, #import-batches { margin-top: 5px }
+  #import-summary > div { padding: 5px 0 }
+  #import-summary dd { margin-top: 1px }
+  #import-dialog footer { padding: 8px 18px; gap: 8px }
+  #import-repeat { padding: 6px 10px }
+  #duplicate { margin: 0 }
+}
+@media (forced-colors: active) {
+  #import-dialog #import-action { border-color: ButtonText }
+  #import-dialog button:focus-visible, #duplicate:focus-visible { outline-color: Highlight }
+  #import-repeat { border: 1px solid CanvasText }
+}
 #message { position: absolute; right: 12px; max-width: 85%; border-radius: 8px; padding: 8px 14px; background: var(--ink); color: var(--paper); pointer-events: none }
 main { height: calc(100vh - 94px); display: grid; place-items: center; overflow-y: auto }
 .welcome { width: min(610px, 85vw); margin: 18px auto 13vh; text-align: center }

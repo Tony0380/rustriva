@@ -96,7 +96,7 @@ CEF_BOOTSTRAP_EXPORT int RunWinMain(HINSTANCE instance,
   }
   const std::wstring root(directory);
   const auto state = root + L"\\state";
-  if (!CreateDirectoryW(state.c_str(), nullptr)) {
+  if (!CreateDirectoryW(state.c_str(), nullptr) && !CanResumeTrial(root)) {
     return 11;
   }
   CefSettings settings;

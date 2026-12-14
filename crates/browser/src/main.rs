@@ -7,6 +7,8 @@ mod engine;
 mod host;
 #[cfg(any(windows, target_os = "macos", test))]
 mod import;
+#[cfg(windows)]
+mod network;
 #[cfg(any(windows, target_os = "macos", test))]
 mod options;
 #[cfg(any(windows, target_os = "macos", test))]
@@ -23,7 +25,7 @@ fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["--help"] || args == ["-h"] {
         println!(
-            "Rustriva\n\nUsage: rustriva --check-shell\n       rustriva --check-engine PORT\n       rustriva [--mcp | --mcp-http PORT] [--allow-origin ORIGIN ...] [--hidden]\n\nMCP uses a disposable browser session. List each permitted HTTP(S) origin explicitly.\nHTTP mode binds to loopback and requires RUSTRIVA_MCP_TOKEN. --hidden is for agent tests. With --mcp-http and --hidden, --exit-on-stdin-close ends a supervised session on EOF."
+            "Rustriva\n\nUsage: rustriva --check-shell\n       rustriva --check-engine PORT\n       rustriva --check-import PORT\n       rustriva [--mcp | --mcp-http PORT] [--allow-origin ORIGIN ...] [--hidden]\n\nMCP uses a disposable browser session. List each permitted HTTP(S) origin explicitly.\nHTTP mode binds to loopback and requires RUSTRIVA_MCP_TOKEN. --hidden is for agent tests. With --mcp-http and --hidden, --exit-on-stdin-close ends a supervised session on EOF."
         );
         return std::process::ExitCode::SUCCESS;
     }

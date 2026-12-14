@@ -191,7 +191,8 @@ impl Inventory {
             })
     }
 
-    pub(crate) fn summary(&self) -> Preview {
+    /// Return the redacted counts for these exact occurrences.
+    pub fn summary(&self) -> Preview {
         let favorites = self.favorites();
         let windows = self.windows().unwrap_or_default();
         let labeled = windows.iter().filter(|w| w.workspace.is_some()).count();

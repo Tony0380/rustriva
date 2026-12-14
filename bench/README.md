@@ -1,5 +1,55 @@
 # Performance probes
 
+## Reversible import
+
+[import_workload.py](import_workload.py) runs the desktop `--check-import`
+probe on Windows or macOS with Python 3.11+. Supply a trusted native build
+that includes the check. Choose a new report file or omit `--output` to print
+JSON. The last command tests the driver with synthetic Python children and
+local sockets, without a browser.
+
+```sh
+python -I -B -S -W error bench/import_workload.py target/release/rustriva.exe --runs 3 --output import-windows.json
+python3 -I -B -S -W error bench/import_workload.py target/release/rustriva --runs 3 --output import-macos.json
+python -I -B -S -W error -m unittest discover -s bench -p test_import_workload.py -v
+```
+
+Each run uses a fresh process, working directory, temporary home and
+loopback port. The desktop embeds that port in its synthetic input. Its
+single result must confirm three folders, four favorites, one skipped link,
+two layouts, four tabs and zero active batches after undo. The desktop
+checks the UI and readback. The driver validates the reported counts and
+timings, exit status, removal of the disposable profile, absence of the
+regular profile in the temporary home and final scratch cleanup.
+
+The driver sends one HTTP control before launch and another after a 250 ms
+post-exit observation window. Both must receive the expected response on
+the same listener. Every other accepted TCP connection fails the trial,
+including an idle preconnect. The server counts any data as one request
+and closes the connection, regardless of method or path. A favicon or
+subresource fetch therefore fails too. These counters cover only the
+fixture port during the observation window. They cannot attribute traffic
+to a process, detect requests to other destinations or prove network
+isolation.
+
+All launches count, including the first. The default is three runs, with
+1 to 30 allowed. The desktop reports apply, same-process reopen and undo
+in microseconds. The driver's monotonic launch-to-exit time includes process
+creation, the whole native check, stdout closure and shutdown. It excludes
+the control requests and post-exit wait. The 50-second timeout starts after
+process creation. On timeout the driver kills only its child and allows
+five seconds to reap it. OS process creation can block.
+
+Exit 0 requires a complete series and matching executable hashes before and
+after. Only complete reports have medians in milliseconds. Exit 1 retains
+the first failed trial or reports a binary change. Exit 2 indicates invalid
+usage or failure to prepare, verify or write the report. Reports omit
+paths, ports, process IDs, raw requests, child output and exception text.
+Keep the build revision, compiler settings and engine version with the
+report. Cache state and background load can vary. This small synthetic
+workflow measures neither restart recovery nor live migration. It provides
+no process-tree resource measurements or browser speed comparison.
+
 ## Bounded tab workloads
 
 [workloads.py](workloads.py) exercises the actual hidden Wry browser using the

@@ -13,7 +13,7 @@
   <a href="docs/migration.md">Migration</a>
 </p>
 
-**Developer preview 0.2.0.** Rustriva brings Edge-style tabs and workspaces to a Rust browser shell with built-in MCP support. The current build renders pages with WebView2 on Windows and WKWebView on macOS. Use test data while the browser is in development.
+**Developer preview 0.3.0.** Rustriva brings Edge-style tabs and workspaces to a Rust browser shell with built-in MCP support. The current build renders pages with WebView2 on Windows and WKWebView on macOS. Use test data while the browser is in development.
 
 ## Features
 
@@ -21,7 +21,7 @@
 - Create, rename and delete workspaces. Pin and reorder tabs, organize them in colored groups and collapse groups you want to set aside.
 - Save layouts, active tabs, language and compact mode locally. Restored pages load on demand.
 - Control an isolated browser session through 14 built-in [MCP tools](docs/mcp.md) over stdio or authenticated loopback HTTP.
-- Preview Edge favorites exports and Rustriva session files in the browser or with the [read-only inspector](docs/migration.md).
+- [Import Edge favorites and saved Rustriva sessions](docs/migration.md) into a separate local collection. Review the counts, confirm a copy and undo it from import history.
 
 ## Quick start
 
@@ -31,7 +31,7 @@ Install [Rust stable](https://rustup.rs/). On Windows, install the MSVC C++ buil
 cargo run --locked -p rustriva
 ```
 
-Use the workspace menu to create a workspace and the selected tab’s menu to pin, move or group it. Choose **Save** before quitting. Saved URLs can include private query parameters.
+Use the workspace menu to create a workspace and the selected tab’s menu to pin, move or group it. Choose **Save** before quitting. Use **Browser options → Preview import** to try the sample files. Saved and imported URLs can include private query parameters.
 
 This preview uses a separate local profile. Edge Sync, account linking, live migration and extension installation are unavailable.
 

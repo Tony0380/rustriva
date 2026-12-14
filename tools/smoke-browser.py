@@ -48,7 +48,20 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_GET(self):
         url = urlsplit(self.path)
-        if url.path == "/route":
+        if url.path == "/redirect-commit":
+            self.send_response(302)
+            self.send_header("Location", "/landing")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if url.path == "/landing":
+            title = "Committed fixture"
+            body = """<p>Active document</p>
+            <button onclick="history.replaceState(null, '', '#retained')">Update</button>"""
+        elif url.path == "/gone":
+            title = "Gone fixture"
+            body = "<p>Controlled response</p>" + " " * 1024
+        elif url.path == "/route":
             title = "Route fixture"
             body = FORM + """
             <p>Original route</p><script>
@@ -80,7 +93,7 @@ class Fixture(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         data = f'<!doctype html><meta charset="utf-8"><title>{title}</title>{body}'.encode()
-        self.send_response(200)
+        self.send_response(410 if url.path == "/gone" else 200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(data)))
@@ -268,7 +281,27 @@ def control(page, name, role):
     return matches[0]
 
 
+async def require_address(client, expected):
+    deadline = asyncio.get_running_loop().time() + 6
+    while asyncio.get_running_loop().time() < deadline:
+        active, tabs = await client.inventory("tabs")
+        if tabs[active]["address"] == expected:
+            return
+        await asyncio.sleep(0.1)
+    raise RuntimeError("The active tab never reported the committed URL")
+
+
 async def exercise_page(client, origin):
+    await client.call("navigate", url=origin + "/redirect-commit")
+    landing = await client.page("Committed fixture", "Active document")
+    await require_address(client, origin + "/landing")
+    await client.call("click", index=control(landing, "Update", "button"))
+    await require_address(client, origin + "/landing#retained")
+    await client.call("navigate", url=origin + "/gone")
+    await client.page("Gone fixture", "Controlled response")
+    await require_address(client, origin + "/gone")
+    print("PASS: committed redirect, same-document URL readback and HTTP 410 document")
+
     # The original document, address, node, label and position all survive this
     # route change. A control observed before it must still be retired.
     await client.call("navigate", url=origin + "/route")

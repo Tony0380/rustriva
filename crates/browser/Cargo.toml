@@ -6,6 +6,8 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+rustriva-transfer.workspace = true
+rustriva-identity.workspace = true
 rustriva-mcp.workspace = true
 rustriva-core.workspace = true
 rustriva-store.workspace = true
@@ -24,6 +26,9 @@ wry = { version = "0.58.2", default-features = false }
 tao = { version = "0.38", default-features = false, features = ["rwh_06"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 base64 = "0.22"
+
+[target.'cfg(windows)'.dependencies]
+rustriva-webview2-filter = { path = "../webview2-filter" }
 
 [lints]
 workspace = true

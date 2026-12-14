@@ -2095,7 +2095,7 @@ dependencies = [
 
 [[package]]
 name = "rustriva"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom",
@@ -2104,8 +2104,11 @@ dependencies = [
  "rustriva-core",
  "rustriva-desktop",
  "rustriva-edge-import",
+ "rustriva-identity",
  "rustriva-mcp",
  "rustriva-store",
+ "rustriva-transfer",
+ "rustriva-webview2-filter",
  "serde",
  "serde_json",
  "sha2",
@@ -2117,18 +2120,21 @@ dependencies = [
 
 [[package]]
 name = "rustriva-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
  "url",
 ]
 
 [[package]]
 name = "rustriva-desktop"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "rustriva-edge-import"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "html5gum",
  "rustriva-core",
@@ -2138,18 +2144,18 @@ dependencies = [
 
 [[package]]
 name = "rustriva-identity"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "rustriva-inspect"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rustriva-edge-import",
 ]
 
 [[package]]
 name = "rustriva-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -2165,8 +2171,9 @@ dependencies = [
 
 [[package]]
 name = "rustriva-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
+ "getrandom",
  "rusqlite",
  "rustriva-core",
  "serde",
@@ -2176,8 +2183,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustriva-transfer"
+version = "0.3.0"
+dependencies = [
+ "getrandom",
+ "rustriva-core",
+ "rustriva-edge-import",
+ "rustriva-store",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "rustriva-trust"
-version = "0.2.0"
+version = "0.3.0"
+
+[[package]]
+name = "rustriva-webview2-filter"
+version = "0.3.0"
+dependencies = [
+ "webview2-com",
+ "windows",
+ "wry",
+]
 
 [[package]]
 name = "rustversion"

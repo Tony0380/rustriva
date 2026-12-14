@@ -100,7 +100,7 @@ int main(int argc, char** argv) {
       return 11;
     }
     const auto state = std::string(root) + "/state";
-    if (mkdir(state.c_str(), 0700) != 0) {
+    if (mkdir(state.c_str(), 0700) != 0 && !CanResumeTrial(root)) {
       return 11;
     }
     CefSettings settings;
