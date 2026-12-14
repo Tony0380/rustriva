@@ -66,6 +66,9 @@ pub struct Window {
     pub layout: TabLayout,
 }
 
+pub mod bindings;
+pub mod identity;
+pub mod intents;
 pub mod workspaces;
 
 #[derive(Clone, PartialEq, Eq)]

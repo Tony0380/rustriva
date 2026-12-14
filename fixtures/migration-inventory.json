@@ -1,0 +1,43 @@
+{
+  "description": "Hand-authored synthetic reference for favorites.html and session-v1.json. Only those two explicit files are supplied to the reader. Source-only items test discovery gaps.",
+  "observed": {
+    "folders":       { "total": 3, "eligible": 3, "ambiguous": 0 },
+    "favorites":     { "total": 5, "eligible": 4, "ambiguous": 0, "excluded": { "missing_href": 0, "unsupported_scheme": 1, "invalid_or_unsafe_address": 0 } },
+    "windows":       { "total": 2, "eligible": 2, "ambiguous": 0 },
+    "window_labels": { "total": 2, "eligible": 1, "ambiguous": 1 },
+    "groups":        { "total": 1, "eligible": 1, "ambiguous": 0 },
+    "tabs":          { "total": 4, "eligible": 4, "ambiguous": 0 },
+    "pinned_tabs":   { "total": 1, "eligible": 1, "ambiguous": 0 }
+  },
+  "source_only": {
+    "favorite_metadata": { "reason": "UnmappedMetadata", "items": [{ "path": [0], "toolbar": true }] },
+    "open_workspaces": { "reason": "NoWorkspaceIdentity", "items": [{ "id": "project-a", "window": 0 }] },
+    "closed_workspaces": { "reason": "NotInFormat", "items": [{ "id": "project-b", "name": "Archive", "color": "violet", "tabs": ["https://example.net/archive"] }] },
+    "saved_groups": { "reason": "NotInFormat", "items": [{ "name": "Reference", "open": false }] },
+    "remote_tabs": { "reason": "NotInFormat", "items": ["https://example.net/remote"] },
+    "tab_history": { "reason": "NotInFormat", "items": [{ "path": [0, 0], "previous": "https://example.org/study" }, { "path": [1, 0], "previous": "https://example.org/news" }] },
+    "legacy_workspaces": { "reason": "NotInFormat", "items": [{ "name": "Retired project", "version": 1 }] },
+    "collection_links": { "reason": "NotInFormat", "items": ["https://example.net/collection"] },
+    "collection_notes": { "reason": "NotInFormat", "items": ["Synthetic archive note"] }
+  },
+  "favorites": [
+    { "path": [0], "folder": "Favorites bar" },
+    { "path": [0, 0], "title": "Home", "url": "https://example.org/" },
+    { "path": [0, 1], "folder": "Research & teaching" },
+    { "path": [0, 1, 0], "title": "Cafés & museums", "url": "https://example.org/a?x=1&y=2" },
+    { "path": [0, 1, 1], "title": "Home", "url": "https://example.org/" },
+    { "path": [0, 1, 2], "excluded": "UnsupportedScheme" },
+    { "path": [0, 2], "folder": "Empty folder" },
+    { "path": [1], "title": "Other favorites", "url": "https://example.net/" }
+  ],
+  "windows": [
+    { "label": ["University", "teal"], "groups": [{ "id": 7, "title": "Databases", "color": "blue", "collapsed": false }] },
+    { "label": null, "groups": [] }
+  ],
+  "tabs": [
+    { "path": [0, 0], "title": "Portal", "url": "https://example.org/", "pinned": true, "active": false, "group": null },
+    { "path": [0, 1], "title": "Lectures", "url": "https://example.org/lectures", "pinned": false, "active": true, "group": [0, 7] },
+    { "path": [0, 2], "title": "Exercises", "url": "https://example.org/exercises", "pinned": false, "active": false, "group": [0, 7] },
+    { "path": [1, 0], "title": "Portal", "url": "https://example.org/", "pinned": false, "active": true, "group": null }
+  ]
+}

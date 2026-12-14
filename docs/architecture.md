@@ -2,7 +2,7 @@
 
 **Product targets · Windows and macOS.** Keep workspace behavior, migration, and persistence in Rust. Use desktop Chromium as the compatibility baseline. First test whether the Chromium Embedded Framework (CEF) exposes enough control over native tabs and windows. Maintaining a Chromium fork becomes an option only if that test fails and we can sustain engine updates.
 
-The current workspace builds with Cargo alone. No browser engine is bundled or required to run the inspector.
+The [development browser](../crates/browser/src/host.rs) uses Tao for its desktop window and Wry for WebView2 on Windows and WKWebView on macOS. This lets interface and agent work proceed while [CEF qualification](../native/cef/README.md) runs separately. The inspector remains usable without a browser runtime.
 
 See the host investigation, platform matrix and runtime contracts for the selection gates on both platforms.
 
@@ -40,31 +40,25 @@ Start Servo testing with a controlled web corpus. Require evidence for isolation
 ## Component boundaries
 
 ```text
-Favorites HTML or session JSON
-              |
-              v
-         edge-import ----> core ----> inspect
-                            |
-                  confirmed migration
-                       (planned)
-                            |
-                 +----------+----------+
-                 |                     |
-           profile store         browser bridge
-                 |                     |
-          identity and sync       CEF or Chromium
+Local toolbar ──┐
+                ├── Rust UI thread ── tab views ── WebView2 or WKWebView
+MCP session ────┘          │
+                           └── explicit save ── SQLite (regular mode only)
+
+Favorites HTML or session JSON ── read-only inspector ── coverage and counts
 ```
 
-| Component | Status | Responsibility |
-| --- | --- | --- |
-| [rustriva-core](../crates/core/src/lib.rs) | Implemented | Web addresses, layouts, and an in-memory workspace catalog with recent ordering, selection, editing, closing, and deletion |
-| [rustriva-edge-import](../crates/edge-import/src/lib.rs) | Implemented | Turn explicit inputs into in-memory objects without navigating to a page |
-| [rustriva-inspect](../crates/inspect/src/main.rs) | Implemented | Bound input size and return counts or errors that omit source values |
-| `store` | Proposed | A SQLite database per profile, versioned schema, transactions, and a tested recovery copy before migration |
-| `bridge` | Proposed | Isolate native SDK calls, object lifetimes, engine events, and foreign function interfaces |
-| `identity` | Proposed | Manage account linking, consent, and tokens using operating system facilities |
-| `sync` | Proposed | Optional replication between Rustriva installations, subject to a separate design and review |
-| `desktop` | Proposed | Windows, commands, shortcuts, accessibility, localized interface text, and workspaces |
+| Component | Role in the development build |
+| --- | --- |
+| [Browser](../crates/browser/src/host.rs) | Owns one desktop window, one local toolbar with IPC and a separate view per loaded tab. Remote pages have no toolbar command handler. |
+| [Desktop](../crates/desktop/src/lib.rs) | Provides command names, keyboard mappings and locale resources. The toolbar exposes a subset of the catalog. |
+| [Core](../crates/core/src/lib.rs) | Defines web addresses, workspace models, identities and validation for delayed operations. |
+| [Store](../crates/store/src/lib.rs) | Commits explicit saves with one profile writer, a revision and a replay receipt. |
+| [MCP](mcp.md) | Dispatches opt-in agent commands over stdio or authenticated loopback HTTP. Agent mode uses a temporary context with no layout database. |
+| [Import](../crates/edge-import/src/lib.rs) and [inspector](../crates/inspect/src/main.rs) | Read specified inputs offline. The library tracks original occurrences and unavailable categories. The CLI reports counts. |
+| Identity and trust | Test capability, cancellation, diagnostics and build routing contracts with synthetic inputs. Live account and policy services remain future integrations. |
+
+Regular mode keeps one development profile under `%LOCALAPPDATA%\Rustriva\Development` or `~/Library/Application Support/Rustriva/Development`. The engine manages website data independently of layout saves. **Save** records full addresses, including query strings, without application-level encryption. Reopening restores placeholders until the user submits an address. The current limits are 16 workspaces and 48 total tabs. History, groups and pins are outside the saved layout format.
 
 ### State ownership
 
@@ -72,7 +66,7 @@ Favorites HTML or session JSON
 
 **Rustriva** owns workspace identity and the desired tab arrangement. The prototype uses process-local IDs. Persistent IDs must survive restarts and remain independent of names, URLs, and temporary Chromium IDs.
 
-**The bridge** carries profile, window, workspace, tab, generation, and operation IDs with commands and events. Discard delayed responses after a switch. Checking only the current workspace ID misses a switch from A to B and back to A. The existing catalog rejects writes addressed to a different active workspace. Generation tracking is still needed.
+**The bridge** carries profile, window, workspace, tab, generation, and operation IDs with commands and events. Discard delayed responses after a switch. Checking only the current workspace ID misses a switch from A to B and back to A. The [core contracts](../crates/core/tests/contracts.rs) exercise generations and stale receipts. The development window still uses session-local IDs and has yet to adopt the full multi-window protocol.
 
 **Recovery** keeps a reference to the native session and a verifiable layout. Assign a single owner for reopening tabs so native session recovery and Rustriva cannot both open the same page.
 

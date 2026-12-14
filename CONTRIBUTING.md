@@ -4,7 +4,7 @@
 
 Use English for source code, identifiers, comments, documentation, examples, file names, test descriptions, CLI output, commit messages, and pull requests. Write a short, imperative commit subject that describes the behavior being added or fixed. For example, `Preserve pinned tabs when reopening a workspace`.
 
-The browser interface will support multiple languages. Keep localized copy in translation resources, separate from application logic. Use descriptive English keys and provide an English fallback. Preserve the original language and spelling of user content. See the [localization plan](docs/architecture.md#localization).
+The browser interface supports multiple languages. Keep localized copy in translation resources, separate from application logic. Use descriptive English keys and provide an English fallback. Preserve the original language and spelling of user content. See the [localization plan](docs/architecture.md#localization).
 
 ## Local checks
 
@@ -17,7 +17,7 @@ cargo test --locked --workspace
 ```
 
 
-For changes to an input format, update its [contract](docs/migration.md#input-formats), a synthetic fixture, and both success and failure tests. If the CLI output changes, run the [quick start](README.md#quick-start) and update its expected output.
+For changes to an input format, update its [contract](docs/migration.md#input-formats), a synthetic fixture, and both success and failure tests. For CLI changes, verify both inspector examples in the handoff. For desktop changes, run the [native browser checks](docs/validation.md#native-browser-checks).
 
 ## Privacy and test data
 

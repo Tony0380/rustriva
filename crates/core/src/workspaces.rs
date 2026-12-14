@@ -1,12 +1,25 @@
-//! One in-memory catalog per profile. IDs are local to the running process.
+//! Single-window preview only. IDs are local to the running process.
 //! The active selection represents a single window returning to its default view.
 use crate::{TabLayout, WorkspaceLabel};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub struct WorkspaceId(u64);
+
+impl std::fmt::Debug for WorkspaceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WorkspaceId(..)")
+    }
+}
+
+/// Capture when installing a callback, never when delivering it.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct SaveToken {
+    id: WorkspaceId,
+    generation: u64,
+}
 
 pub struct Workspace {
     pub id: WorkspaceId,
@@ -18,6 +31,7 @@ pub struct Workspace {
 pub struct Catalog {
     recent: Vec<Workspace>,
     active: Option<WorkspaceId>,
+    generation: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -25,6 +39,8 @@ pub enum WorkspaceError {
     EmptyLabel,
     UnknownId,
     NoActiveWorkspace,
+    StaleSave,
+    Exhausted,
 }
 
 fn validate(label: &WorkspaceLabel) -> Result<(), WorkspaceError> {
@@ -43,6 +59,24 @@ impl Catalog {
         self.active
     }
 
+    pub fn save_token(&self) -> Option<SaveToken> {
+        Some(SaveToken {
+            id: self.active?,
+            generation: self.generation,
+        })
+    }
+
+    fn activate(&mut self, id: WorkspaceId) -> Result<(), WorkspaceError> {
+        if self.active != Some(id) {
+            self.generation = self
+                .generation
+                .checked_add(1)
+                .ok_or(WorkspaceError::Exhausted)?;
+            self.active = Some(id);
+        }
+        Ok(())
+    }
+
     fn index(&self, id: WorkspaceId) -> Result<usize, WorkspaceError> {
         self.recent
             .iter()
@@ -56,16 +90,19 @@ impl Catalog {
         layout: Option<TabLayout>,
     ) -> Result<WorkspaceId, WorkspaceError> {
         validate(&label)?;
-        let id = WorkspaceId(NEXT_ID.fetch_add(1, Ordering::Relaxed));
+        let next = NEXT_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| WorkspaceError::Exhausted)?;
+        let id = WorkspaceId(next);
+        self.activate(id)?;
         self.recent.insert(0, Workspace { id, label, layout });
-        self.active = Some(id);
         Ok(id)
     }
 
     pub fn open(&mut self, id: WorkspaceId) -> Result<&Workspace, WorkspaceError> {
         let index = self.index(id)?;
+        self.activate(id)?;
         self.recent[..=index].rotate_right(1);
-        self.active = Some(id);
         Ok(&self.recent[0])
     }
 
@@ -79,11 +116,11 @@ impl Catalog {
     /// Reject a late update for a previously selected workspace.
     pub fn save_active(
         &mut self,
-        id: WorkspaceId,
+        token: SaveToken,
         layout: TabLayout,
     ) -> Result<(), WorkspaceError> {
-        if self.active != Some(id) {
-            return Err(WorkspaceError::NoActiveWorkspace);
+        if self.save_token().ok_or(WorkspaceError::NoActiveWorkspace)? != token {
+            return Err(WorkspaceError::StaleSave);
         }
         self.recent[0].layout = Some(layout);
         Ok(())

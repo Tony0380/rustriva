@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'; frame-src 'none'">
+<title>Rustriva</title>
+<style>/*SHELL_STYLE*/</style>
+</head>
+<body>
+<header>
+  <div class="strip">
+    <div class="picker">
+      <img src="data:image/png;base64,LOGO_BASE64" width="21" height="21" alt="">
+      <span id="space-name">Personal</span>
+      <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+      <select id="workspaces" aria-label="Workspaces"></select>
+    </div>
+    <div id="tabs"></div>
+    <button id="add" type="button" aria-label="New tab"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+    <span id="agent" hidden>MCP</span>
+  </div>
+  <div class="toolbar">
+    <button id="back" disabled aria-label="Back"><svg viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></svg></button>
+    <button id="forward" disabled aria-label="Forward"><svg viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+    <button id="reload" disabled aria-label="Reload"><svg viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-1 6M20 4v6h-6"/></svg></button>
+    <form id="location" autocomplete="off">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>
+      <input id="url" maxlength="4096" spellcheck="false" aria-label="Address" placeholder="Enter a web address">
+      <button id="go" aria-label="Go"><svg viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+    </form>
+    <form id="creator" hidden autocomplete="off">
+      <input id="name" maxlength="40" required aria-label="Workspace name">
+      <button id="create"></button><button type="button" id="cancel" aria-label="Cancel">×</button>
+    </form>
+    <button id="save" aria-label="Save layout"><svg viewBox="0 0 24 24"><path d="M5 4h11l4 4v12H4V4h1Zm3 0v6h8V4M8 20v-6h8v6"/></svg></button>
+    <button id="language">EN</button>
+    <output id="message" aria-live="polite" hidden></output>
+  </div>
+</header>
+<main>
+  <div class="welcome">
+    <div class="brand"><img id="logo" src="data:image/png;base64,LOGO_BASE64" width="67" height="67" alt=""><h1>Rustriva</h1></div>
+    <form id="start" autocomplete="off">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>
+      <input id="address" maxlength="4096" spellcheck="false" placeholder="Enter a web address" aria-label="Web address">
+      <button id="visit" aria-label="Open"><svg viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+    </form>
+    <div id="spaces"></div>
+  </div>
+</main>
+<script>/*SHELL_LABELS*/</script>
+<script>/*SHELL_CODE*/</script>
+</body>
+</html>

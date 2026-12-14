@@ -19,19 +19,37 @@ fn imported_workspace_survives_switch_close_and_reopen_in_memory() {
     let id = catalog
         .create(w.workspace.unwrap(), Some(w.layout.clone()))
         .unwrap();
+    let first = catalog.save_token().unwrap();
     let blank = catalog.create(label("Study"), None).unwrap();
     assert_eq!(catalog.active(), Some(blank));
     assert_eq!(
-        catalog.save_active(id, source[0].layout.clone()),
-        Err(WorkspaceError::NoActiveWorkspace)
+        catalog.save_active(first, source[0].layout.clone()),
+        Err(WorkspaceError::StaleSave)
     );
+    assert!(catalog.open(id).unwrap().layout.as_ref() == Some(&w.layout));
+    let current = catalog.save_token().unwrap();
+    assert_ne!(first, current);
+    assert_eq!(
+        catalog.save_active(first, source[0].layout.clone()),
+        Err(WorkspaceError::StaleSave)
+    );
+    assert!(catalog.open(id).unwrap().layout.as_ref() == Some(&w.layout));
+    assert_eq!(catalog.save_token(), Some(current));
+    assert_eq!(catalog.recent()[0].id, id);
+    catalog
+        .save_active(current, source[0].layout.clone())
+        .unwrap();
     catalog.close();
     assert_eq!(catalog.active(), None);
-    assert!(catalog.open(id).unwrap().layout.as_ref() == Some(&w.layout));
-    assert_eq!(catalog.recent()[0].id, id);
-    catalog.save_active(id, source[0].layout.clone()).unwrap();
-    catalog.close();
+    assert_eq!(
+        catalog.save_active(current, w.layout.clone()),
+        Err(WorkspaceError::NoActiveWorkspace)
+    );
     assert!(catalog.open(id).unwrap().layout.as_ref() == Some(&source[0].layout));
+    assert_eq!(
+        catalog.save_active(current, w.layout),
+        Err(WorkspaceError::StaleSave)
+    );
 }
 
 #[test]

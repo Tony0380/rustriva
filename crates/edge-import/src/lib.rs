@@ -1,8 +1,13 @@
 //! Preview explicit, local exports. Nothing here opens a profile, a URL or a database.
 mod favorites;
+mod inventory;
 mod session;
 
 pub use favorites::{FavoritesPlan, read_favorites};
+pub use inventory::{
+    Coverage, Exclusion, Exclusions, FavoriteKind, FavoriteOccurrence, GroupOccurrence, Inventory,
+    TabOccurrence, UnavailableReason, read_inventory,
+};
 pub use session::read_session;
 
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;

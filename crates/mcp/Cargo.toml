@@ -1,0 +1,21 @@
+[package]
+name = "rustriva-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rmcp = { version = "3.13", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
+rustriva-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle = "2"
+tokio = { version = "1", features = ["rt", "net", "sync", "time"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

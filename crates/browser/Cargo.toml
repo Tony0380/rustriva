@@ -1,0 +1,27 @@
+[package]
+name = "rustriva"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+rustriva-mcp.workspace = true
+rustriva-core.workspace = true
+rustriva-store.workspace = true
+rustriva-desktop.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+tempfile.workspace = true
+sha2 = "0.11"
+getrandom = "0.4"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+wry = { version = "0.58.2", default-features = false }
+tao = { version = "0.38", default-features = false, features = ["rwh_06"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+base64 = "0.22"
+
+[lints]
+workspace = true

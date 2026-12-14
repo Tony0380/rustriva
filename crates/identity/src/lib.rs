@@ -1,0 +1,40 @@
+//! ID-01 evidence boundaries. No provider, network or credential access.
+
+pub mod synthetic;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Audience {
+    PersonalMicrosoft,
+    EntraWorkOrSchool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Capability {
+    Website(Audience),
+    ProfileLink(Audience),
+    EnterpriseSso,
+    EdgeSync(Audience),
+    RustrivaSync,
+}
+
+/// Outstanding evidence for Rustriva, independent of any simulated link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gate {
+    EngineSessionTest,
+    RegisteredClientTest,
+    ManagedDeviceAndTenantTest,
+    MissingReadWriteContract,
+    OwnerDecision,
+}
+
+impl Capability {
+    pub fn gate(self) -> Gate {
+        match self {
+            Self::Website(_) => Gate::EngineSessionTest,
+            Self::ProfileLink(_) => Gate::RegisteredClientTest,
+            Self::EnterpriseSso => Gate::ManagedDeviceAndTenantTest,
+            Self::EdgeSync(_) => Gate::MissingReadWriteContract,
+            Self::RustrivaSync => Gate::OwnerDecision,
+        }
+    }
+}

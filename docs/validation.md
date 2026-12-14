@@ -1,5 +1,19 @@
 # Validation and release criteria
 
+## Native browser checks
+
+Run these commands from the repository root with Python 3.10+ and the [desktop prerequisites](../README.md#quick-start). Use `python3` on macOS and omit the `.exe` suffix there.
+
+```sh
+cargo build --locked -p rustriva -p rustriva-inspect
+target/debug/rustriva.exe --check-shell
+python -B tools/smoke-browser.py target/debug/rustriva.exe
+```
+
+The first check opens the bundled toolbar in a temporary window, creates a workspace and two tabs, switches to Italian, saves and reopens the SQLite record. The second runs a local HTTP fixture, drives all 14 [MCP tools](mcp.md) over stdio and checks actual DOM changes, history, stale controls, disallowed addresses and fresh-session isolation. It never uses an Edge profile. These checks do not cover the OS accessibility tree, signed packages or public website compatibility.
+
+The latest handoff separates local results, independent [CEF checks](../native/cef/README.md), hosted [workflow runs](https://github.com/Tony0380/rustriva/actions) and outstanding device tests.
+
 ## First end-to-end test
 
 **Transfer a workspace and reopen it after restarting the browser.** Use authorized test profiles in both applications. Record the expected layout by hand before capture.

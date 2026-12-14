@@ -1,0 +1,140 @@
+use rustriva_core::WebAddress;
+use rustriva_mcp::Transport;
+use std::collections::BTreeSet;
+use url::Url;
+
+pub struct Options {
+    pub transport: Option<Transport>,
+    pub hidden: bool,
+    pub access: Access,
+}
+
+#[derive(Clone)]
+pub enum Access {
+    Regular,
+    Agent(BTreeSet<String>),
+}
+
+pub fn address(raw: &str) -> Option<String> {
+    if raw.len() > 4096 || !raw.split_once(':')?.1.starts_with("//") {
+        return None;
+    }
+    let parsed = WebAddress::parse(raw)?;
+    (parsed.as_str().len() <= 4096).then(|| parsed.as_str().to_owned())
+}
+
+pub fn origin(raw: &str) -> Option<String> {
+    let url = Url::parse(&address(raw)?).ok()?;
+    Some(url.origin().ascii_serialization())
+}
+
+impl Access {
+    pub fn allows(&self, raw: &str) -> bool {
+        let Some(site) = origin(raw) else {
+            return false;
+        };
+        match self {
+            Self::Regular => true,
+            Self::Agent(origins) => origins.contains(&site),
+        }
+    }
+}
+
+impl Options {
+    pub fn parse(args: Vec<String>) -> Result<Self, String> {
+        let mut args = args.into_iter();
+        let mut transport = None;
+        let mut hidden = false;
+        let mut sites = BTreeSet::new();
+        while let Some(flag) = args.next() {
+            match flag.as_str() {
+                "--mcp" if transport.is_none() => transport = Some(Transport::Stdio),
+                "--mcp-http" if transport.is_none() => {
+                    let port = args
+                        .next()
+                        .and_then(|v| v.parse::<u16>().ok())
+                        .filter(|p| *p != 0)
+                        .ok_or("Expected a nonzero port.")?;
+                    transport = Some(Transport::Http { port });
+                }
+                "--allow-origin" => {
+                    let raw = args.next().ok_or("Missing origin.")?;
+                    let site = origin(&raw).ok_or("Invalid HTTP(S) origin.")?;
+                    if ![site.clone(), format!("{site}/")].contains(&raw) {
+                        return Err(
+                            "Supply a canonical origin with no path, query or fragment.".into()
+                        );
+                    }
+                    sites.insert(site);
+                }
+                "--hidden" => hidden = true,
+                _ => return Err("Unknown or conflicting option. See --help.".into()),
+            }
+        }
+        let access = if transport.is_some() {
+            Access::Agent(sites)
+        } else if hidden || !sites.is_empty() {
+            return Err("Agent options require --mcp or --mcp-http.".into());
+        } else {
+            Access::Regular
+        };
+        Ok(Self {
+            transport,
+            hidden,
+            access,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn parse(args: &str) -> Result<Options, String> {
+        Options::parse(args.split_whitespace().map(str::to_owned).collect())
+    }
+
+    #[test]
+    fn only_explicit_sessions_can_be_automated() {
+        let normal = parse("").unwrap();
+        assert!(normal.transport.is_none() && !normal.hidden);
+        assert!(normal.access.allows("https://example.org/"));
+        assert!(!normal.access.allows("file:///private"));
+        assert!(
+            !parse("--mcp")
+                .unwrap()
+                .access
+                .allows("https://example.org/")
+        );
+        for bad in [
+            "--hidden",
+            "--mcp-http 0",
+            "--mcp --mcp-http 9000",
+            "--allow-origin https://example.org",
+            "--mcp --allow-origin https://example.org/path",
+            "--mcp --allow-origin https://a:b@example.org",
+            "--mcp --allow-origin *",
+        ] {
+            assert!(parse(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn access_is_scoped_to_scheme_host_and_port() {
+        let access = parse("--mcp --hidden --allow-origin https://example.org/ --allow-origin http://127.0.0.1:8123").unwrap().access;
+        assert!(access.allows("https://example.org:443/test?p=1"));
+        assert!(access.allows("http://127.0.0.1:8123/test"));
+        for denied in [
+            "http://example.org",
+            "https://example.org.evil.test",
+            "https://bad@example.org",
+            "https://example.org:8443",
+            "http://localhost:8123",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "https:example.org",
+            "file:///test",
+        ] {
+            assert!(!access.allows(denied));
+        }
+    }
+}
