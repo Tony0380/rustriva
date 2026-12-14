@@ -17,12 +17,13 @@ default-members = ["crates/inspect"]
 resolver = "3"
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 publish = false
 license = "MIT"
 
 [workspace.dependencies]
+rustriva-trust = { path = "crates/trust" }
 rustriva-transfer = { path = "crates/transfer" }
 rustriva-identity = { path = "crates/identity" }
 rustriva-mcp = { path = "crates/mcp" }

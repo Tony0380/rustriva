@@ -6,6 +6,8 @@ use url::Url;
 #[derive(Clone, Copy)]
 pub enum Check {
     Toolbar,
+    Desktop(u16),
+    DesktopSeed(u16),
     Engine(u16),
     Import(u16),
     Open(u16),
@@ -15,6 +17,7 @@ pub enum Check {
 }
 
 pub struct Options {
+    pub external: Option<String>,
     pub profile: Option<u8>,
     pub check: Option<Check>,
     pub transport: Option<Transport>,
@@ -56,7 +59,17 @@ impl Access {
 
 impl Options {
     pub fn parse(args: Vec<String>) -> Result<Self, String> {
+        let mut external = None;
         let profile = match args.as_slice() {
+            [flag, id, open, url]
+                if flag == "--profile" && matches!(id.as_str(), "1" | "2") && open == "--open" =>
+            {
+                external = Some(
+                    address(url)
+                        .ok_or("Expected one absolute HTTP(S) address without credentials.")?,
+                );
+                Some(if id == "1" { 1 } else { 2 })
+            }
             [] => Some(1),
             [flag] if flag == "--private" => Some(0),
             [flag, id] if flag == "--profile" && matches!(id.as_str(), "1" | "2") => {
@@ -67,6 +80,7 @@ impl Options {
         if profile.is_some() {
             return Ok(Self {
                 profile,
+                external,
                 check: None,
                 transport: None,
                 hidden: false,
@@ -79,7 +93,9 @@ impl Options {
             [flag, port]
                 if matches!(
                     flag.as_str(),
-                    "--check-recovery"
+                    "--check-desktop"
+                        | "--check-desktop-seed"
+                        | "--check-recovery"
                         | "--check-profiles"
                         | "--check-open"
                         | "--check-recovery-seed"
@@ -91,6 +107,8 @@ impl Options {
                     .filter(|n: &u16| *n != 0)
                     .ok_or("Expected a nonzero fixture port.")?;
                 Some(match flag.as_str() {
+                    "--check-desktop-seed" => Check::DesktopSeed(port),
+                    "--check-desktop" => Check::Desktop(port),
                     "--check-open" => Check::Open(port),
                     "--check-profiles" => Check::Profiles(port),
                     "--check-recovery" => Check::Recovery(port),
@@ -118,6 +136,7 @@ impl Options {
             }
             return Ok(Self {
                 profile,
+                external,
                 check: Some(check),
                 transport: None,
                 hidden: true,
@@ -168,6 +187,7 @@ impl Options {
         };
         Ok(Self {
             profile,
+            external,
             check: None,
             transport,
             hidden,
@@ -182,6 +202,29 @@ mod tests {
     use super::*;
     fn parse(args: &str) -> Result<Options, String> {
         Options::parse(args.split_whitespace().map(str::to_owned).collect())
+    }
+
+    #[test]
+    fn external_launch_has_one_regular_owner_and_one_target() {
+        for p in [1, 2] {
+            let args = parse(&format!("--profile {p} --open https://example.com")).unwrap();
+            assert_eq!(args.profile, Some(p));
+            assert_eq!(args.external.as_deref(), Some("https://example.com/"));
+            assert!(args.transport.is_none());
+        }
+        for args in [
+            "--open https://example.com",
+            "--private --open https://example.com",
+            "--profile 1 --open https://example.com --mcp",
+            "--profile 1 --open file:///test",
+            "--profile 1 --open https://user:pass@example.com",
+            "--profile 1 --open http://a/ http://b/",
+            "--profile 3 --open http://a",
+            "--check-desktop 0",
+            "--check-desktop 20 --mcp",
+        ] {
+            assert!(parse(args).is_err());
+        }
     }
 
     #[test]

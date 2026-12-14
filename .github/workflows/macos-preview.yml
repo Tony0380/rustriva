@@ -18,15 +18,13 @@ jobs:
             python: python3
             script: tools/package-macos-preview.py
             archive: Rustriva-macOS-arm64.zip
-            previous: target/release/rustriva
           - os: windows-2025
             platform: windows-x64
             python: python
             script: tools/package-windows-preview.py
             archive: Rustriva-Windows-x64.zip
-            previous: target/release/rustriva.exe
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    timeout-minutes: 45
     env:
       RUSTUP_TOOLCHAIN: '1.100.1'
     steps:
@@ -43,11 +41,14 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 14
+      - name: Rehearse two disposable updates independently
+        if: ${{ !cancelled() }}
+        run: ${{ matrix.python }} -I -B -S -W error tools/rehearse-update.py --output target/${{ matrix.platform }}-update.json
       - name: Preserve sanitized workload results including incomplete runs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: workloads-${{ matrix.platform }}
+          name: workloads-${{ matrix.platform }}-${{ github.run_attempt }}
           path: target/${{ matrix.platform }}*.json
           if-no-files-found: warn
           retention-days: 14

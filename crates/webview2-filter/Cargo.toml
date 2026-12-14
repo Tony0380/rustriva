@@ -7,9 +7,13 @@ license.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 wry = { version = "0.58.2", default-features = false }
-windows = { version = "0.62.2", features = ["Win32_System_Com"] }
+windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_UI_Input_KeyboardAndMouse"] }
 webview2-com = "0.39.1"
 
-# The audited Windows COM boundary is the only module that can opt in.
+[target.'cfg(windows)'.dev-dependencies]
+tao = { version = "0.38", default-features = false, features = ["rwh_06"] }
+tempfile.workspace = true
+
+# Only the audited native calls may opt in.
 [lints.rust]
 unsafe_code = "deny"

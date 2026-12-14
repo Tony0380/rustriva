@@ -97,6 +97,8 @@ button span, #space-name, #target, #warning { white-space: nowrap; overflow: hid
   font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums;
 }
 #windows svg { width: 15px }
+#managed { display: flex; color: var(--copper) }
+#managed svg { height: 16px }
 #window-name, #persistence { margin-left: 4px; padding-left: 10px; border-left: 1px solid var(--muted) }
 #windows[data-active="true"] #window-name::before {
   content: ""; display: inline-block; vertical-align: 2px; margin-right: 6px;
@@ -115,7 +117,8 @@ button span, #space-name, #target, #warning { white-space: nowrap; overflow: hid
 #move-left, #move-right { padding: 0 }
 #target { flex: 1; max-width: 240px; padding-left: 6px; color: var(--muted) }
 #assign, #window-actions select { cursor: pointer; height: 34px; padding: 0 7px; border-radius: 8px; max-width: 215px; background: var(--field) }
-#window-actions select { min-width: 115px }
+#window-actions select { flex: 1 1 0; min-width: 0 }
+#window-actions #window-workspace { flex-grow: 1.26 }
 #window-actions select:disabled { opacity: .6; cursor: default }
 #window-repair { margin-left: auto }
 #window-confirm > div { flex: 1; padding-left: 6px }
@@ -156,19 +159,21 @@ input::placeholder { opacity: 1; color: var(--muted) }
 #create { padding: 0 12px; height: 30px; font-weight: 600; background: var(--accent); color: var(--paper) }
 #create:hover { background: var(--copper) }
 #create:focus-visible, #confirm:focus-visible, #window-confirm button:focus-visible, #visit:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px }
-@media (max-width: 1090px) {
+@media (max-width: 1280px) {
   #window-actions svg { display: none }
   #window-actions { gap: 3px }
   #window-actions button { padding: 0 7px }
 }
-@media (max-width: 960px) {
+@media (max-width: 1080px) {
   #window-actions svg { display: block }
   #window-new span, #window-private span, #window-forget span { display: none }
 }
-@media (max-width: 780px) {
-  #windows[data-persistence="applied"] #persistence { display: none }
+@media (max-width: 930px) {
   #window-profile span, #window-repair:not(.required) span { display: none }
   #window-actions select { font-size: 12px }
+}
+@media (max-width: 780px) {
+  #windows[data-persistence="applied"] #persistence { display: none }
   #window-confirm { font-size: 12px }
   #target, #name-label { display: none }
   .tools { gap: 3px }
@@ -177,9 +182,17 @@ input::placeholder { opacity: 1; color: var(--muted) }
   #creator { padding-left: 3px }
   #assign { max-width: 155px }
 }
+@media (max-width: 720px) {
+  #window-actions select { padding: 0 3px }
+  #window-actions #window-focus { flex-grow: .86 }
+  #window-actions #window-workspace { flex-grow: 1 }
+  #window-actions #window-move { flex-grow: 1.14 }
+}
 @media (max-width: 640px) {
   #windows { padding: 0 4px; gap: 3px }
-  #windows:not([data-persistence="applied"]) #profile-name { display: none }
+  #windows #profile-name { display: none }
+  #windows #window-name { border-left: none; margin-left: 0; padding-left: 0 }
+  .tab { max-width: 100% }
   #settings svg { display: none }
   #settings { font-size: 12px }
 }
@@ -187,25 +200,25 @@ input::placeholder { opacity: 1; color: var(--muted) }
   #settings svg { display: block }
   #settings span { display: none }
   #window-actions { overflow-x: auto; scrollbar-width: none }
-  #window-actions select { flex: none }
+  #window-actions select { flex: 0 0 112px }
   #windows svg:first-child { display: none }
   #windows:not([data-persistence="applied"]) #window-name { display: none }
   #window-question, #window-help { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
   #window-confirm > div { min-width: 0 }
 }
 
-#import-dialog {
+dialog {
   width: min(516px, calc(100vw - 24px)); max-width: none; max-height: calc(100vh - 24px);
   padding: 0; overflow: hidden; color: var(--ink); background: var(--paper);
   border: 1px solid var(--border); border-radius: 16px; line-height: 1.5;
   box-shadow: 0 16px 54px #20150b29, 0 2px 6px #20150b14;
 }
-#import-dialog[open] { display: flex; flex-direction: column }
-body:has(#import-dialog[open]) .welcome { visibility: hidden }
-#import-dialog::backdrop { background: #211a155c }
+dialog[open] { display: flex; flex-direction: column }
+body:has(dialog[open]) .welcome { visibility: hidden }
+dialog::backdrop { background: #211a155c }
 #import-body { padding: 24px; overflow-y: auto; overscroll-behavior: contain }
-#import-body:focus-visible { outline: 2px solid var(--accent); outline-offset: -4px; border-radius: 12px }
-#import-title { font-size: 21px; line-height: 1.25; letter-spacing: -.025em; font-weight: 650; margin: 0; outline: none }
+#import-body:focus-visible, #favorites-body:focus-visible { outline: 2px solid var(--accent); outline-offset: -4px; border-radius: 12px }
+dialog h2 { font-size: 21px; line-height: 1.25; letter-spacing: -.025em; font-weight: 650; margin: 0; outline: none }
 #import-detail { margin: 8px 0 0; color: var(--muted) }
 #import-summary, #import-batches, #import-items, #import-selection { padding: 0; margin: 20px 0 0; border-top: 1px solid var(--border) }
 #import-summary > div { padding: 14px 0; border-bottom: 1px solid var(--border) }
@@ -228,56 +241,93 @@ body:has(#import-dialog[open]) .welcome { visibility: hidden }
 #import-batches li > div:last-child { display: flex; gap: 6px; color: var(--ink) }
 #import-items li { align-items: center }
 #import-items li > div > span, #import-selection span { font-size: 12px; font-weight: 600; color: var(--copper) }
-#import-dialog bdi { display: block; overflow-wrap: anywhere; font-weight: 600 }
-#import-dialog bdi[dir="ltr"] { font-size: 13px; font-weight: 400; color: var(--muted) }
+dialog bdi { display: block; overflow-wrap: anywhere; font-weight: 600 }
+dialog bdi[dir="ltr"] { font-size: 13px; font-weight: 400; color: var(--muted) }
 #import-selection { padding-top: 14px }
 #import-selection bdi[dir="ltr"] { color: var(--ink); font-size: 15px; margin-top: 6px; user-select: text }
 #import-pages { display: flex; flex-basis: 100%; align-items: center; justify-content: space-between; gap: 6px; font-size: 13px; font-variant-numeric: tabular-nums }
-#import-dialog footer {
+dialog footer {
   display: flex; flex: none; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px;
   padding: 15px 24px; border-top: 1px solid var(--border); background: var(--page);
 }
 #import-progress { margin-right: auto; color: var(--muted); font-size: 13px }
 #import-progress:empty { display: none }
-#import-dialog button {
+dialog button {
   padding: 7px 14px; min-height: 38px; height: auto; font-weight: 550; font-size: 14px;
   background: var(--paper); border: 1px solid var(--border);
 }
 #import-dialog li button, #import-pages button { padding-inline: 10px }
-#import-dialog button:hover:enabled { background: var(--field); border-color: var(--muted) }
-#import-dialog #import-action { color: var(--paper); background: var(--accent); border-color: transparent; font-weight: 600 }
-#import-dialog[data-view="undo"] #import-action { background: #ad2727; color: white }
-#import-dialog #import-action:hover:enabled { filter: brightness(1.1) }
-#import-dialog button:focus-visible, #duplicate:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+dialog button:hover:enabled { background: var(--field); border-color: var(--muted) }
+#import-dialog #import-action, #favorites-dialog .primary { color: var(--paper); background: var(--accent); border-color: transparent; font-weight: 600 }
+#import-dialog[data-view="undo"] #import-action, #favorite-confirm { background: #ad2727; color: white }
+#import-dialog #import-action:hover:enabled, #favorites-dialog .primary:hover:enabled, #favorite-confirm:hover:enabled { filter: brightness(1.1) }
+dialog button:focus-visible, #duplicate:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+#favorites-dialog { width: min(660px, calc(100vw - 24px)) }
+#favorites-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 20px 24px 16px }
+#favorites-profile, #favorite-status { color: var(--muted); font-size: 13px }
+#favorite-status { margin-right: auto; flex: 1; min-width: 0; overflow-wrap: anywhere }
+#favorite-add { gap: 6px }
+#favorite-add:disabled { opacity: 1; color: var(--muted); background: var(--field) }
+#favorites-body { overflow-y: auto; overscroll-behavior: contain; padding: 0 24px }
+#favorites-empty { text-align: center; color: var(--muted); margin: 30px 0 48px }
+#favorite-list { margin: 0; padding: 0; list-style: none }
+#favorite-list li {
+  display: grid; align-items: center; grid-template-columns: minmax(0, 1fr) repeat(3, auto);
+  gap: 6px; border-top: 1px solid var(--border); padding-block: 12px;
+}
+#favorite-list bdi { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; margin-right: 6px }
+#favorite-list bdi[dir="ltr"], #favorite-selection bdi[dir="ltr"] { user-select: text }
+#favorite-list button { padding: 6px 9px; font-size: 13px }
+#favorite-list .favorite-open { color: var(--copper) }
+#favorite-list .favorite-rename, #favorite-list .favorite-remove { padding: 5px; border-color: transparent; width: 36px }
+#favorite-list svg { width: 16px }
+#favorite-selection { padding: 14px 0 20px; border-top: 1px solid var(--border) }
+#favorite-editor { display: block; height: auto; background: none; padding: 0 0 22px; outline: none }
+#favorite-name { display: block; margin-bottom: 6px; font-weight: 600 }
+#favorite-title { width: 100%; background: var(--field); border: 1px solid var(--border); border-radius: 8px; height: 42px; padding: 0 12px }
+#favorite-title:focus { outline: 2px solid var(--accent); outline-offset: -2px }
+#favorite-validation { margin: 6px 0 0; font-size: 13px; color: var(--copper) }
+#favorite-validation:empty { display: none }
 @media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
-  #import-dialog button:hover:enabled { transform: translateY(-1px) }
-  #import-dialog button:active:enabled { transform: translateY(1px) scale(.985) }
+  dialog button:hover:enabled { transform: translateY(-1px) }
+  dialog button:active:enabled { transform: translateY(1px) scale(.985) }
 }
 @media (max-width: 480px) {
   #import-body { padding: 18px }
-  #import-dialog footer { padding: 12px 18px }
-  #import-dialog button { min-height: 44px }
+  dialog footer { padding: 12px 18px }
+  dialog button { min-height: 44px }
+  #favorites-heading { padding: 16px }
+  #favorites-body { padding-inline: 16px }
+  #favorite-list li { grid-template-columns: 1fr auto auto }
+  #favorite-list li > div { grid-column: 1 / -1; min-width: 0 }
+  #favorite-list .favorite-rename, #favorite-list .favorite-remove { width: 44px }
   #import-dialog footer > * { width: 100% }
   #import-batches li > div:last-child { grid-column: 1 / -1; grid-row: 3; margin-top: 6px }
   #import-pages button { padding-inline: 6px }
 }
 @media (max-height: 500px) {
-  #import-dialog { font-size: 13px; line-height: 1.35 }
+  dialog { font-size: 13px; line-height: 1.35 }
   #import-body { padding: 10px 18px }
-  #import-title { font-size: 18px }
+  dialog h2 { font-size: 18px }
   #import-detail, #import-limits, #import-summary, #import-batches, #import-items, #import-selection { margin-top: 5px }
   #import-summary > div { padding: 5px 0 }
   #import-summary dd { margin-top: 1px }
-  #import-dialog footer { padding: 8px 18px; gap: 8px }
+  dialog footer { padding: 8px 18px; gap: 8px }
+  #favorites-heading { padding: 10px 18px }
+  #favorites-body { padding-inline: 18px }
+  #favorite-list li { padding-block: 7px }
+  #favorite-selection { padding-block: 10px }
+  #favorite-editor { padding-bottom: 12px }
   #import-repeat { padding: 6px 10px }
   #duplicate { margin: 0 }
 }
 @media (forced-colors: active) {
-  #import-dialog #import-action { border-color: ButtonText }
-  #import-dialog button:focus-visible, #duplicate:focus-visible { outline-color: Highlight }
+  #import-dialog #import-action, #favorites-dialog .primary, #favorite-confirm { border-color: ButtonText }
+  dialog button:focus-visible, #duplicate:focus-visible, #favorite-title:focus { outline-color: Highlight }
   #import-repeat { border: 1px solid CanvasText }
 }
 #message { position: absolute; right: 12px; max-width: 85%; border-radius: 8px; padding: 8px 14px; background: var(--ink); color: var(--paper); pointer-events: none }
+@media (max-width: 720px) { #message { max-width: calc(100% - 24px); padding: 5px 10px; font-size: 13px } }
 main { height: calc(100vh - 94px); display: grid; place-items: center; overflow-y: auto }
 .welcome { width: min(610px, 85vw); margin: 18px auto 13vh; text-align: center }
 .brand { justify-content: center; gap: 9px; margin-bottom: 29px }

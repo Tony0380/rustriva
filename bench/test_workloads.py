@@ -6,8 +6,10 @@ import ctypes
 from io import StringIO
 import itertools
 import json
+import os
 from pathlib import Path
 import struct
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -15,6 +17,13 @@ from unittest.mock import AsyncMock, Mock, patch
 import host_metrics
 import startup
 import workloads as bench
+
+
+def reader(*chunks):
+    return SimpleNamespace(read=AsyncMock(side_effect=[*chunks, b""]))
+
+
+BUSY = b"Rustriva: The agent data directory is still in use.\r\n"
 
 
 class Model(startup.Client):
@@ -124,23 +133,26 @@ class Workloads(unittest.IsolatedAsyncioTestCase):
                 await bench.switch(client, {1: [10], 2: [20]}, 1, "same")
             probe.assert_awaited_once_with(client, "Done 43", "PERF 43")
 
-    async def test_timeout_reaps_only_launched_process_and_drops_diagnostics(self):
-        child = Mock(returncode=None)
+    async def test_timeout_reaps_only_launched_process_and_drops_untrusted_diagnostics(self):
+        child = Mock(returncode=None, stderr=reader(BUSY, b"private-canary"))
         child.wait = AsyncMock(side_effect=[TimeoutError(), 1])
-        server = SimpleNamespace(authority="127.0.0.1:56789")
-        with (patch.object(startup, "temporary_profile", return_value=nullcontext("scratch")),
-              patch.object(startup, "fixture", return_value=nullcontext(server)),
+        server = SimpleNamespace(authority="127.0.0.1:56789", served=0)
+        with (patch.object(startup, "fixture", return_value=nullcontext(server)),
               patch.object(asyncio, "create_subprocess_exec", return_value=child) as spawn,
               patch.object(bench, "exercise", side_effect=RuntimeError("private-canary"))):
             result = await bench.replay("private-canary", 1, 128)
         self.assertEqual(result["error"], "timeout")
+        self.assertEqual(result["exit_code"], 1)
+        self.assertTrue(result["kill_requested"])
+        self.assertEqual(result["stderr_kind"], "unrecognized")
         self.assertNotIn("private-canary", json.dumps(result))
         self.assertEqual(spawn.call_args.args[1:],
                          ("--hidden", "--mcp", "--allow-origin", "http://" + server.authority))
         options = spawn.call_args.kwargs
-        self.assertEqual(options["cwd"], "scratch")
+        self.assertEqual(options["stderr"], asyncio.subprocess.PIPE)
+        self.assertFalse(Path(options["cwd"]).exists())
         for key in ("TEMP", "TMP", "TMPDIR"):
-            self.assertEqual(options["env"][key], "scratch")
+            self.assertEqual(options["env"][key], options["cwd"])
         self.assertLessEqual(set(options["env"]), {"TEMP", "TMP", "TMPDIR", "SystemRoot", "WINDIR"})
         child.kill.assert_called_once()
         child.stdin.close.assert_called_once()
@@ -150,37 +162,209 @@ class Workloads(unittest.IsolatedAsyncioTestCase):
         marker = (b"PASS: two live views, duplicate URL, delayed title rejected, "
                   b"SQLite identities and lazy restore\r\n")
         for replies, output, status in ((1, marker, 0), (3, marker, 0), (2, marker, 1),
-                                        (2, b"private-canary", 0), (2, marker, 0)):
+                                        (2, b"private-canary", 0), (2, marker + b"x"*4096, 0),
+                                        (2, marker, 0)):
             server = SimpleNamespace(server_port=43210, served=replies, failed=False)
-            with (patch.object(startup, "temporary_profile", return_value=nullcontext("scratch")),
-                  patch.object(startup, "fixture", return_value=nullcontext(server)),
-                  patch.object(bench.subprocess, "run",
-                               return_value=Mock(stdout=output, returncode=status)) as run):
+            child = Mock(stdin=None, stdout=reader(output), stderr=reader(b"private-canary"),
+                         wait=AsyncMock(return_value=status))
+            with (patch.object(startup, "fixture", return_value=nullcontext(server)),
+                  patch.object(asyncio, "create_subprocess_exec", return_value=child) as run):
                 row = await bench.replay("browser", None, 128)
-            self.assertEqual(run.call_args.args[0], ["browser", "--check-engine", "43210"])
+            self.assertEqual(run.call_args.args, ("browser", "--check-engine", "43210"))
+            self.assertEqual(row["exit_code"], status)
+            self.assertEqual(row["stderr_kind"], "unrecognized")
+            child.kill.assert_not_called()
             self.assertNotIn("private-canary", json.dumps(row))
             self.assertEqual("error" not in row, (replies, output, status) == (2, marker, 0))
 
+    async def test_engine_timeout_preserves_observed_exit_after_kill(self):
+        child = Mock(stdin=None, returncode=None, stdout=reader(TimeoutError()),
+                     stderr=reader(BUSY), wait=AsyncMock(return_value=-9))
+        server = SimpleNamespace(server_port=43210, served=1)
+        with (patch.object(startup, "fixture", return_value=nullcontext(server)),
+              patch.object(asyncio, "create_subprocess_exec", return_value=child)):
+            row = await bench.replay("browser", None, 128)
+        child.kill.assert_called_once()
+        self.assertEqual(row["phase"], "engine_check")
+        self.assertEqual(row["error"], "timeout")
+        self.assertEqual(row["responses"], 1)
+        self.assertEqual(row["exit_code"], -9)
+        self.assertEqual(row["stderr_kind"], "agent_directory_busy")
+        self.assertTrue(row["kill_requested"])
+
+    async def test_failed_or_stalled_diagnostic_is_not_empty_stderr(self):
+        for error in (OSError("private-canary"), TimeoutError()):
+            child = Mock(stdin=None, stdout=reader(bench.ENGINE_PASS), stderr=reader(error),
+                         wait=AsyncMock(return_value=0))
+            server = SimpleNamespace(server_port=43210, served=2, failed=False)
+            with (patch.object(startup, "fixture", return_value=nullcontext(server)),
+                  patch.object(asyncio, "create_subprocess_exec", return_value=child)):
+                row = await bench.replay("browser", None, 128)
+            self.assertEqual(row["exit_code"], 0)
+            self.assertEqual(row["stderr_kind"], "unavailable")
+            self.assertIn("error", row)
+            self.assertNotIn("private-canary", json.dumps(row))
+
+    async def test_first_shutdown_failure_retains_phase_and_exact_diagnostic(self):
+        server = SimpleNamespace(authority="127.0.0.1:12345", served=3)
+        child = Mock(stderr=reader(BUSY[:10], BUSY[10:]), wait=AsyncMock(return_value=1))
+        with (tempfile.TemporaryDirectory() as root,
+              patch.object(bench, "TIERS", (50, 100)),
+              patch.object(startup, "fixture", return_value=nullcontext(server)),
+              patch.object(asyncio, "create_subprocess_exec", return_value=child) as spawn,
+              patch.object(bench, "exercise")):
+            output = Path(root) / "previous.json"
+            report = await bench.measure(Path(__file__), 2, 128, role="previous", output=output)
+            self.assertEqual(json.loads(output.read_bytes()), report)
+        spawn.assert_awaited_once()
+        self.assertEqual(report["status"], "failed")
+        self.assertFalse(report["complete"])
+        self.assertNotIn("median_ms", report)
+        row, = report["blocks"][0]["mcp"]
+        self.assertEqual(row["requested_tabs"], 50)
+        self.assertEqual(row["phase"], "shutdown")
+        self.assertEqual(row["exit_code"], 1)
+        self.assertEqual(row["stderr_kind"], "agent_directory_busy")
+        self.assertEqual(row["responses"], 3)
+        self.assertFalse(row["kill_requested"])
+
+    async def test_cancellation_during_shutdown_keeps_the_forced_exit(self):
+        server = SimpleNamespace(authority="127.0.0.1:12345", served=1)
+        child = Mock(stderr=reader(BUSY), returncode=None,
+                     wait=AsyncMock(side_effect=[asyncio.CancelledError(), -9]))
+        with (tempfile.TemporaryDirectory() as root,
+              patch.object(startup, "fixture", return_value=nullcontext(server)),
+              patch.object(asyncio, "create_subprocess_exec", return_value=child),
+              patch.object(bench, "exercise")):
+            output = Path(root) / "report.json"
+            with self.assertRaises(asyncio.CancelledError):
+                await bench.measure(Path(__file__), 1, 128, output=output)
+            report = json.loads(output.read_bytes())
+        self.assertEqual(report["status"], "interrupted")
+        self.assertNotIn("median_ms", report)
+        row, = report["blocks"][0]["mcp"]
+        self.assertEqual(row["phase"], "shutdown")
+        self.assertTrue(row["kill_requested"])
+        self.assertEqual(row["exit_code"], -9)
+        self.assertEqual(row["stderr_kind"], "agent_directory_busy")
+        child.kill.assert_called_once()
+
+    async def test_outer_cleanup_does_not_hide_browser_residue(self):
+        async def launch(exe, scratch, server, row, capacity, checkpoint):
+            Path(scratch, "rustriva-agent-private-canary").mkdir()
+            row.update(exit_code=0, stderr_kind="empty", loaded_tabs=1)
+
+        server = SimpleNamespace(served=1, failed=False)
+        with (patch.object(bench, "launch", side_effect=launch) as spawn,
+              patch.object(startup, "fixture", return_value=nullcontext(server))):
+            row = await bench.replay("browser", 1, 128)
+        self.assertEqual(row["phase"], "cleanup")
+        self.assertTrue(row["agent_directory_remaining"])
+        self.assertIn("error", row)
+        self.assertNotIn("private-canary", json.dumps(row))
+        self.assertFalse(Path(spawn.call_args.args[1]).exists())
+
+    async def test_checkpoint_during_second_trial_and_after_cancellation(self):
+        server = SimpleNamespace(authority="127.0.0.1:12345", served=1, failed=False)
+        first = Mock(stderr=reader(), wait=AsyncMock(return_value=0))
+        second = Mock(stderr=reader(), wait=AsyncMock(return_value=0))
+
+        async def exercise(child, origin, row, start, capacity, checkpoint):
+            server.first_get = start + 1
+            row["loaded_tabs"] = 1
+            if child is second:
+                bench.phase(row, "navigation", checkpoint)
+                partial = json.loads(output.read_bytes())
+                self.assertEqual(partial["stage"], "mcp")
+                self.assertEqual(partial["status"], "running")
+                self.assertEqual(partial["role"], "previous")
+                self.assertEqual(partial["binary_sha256"], startup.digest(Path(__file__)))
+                self.assertEqual(partial["harness_sha256"], bench.harness_hashes())
+                self.assertFalse(partial["complete"])
+                self.assertNotIn("median_ms", partial)
+                done, active = partial["blocks"][0]["mcp"]
+                self.assertEqual(done["exit_code"], 0)
+                self.assertEqual(active["requested_tabs"], 10)
+                self.assertEqual(active["phase"], "navigation")
+                self.assertIsNone(active["exit_code"])
+                raise asyncio.CancelledError
+
+        with (tempfile.TemporaryDirectory() as root,
+              patch.object(startup, "fixture", return_value=nullcontext(server)),
+              patch.object(asyncio, "create_subprocess_exec", side_effect=[first, second]),
+              patch.object(bench, "exercise", side_effect=exercise)):
+            output = Path(root) / "report.json"
+            with self.assertRaises(asyncio.CancelledError):
+                await bench.measure(Path(__file__), 2, 128, role="previous", output=output)
+            final = json.loads(output.read_bytes())
+            self.assertEqual(list(Path(root).iterdir()), [output])
+        self.assertEqual(final["status"], "interrupted")
+        self.assertFalse(final["complete"])
+        self.assertNotIn("median_ms", final)
+        self.assertEqual(final["blocks"][0]["mcp"][1]["exit_code"], 0)
+        second.stdin.close.assert_called_once()
+        second.wait.assert_awaited_once()
+
+    async def test_checkpoint_failure_keeps_prior_snapshot_and_reaps_active_child(self):
+        child = Mock(stderr=reader(), wait=AsyncMock(return_value=0))
+        server = SimpleNamespace(authority="127.0.0.1:12345", served=0)
+
+        async def exercise(child, origin, row, start, capacity, checkpoint):
+            with patch.object(os, "replace", side_effect=OSError("private-canary")) as replace:
+                try:
+                    bench.phase(row, "startup", checkpoint)
+                finally:
+                    replace.assert_called_once()
+
+        with (tempfile.TemporaryDirectory() as root,
+              patch.object(startup, "fixture", return_value=nullcontext(server)),
+              patch.object(asyncio, "create_subprocess_exec", return_value=child) as spawn,
+              patch.object(bench, "exercise", side_effect=exercise)):
+            output = Path(root) / "report.json"
+            with self.assertRaises(bench.CheckpointError):
+                await bench.measure(Path(__file__), 1, 128, role="release", output=output)
+            snapshot = json.loads(output.read_bytes())
+            self.assertEqual(snapshot["blocks"][0]["mcp"][0]["phase"], "launch")
+            self.assertFalse(snapshot["complete"])
+            self.assertNotIn("private-canary", json.dumps(snapshot))
+            self.assertEqual(list(Path(root).iterdir()), [output])
+        spawn.assert_awaited_once()
+        child.stdin.close.assert_called_once()
+        child.wait.assert_awaited_once()
+        self.assertFalse(Path(spawn.call_args.kwargs["cwd"]).exists())
+
     async def test_failed_rows_stop_series_and_prevent_summary(self):
-        with patch.object(bench, "replay", return_value={"error": "timeout"}) as replay:
+        async def fail(*args, row, checkpoint):
+            row["error"] = "timeout"
+
+        with patch.object(bench, "replay", side_effect=fail) as replay:
             report = await bench.measure(Path(__file__), 2, 128)
         self.assertFalse(report["complete"])
+        self.assertEqual(report["status"], "failed")
         self.assertNotIn("median_ms", report)
         self.assertEqual(report["blocks"][0]["mcp"], [{"error": "timeout"}])
         replay.assert_awaited_once()
 
     async def test_legacy_exclusions_alternation_and_binary_guard(self):
-        async def sample(exe, total, capacity):
+        async def sample(exe, total, capacity, *, row, checkpoint):
             if total is None:
-                return {"launch_to_exit_ns": 7000000}
-            return {"logical_tabs": total, "launch_to_blank_inventory_ns": 1000000,
-                    "navigation": [{"click_echo_ns": 2000000}],
-                    "workspace_switches": [{"retained_dom_ns": 3000000}] * 2}
+                row["launch_to_exit_ns"] = 7000000
+            else:
+                row.update(logical_tabs=total, launch_to_blank_inventory_ns=1000000,
+                           navigation=[{"click_echo_ns": 2000000}],
+                           workspace_switches=[{"retained_dom_ns": 3000000}] * 2)
 
-        with patch.object(bench, "replay", side_effect=sample):
-            result = await bench.measure(Path(__file__), 2, 48)
+        with (patch.object(bench, "replay", side_effect=sample),
+              tempfile.TemporaryDirectory() as root):
+            output = Path(root) / "report.json"
+            result = await bench.measure(Path(__file__), 2, 48, role="release", output=output)
+            self.assertEqual(json.loads(output.read_bytes()), result)
+            self.assertEqual(result["role"], "release")
+            self.assertEqual(result["status"], "complete")
             with patch.object(bench, "manifest", return_value={"binary_sha256": "wrong"}):
                 changed = await bench.measure(Path(__file__), 1, 128)
+            with patch.object(bench, "harness_hashes", side_effect=[{"test": "before"}, {}]):
+                edited = await bench.measure(Path(__file__), 1, 128)
         self.assertTrue(result["complete"])
         self.assertEqual(result["excluded_above_capacity"], [50, 100, 128])
         self.assertEqual([[s["logical_tabs"] for s in b["mcp"]] for b in result["blocks"]],
@@ -189,9 +373,45 @@ class Workloads(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["median_ms"]["engine_check_launch_to_exit"], 7)
         self.assertEqual(changed["error"], "binary_changed")
         self.assertNotIn("median_ms", changed)
+        self.assertEqual(edited["error"], "harness_changed")
+        self.assertNotIn("median_ms", edited)
 
 
 class Telemetry(unittest.TestCase):
+    def test_existing_or_replaced_report_is_never_claimed(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "report.json"
+            first = bench.Checkpoint(output)
+            first.write({"complete": False})
+            with self.assertRaises(bench.CheckpointError):
+                bench.Checkpoint(output).write({"complete": True})
+            self.assertEqual(json.loads(output.read_bytes()), {"complete": False})
+            other = Path(root) / "replacement.json"
+            other.write_bytes(b"untouched")
+            other.replace(output)
+            with self.assertRaises(bench.CheckpointError):
+                first.write({"complete": True})
+            self.assertEqual(output.read_bytes(), b"untouched")
+            self.assertEqual(list(Path(root).iterdir()), [output])
+
+    def test_missing_executable_retains_sanitized_preflight_failure(self):
+        out, err = StringIO(), StringIO()
+        with (tempfile.TemporaryDirectory() as root, redirect_stdout(out), redirect_stderr(err),
+              patch.object(bench.sys, "platform", "darwin")):
+            output = Path(root) / "private-canary.json"
+            result = bench.main([str(Path(root) / "private-canary"), "--role", "release",
+                                 "--output", str(output)])
+            contents = output.read_text(encoding="utf-8")
+        self.assertEqual(result, 2)
+        self.assertNotIn("private-canary", contents + out.getvalue() + err.getvalue())
+        report = json.loads(contents)
+        self.assertEqual(report["role"], "release")
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["stage"], "prepare")
+        self.assertIsNone(report["binary_sha256"])
+        self.assertEqual(report["harness_sha256"], bench.harness_hashes())
+        self.assertNotIn("median_ms", report)
+
     def test_previous_windows_report_reproduces_from_ordered_samples(self):
         source = Path(__file__).with_name("windows-phase2.json")
         report = json.loads(source.read_text(encoding="utf-8"))

@@ -2,6 +2,8 @@ use super::*;
 use std::{env, process};
 use tempfile::tempdir;
 
+mod transfers;
+
 pub(super) enum Fault {
     Full,
     BeforeCommit,
@@ -114,16 +116,11 @@ fn move_preserves_pins_selection_and_duplicate_addresses_across_restart() {
 }
 
 #[test]
-fn rejects_unknown_window_invalid_books_grouped_tabs_and_singletons_atomically() {
+fn rejects_unknown_window_invalid_books_and_singletons_atomically() {
     let dir = tempdir().unwrap();
     let mut c = two_windows(dir.path());
-    let mut windows = c.windows().to_vec();
-    let mut session = Session::from_book(windows[0].1.clone());
-    session.group_tab(2, "Notes".into(), "red".into()).unwrap();
-    windows[0].1 = session.book();
-    c.commit(c.revision(), windows, 1).unwrap();
     let before = c.desktop.clone();
-    for (from, to, tab) in [(1, 2, 2), (2, 1, 2), (1, 1, 3), (3, 1, 3), (1, 2, 99)] {
+    for (from, to, tab) in [(2, 1, 2), (1, 1, 3), (3, 1, 3), (1, 2, 99)] {
         assert!(c.transfer(from, to, tab).is_err());
     }
     assert!(c.commit(c.revision(), c.windows().to_vec(), 99).is_err());

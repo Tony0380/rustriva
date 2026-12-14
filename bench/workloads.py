@@ -9,8 +9,8 @@ import os
 from pathlib import Path
 import platform
 import statistics
-import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -24,6 +24,58 @@ PAGES = tuple(startup.PAGE.replace(b"42", str(i).encode()) for i in (42, 43, 44)
 DUPLICATES = tuple(f"<!doctype html><title>Instance {i}</title>".encode() for i in (1, 2))
 now = time.perf_counter_ns
 require = startup.SMOKE["require"]
+ENGINE_PASS = (b"PASS: two live views, duplicate URL, delayed title rejected, "
+               b"SQLite identities and lazy restore")
+
+
+class CheckpointError(Exception):
+    """Keep persistence failures separate from browser observations."""
+
+
+class Checkpoint:
+    """Publish complete JSON snapshots, claiming a fresh path only once."""
+
+    def __init__(self, path):
+        self.path = path
+        self.identity = None
+
+    def write(self, report):
+        if self.path is None:
+            return
+        try:
+            stream = tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self.path.parent, delete=False)
+            pending = Path(stream.name)
+            try:
+                with stream:
+                    json.dump(report, stream, indent=2)
+                    stream.write("\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                identity = pending.stat()
+                if self.identity is None:
+                    # Atomic create without clobbering a competing writer or dangling link.
+                    os.link(pending, self.path)
+                else:
+                    current = self.path.lstat()
+                    if (not os.path.samestat(self.identity, current)
+                            or current.st_size != self.identity.st_size
+                            or current.st_mtime_ns != self.identity.st_mtime_ns):
+                        raise OSError
+                    os.replace(pending, self.path)
+                    pending = None
+                self.identity = identity
+            finally:
+                if pending is not None:
+                    pending.unlink(missing_ok=True)
+        except OSError as error:
+            self.path = None  # Do not retry from a child's cleanup path.
+            raise CheckpointError from error
+
+
+def phase(row, name, checkpoint):
+    row["phase"] = name
+    checkpoint()
 
 
 class Documents(startup.Fixture):
@@ -134,21 +186,21 @@ async def switch(client, layout, index, url):
     return {"to": "ABC"[index], "ack_ns": ack - start, "retained_dom_ns": echo - start}
 
 
-async def exercise(child, origin, row, start, capacity):
+async def exercise(child, origin, row, start, capacity, checkpoint=lambda: None):
     client = startup.Client(child)
     host = host_metrics.Host(child, start)
-    row["phase"] = "startup"
+    phase(row, "startup", checkpoint)
     await client.initialize()
     tab, items = await client.inventory("tabs")
     require(len(items) == 1 and items[tab]["address"] is None, "Wrong initial state")
     row["launch_to_blank_inventory_ns"] = now() - start
-    row["phase"] = "blank_layout"
+    phase(row, "blank_layout", checkpoint)
     sizes = split_tabs(row["requested_tabs"])
     at_limit = sum(sizes) == capacity
     layout = await populate(client, tab, sizes, at_limit)
     row.update(workspace_sizes=sizes, logical_tabs=sum(sizes), checked_limit=at_limit)
     counters = row["host"] = {"blank_layout": host.sample()}
-    row["phase"] = "navigation"
+    phase(row, "navigation", checkpoint)
     url = origin + Documents.route
     navigation = row["navigation"] = []
     for index, (space, tabs) in enumerate(layout.items()):
@@ -159,12 +211,12 @@ async def exercise(child, origin, row, start, capacity):
     row.update(loaded_tabs=len(navigation), blank_tabs=sum(sizes) - len(navigation))
     if len(layout) > 1:
         await switch(client, layout, 0, url)
-    row["phase"] = "idle"
+    phase(row, "idle", checkpoint)
     counters["loaded"] = host.sample()
     await asyncio.sleep(1)
     counters["after_idle"] = host.sample()
     counters["idle"] = host_metrics.idle_delta(counters["loaded"], counters["after_idle"])
-    row["phase"] = "retention"
+    phase(row, "retention", checkpoint)
     switches = row["workspace_switches"] = []
     if len(layout) > 1:
         # Time A -> B -> A, then validate the remaining workspace and restore A.
@@ -175,76 +227,115 @@ async def exercise(child, origin, row, start, capacity):
     else:
         await startup.button(client, "Done 42")
         await check_tabs(client, layout[space], url)
-    row["phase"] = "telemetry"
+    phase(row, "telemetry", checkpoint)
     counters["verified"] = host.sample()
     require(not any("error" in point for point in counters.values()), "Missing host telemetry")
 
 
-async def mcp(executable, scratch, server, row, capacity):
-    origin = "http://" + server.authority
-    row["phase"] = "launch"
-    start = now()
-    child = await asyncio.create_subprocess_exec(
-        str(executable), "--hidden", "--mcp", "--allow-origin", origin,
-        cwd=scratch, env=environment(scratch), stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=2**20,
-    )
+async def reap(child, row):
+    """Reap the exact child even on timeout, cancellation or failed verification."""
     try:
-        async with asyncio.timeout(90):
-            await exercise(child, origin, row, start, capacity)
-        row["phase"] = "shutdown"
+        if child.stdin is not None:
+            with suppress(OSError):
+                child.stdin.close()
+            row["exit_code"] = await asyncio.wait_for(child.wait(), 10)
     finally:
-        with suppress(OSError):
-            child.stdin.close()
-        try:
-            status = await asyncio.wait_for(child.wait(), 10)
-        except TimeoutError:
+        # The engine check normally waits under its own 50-second deadline.
+        if row["exit_code"] is None:
             if child.returncode is None:
+                row["kill_requested"] = True
                 with suppress(ProcessLookupError):
                     child.kill()
-            await asyncio.wait_for(child.wait(), 5)
-            raise
-        row["launch_to_exit_ns"] = now() - start
-        row["exit_code"] = status
-    require(status == 0, "Failed browser exit")
-    row["launch_to_first_get_ns"] = server.first_get - start
+            row["exit_code"] = await asyncio.wait_for(child.wait(), 5)
 
 
-def restore(executable, scratch, server, row):
-    row["phase"] = "engine_check"
+async def finish(child, diagnostic, row, start, checkpoint):
+    closing = now()
+    try:
+        await reap(child, row)
+    finally:
+        end = now()
+        if row["exit_code"] is None:
+            row["exit_code"] = child.returncode
+        if row["exit_code"] is not None:
+            row["launch_to_exit_ns"] = end - start
+            if child.stdin is not None:
+                row["shutdown_ns"] = end - closing
+        try:
+            # Preserve the exit even if an inherited pipe delays stderr EOF.
+            if not diagnostic.done():
+                checkpoint()
+        finally:
+            try:
+                row["stderr_kind"] = await asyncio.wait_for(diagnostic, 2)
+            except (OSError, EOFError, RuntimeError, ValueError):
+                row["stderr_kind"] = "unavailable"
+            finally:
+                checkpoint()
+
+
+async def launch(executable, scratch, server, row, capacity, checkpoint):
+    mcp = "requested_tabs" in row
+    if mcp:
+        origin = "http://" + server.authority
+        args = ("--hidden", "--mcp", "--allow-origin", origin)
+    else:
+        args = ("--check-engine", str(server.server_port))
+    phase(row, "launch" if mcp else "engine_check", checkpoint)
     start = now()
-    result = subprocess.run(
-        [str(executable), "--check-engine", str(server.server_port)],
-        cwd=scratch, env=environment(scratch), stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=50,
+    child = await asyncio.create_subprocess_exec(
+        str(executable), *args, cwd=scratch, env=environment(scratch),
+        stdin=asyncio.subprocess.PIPE if mcp else asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, limit=2**20,
     )
-    row["launch_to_exit_ns"] = now() - start
-    row["exit_code"] = result.returncode
-    require(result.returncode == 0 and
-            b"PASS: two live views, duplicate URL, delayed title rejected, SQLite identities and lazy restore"
-            in result.stdout.splitlines(), "Engine check")
-    row.update(logical_tabs=3, loaded_before=2, loaded_after=0)
+    diagnostic = asyncio.create_task(startup.SMOKE["drain_stderr"](child.stderr))
+    try:
+        if mcp:
+            async with asyncio.timeout(90):
+                await exercise(child, origin, row, start, capacity, checkpoint)
+            phase(row, "shutdown", checkpoint)
+        else:
+            output = b""
+            async with asyncio.timeout(50):
+                while chunk := await child.stdout.read(4096):
+                    output += chunk[:4097 - len(output)]
+                row["exit_code"] = await child.wait()
+    finally:
+        await finish(child, diagnostic, row, start, checkpoint)
+    require(row["exit_code"] == 0 and row["stderr_kind"] != "unavailable", "Failed browser exit")
+    if mcp:
+        row["launch_to_first_get_ns"] = server.first_get - start
+    else:
+        require(len(output) <= 4096 and ENGINE_PASS in output.splitlines(), "Engine check")
+        row.update(logical_tabs=3, loaded_before=2, loaded_after=0)
 
 
-async def replay(executable, total, capacity):
-    row = {"phase": "setup"}
+async def replay(executable, total, capacity, *, row=None, checkpoint=lambda: None):
+    if row is None:
+        row = {}
+    row.update(exit_code=None, stderr_kind="unavailable", kill_requested=False)
     if total:
         row["requested_tabs"] = total
+    phase(row, "setup", checkpoint)
     try:
         with startup.temporary_profile() as scratch:
-            with startup.fixture(Documents if total else RestoreDocuments) as server:
-                if total:
-                    await mcp(executable, scratch, server, row, capacity)
-                else:
-                    restore(executable, scratch, server, row)
-                row["phase"] = "cleanup"
-            row["phase"] = "fixture"
-            row["responses"] = server.served
+            server = None
+            try:
+                with startup.fixture(Documents if total else RestoreDocuments) as server:
+                    await launch(executable, scratch, server, row, capacity, checkpoint)
+                    phase(row, "fixture", checkpoint)
+            finally:
+                if server is not None:
+                    row["responses"] = server.served
+                row["agent_directory_remaining"] = any(
+                    p.name.startswith("rustriva-agent-") for p in Path(scratch).iterdir())
+                checkpoint()
             require(not server.failed and server.served == (row["loaded_tabs"] if total else 2),
                     "Unexpected fixture traffic")
-            row["phase"] = "cleanup"
+            phase(row, "cleanup", checkpoint)
+            require(not row["agent_directory_remaining"], "Residual agent data")
         row.pop("phase")
-    except (TimeoutError, subprocess.TimeoutExpired):
+    except TimeoutError:
         row["error"] = "timeout"
     except startup.Rejected:
         row["error"] = "rejected_operation"
@@ -289,14 +380,18 @@ def manifest(executable):
     }
 
 
-async def measure(executable, runs, capacity):
+def harness_hashes():
+    return {p.name: startup.digest(p) for p in (
+        Path(__file__), Path(host_metrics.__file__), Path(startup.__file__),
+        HERE.parent / "tools/smoke-browser.py")}
+
+
+async def measure(executable, runs, capacity, *, role="standalone", output=None):
     tiers = [n for n in TIERS if n <= capacity]
     report = {
-        **manifest(executable), "workload": "bounded-mcp-v1", "capacity": capacity,
+        "workload": "bounded-mcp-v1", "capacity": capacity, "role": role,
+        "status": "running", "stage": "prepare", "binary_sha256": None, "harness_sha256": {},
         "runs": runs, "tiers": tiers, "excluded_above_capacity": [n for n in TIERS if n > capacity],
-        "harness_sha256": {p.name: startup.digest(p) for p in (
-            Path(__file__), Path(host_metrics.__file__), Path(startup.__file__),
-            HERE.parent / "tools/smoke-browser.py")},
         "mcp_pages_sha256": [hashlib.sha256(p).hexdigest() for p in PAGES],
         "mcp_page_bytes": list(map(len, PAGES)), "probe_period_ms": startup.PROBE_MS,
         "idle_requested_ms": 1000, "max_loaded_tabs": 3,
@@ -306,22 +401,54 @@ async def measure(executable, runs, capacity):
         "engine_pages_sha256": [hashlib.sha256(p).hexdigest() for p in DUPLICATES],
         "complete": False, "blocks": [],
     }
-    for i in range(runs):
-        block = {"mcp": []}
-        report["blocks"].append(block)
-        for total in (tiers if i % 2 == 0 else reversed(tiers)):
-            session = await replay(executable, total, capacity)
-            block["mcp"].append(session)
-            if "error" in session:
-                return report
-        block["engine_check"] = await replay(executable, None, capacity)
-        if "error" in block["engine_check"]:
-            return report
-    if startup.digest(executable) != report["binary_sha256"]:
-        report["error"] = "binary_changed"
-        return report
-    report["median_ms"] = medians(report["blocks"], tiers)
-    report["complete"] = True
+    writer = Checkpoint(output)
+
+    def checkpoint():
+        writer.write(report)
+
+    try:
+        report["harness_sha256"] = harness_hashes()
+        if not executable.is_file():
+            raise OSError
+        report.update(manifest(executable))
+        checkpoint()
+        for i in range(runs):
+            block = {"mcp": []}
+            report["blocks"].append(block)
+            order = tiers if i % 2 == 0 else reversed(tiers)
+            for total in (*order, None):
+                # Attach before launch so even a hard stop identifies the active trial.
+                row = {}
+                if total is None:
+                    report["stage"] = "engine_check"
+                    block["engine_check"] = row
+                else:
+                    report["stage"] = "mcp"
+                    block["mcp"].append(row)
+                await replay(executable, total, capacity, row=row, checkpoint=checkpoint)
+                if "error" in row:
+                    report["status"] = "failed"
+                    checkpoint()
+                    return report
+        report["stage"] = "verify"
+        checkpoint()
+        if startup.digest(executable) != report["binary_sha256"]:
+            report.update(status="failed", error="binary_changed")
+        elif harness_hashes() != report["harness_sha256"]:
+            report.update(status="failed", error="harness_changed")
+        else:
+            report.update(status="complete", stage="complete", complete=True,
+                          median_ms=medians(report["blocks"], tiers))
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        report.update(status="interrupted", complete=False)
+        report.pop("median_ms", None)
+        checkpoint()
+        raise
+    except (OSError, RuntimeError, LookupError, TypeError, ValueError, AttributeError):
+        report.update(status="failed", error="measurement_or_verification_failed")
+        checkpoint()
+        raise
+    checkpoint()
     return report
 
 
@@ -336,25 +463,26 @@ def main(args):
     parser.add_argument("--runs", type=int, default=3, help="Independent blocks (1 to 30)")
     parser.add_argument("--capacity", type=int, choices=(48, 128), default=128,
                         help="Expected logical tab limit. Use 48 for phase two.")
-    parser.add_argument("--output", type=Path, help="New report file, otherwise stdout")
+    parser.add_argument("--role", choices=("standalone", "release", "previous"), default="standalone",
+                        help="Identify the selected build in each report")
+    parser.add_argument("--output", type=Path, help="New checkpoint file, otherwise final JSON on stdout")
     options = parser.parse_args(args)
     if (sys.platform not in ("win32", "darwin") or sys.version_info < (3, 11)
             or not 1 <= options.runs <= 30):
         print("Requires Windows or macOS, Python 3.11+ and 1 to 30 runs.", file=sys.stderr)
         return 2
     try:
-        if options.output and (options.output.exists() or not options.output.parent.is_dir()):
+        if options.output and (os.path.lexists(options.output) or not options.output.parent.is_dir()):
             raise OSError
-        report = asyncio.run(measure(options.executable.resolve(strict=True),
-                                     options.runs, options.capacity))
-        data = json.dumps(report, indent=2)
-        if options.output:
-            with options.output.open("x", encoding="utf-8") as output:
-                print(data, file=output)
-        else:
-            print(data)
+        report = asyncio.run(measure(options.executable.resolve(), options.runs, options.capacity,
+                                     role=options.role, output=options.output))
+        if not options.output:
+            print(json.dumps(report, indent=2))
         return 0 if report["complete"] else 1
-    except (OSError, ValueError, RuntimeError):
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        print("Workload interrupted.", file=sys.stderr)
+        return 130
+    except (CheckpointError, OSError, RuntimeError, LookupError, TypeError, ValueError, AttributeError):
         print("Cannot verify executable, run workload or write new report.", file=sys.stderr)
         return 2
 

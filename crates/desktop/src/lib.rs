@@ -15,6 +15,9 @@ pub enum Command {
     Reload,
     FindInPage,
     AddFavorite,
+    OpenFavorites,
+    MoveWorkspace,
+    ReopenWindow,
     OpenDownloads,
     NewPrivateWindow,
     NewTab,
@@ -55,6 +58,7 @@ pub enum Platform {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Key {
     Character(char),
+    F6,
     ArrowLeft,
     ArrowRight,
     Tab,
@@ -118,6 +122,7 @@ impl Platform {
         };
 
         match (self, key, modifiers) {
+            (_, Key::F6, Modifiers::NONE) => Some(FocusAddressBar),
             (_, Key::Tab, Modifiers::CONTROL) => Some(NextTab),
             (_, Key::Tab, CONTROL_SHIFT) => Some(PreviousTab),
             (Self::Windows, Key::ArrowLeft, Modifiers::ALT) => Some(Back),
@@ -136,6 +141,7 @@ impl Platform {
                 _ => None,
             },
             (_, Key::Character(c), m) if m == primary_shift => match c.to_ascii_lowercase() {
+                'o' => Some(OpenFavorites),
                 't' => Some(ReopenClosedTab),
                 'n' => Some(NewPrivateWindow),
                 _ => None,

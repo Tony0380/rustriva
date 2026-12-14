@@ -39,8 +39,11 @@ class Package:
 
     @property
     def name(self):
+        return self.name_for(VERSION)
+
+    def name_for(self, version):
         suffix = ".tar.bz2" if self.kind == "standard" else "_signed.tar.xz"
-        return f"cef_binary_{VERSION}_{self.target}{suffix}"
+        return f"cef_binary_{version}_{self.target}{suffix}"
 
 
 WINDOWS = Package(
@@ -79,6 +82,34 @@ def check_index(index, package):
         == (package.name, package.size, package.sha1),
         "index metadata differs from pin",
     )
+
+
+def upgrade_window(index):
+    """Metadata only. Never feed an unpinned package to acquire or build."""
+    available = []
+    for package in (WINDOWS, SIGNED, MAC):
+        builds = set()
+        seen = set()
+        for row in index[package.target]["versions"]:
+            if row["channel"] != "stable" or row.get("sandbox_compat") != SANDBOX_ABI:
+                continue
+            chromium, version = row["chromium_version"], row["cef_version"]
+            require(re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", chromium)
+                    and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+\+g[0-9a-f]+\+chromium-"
+                                     + re.escape(chromium), version), "invalid version tuple")
+            require(version not in seen, "duplicate upgrade tuple")
+            seen.add(version)
+            files = [entry for entry in row["files"] if entry["type"] == package.kind]
+            if not files:
+                continue
+            require(len(files) == 1, "ambiguous upgrade package")
+            entry = files[0]
+            require(entry["name"] == package.name_for(version) and type(entry["size"]) is int
+                    and entry["size"] > 0 and re.fullmatch("[0-9a-f]{40}", entry["sha1"]),
+                    "invalid upgrade package metadata")
+            builds.add((tuple(map(int, chromium.split("."))), version))
+        available.append(builds)
+    return sorted(set.intersection(*available))
 
 
 def stage(source, destination, package):
@@ -605,7 +636,7 @@ def combined_trials(exe, root, trials=3, *, require_matching_ids=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("index", "mac-sdk", "macos", "windows"))
+    parser.add_argument("action", choices=("index", "upgrade-index", "mac-sdk", "macos", "windows"))
     parser.add_argument("--archives", type=Path, help="Reuse local CEF archives by exact name")
     parser.add_argument("--cmake", default="cmake.exe")
     parser.add_argument("--signtool", default="signtool.exe")
@@ -635,6 +666,14 @@ def main():
         check_index(index, package)
     print(f"Stable package metadata verified for {VERSION} ABI {SANDBOX_ABI}", flush=True)
     if args.action == "index":
+        return
+    if args.action == "upgrade-index":
+        pin = tuple(map(int, CHROMIUM.split(".")))
+        builds = upgrade_window(index)
+        for _, version in builds:
+            print(f"Paired stable metadata: {version}")
+        newer = {chromium for chromium, _ in builds if chromium > pin}
+        print(f"Newer paired Chromium versions at this sandbox ABI: {len(newer)}. No SDK downloaded.")
         return
     with tempfile.TemporaryDirectory(prefix="rustriva-eng01-") as directory:
         root = Path(directory).resolve()

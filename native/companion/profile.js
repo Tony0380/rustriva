@@ -1,5 +1,5 @@
-// A disposable unpacked extension. Only manifest.version changes on disk
-// between launches. Each allowed startup page has a distinct one-use path.
+// A disposable unpacked extension. The optional lifecycle run also withdraws
+// the alarms permission at 0.1.1. Every launch has a distinct one-use path.
 "use strict";
 importScripts("config.js");
 if (cefProbe) importScripts("challenge.js");
@@ -35,6 +35,22 @@ async function fixtureTab() {
     throw new Error(check);
 }
 
+async function alarmEvidence() {
+    const declared = runtime.getManifest().permissions.includes("alarms");
+    const granted = (await chrome.permissions.getAll()).permissions.includes("alarms");
+    if (chrome.alarms === undefined) {
+        return {declared, granted, operation:"unavailable"};
+    }
+    // An exposed but broken API is a failure, never proof of revocation.
+    const name = "permission-control";
+    expect(await chrome.alarms.get(name) === undefined);
+    await chrome.alarms.create(name, {delayInMinutes:10});
+    expect((await chrome.alarms.get(name))?.name === name);
+    expect(await chrome.alarms.clear(name) === true);
+    expect(await chrome.alarms.get(name) === undefined);
+    return {declared, granted, operation:"created-cleared"};
+}
+
 async function verify() {
     check = "inventory";
     const tab = await fixtureTab();
@@ -67,8 +83,12 @@ async function verify() {
         },
     });
     expect(frame?.frameId === 0 && frame.result === true);
-    check = "receipt";
     const report = {launch, version, tab:tab.id, document:frame.documentId};
+    if (testAlarms) {
+        check = "alarms";
+        report.alarm = await alarmEvidence();
+    }
+    check = "receipt";
     if (cefProbe) {
         await post({challenge:launch});
         const [id, doc, nonce] = await readChallenge(tab.id, tab.url);
@@ -77,6 +97,7 @@ async function verify() {
     }
     await post(report);
     if (launch !== "interrupt" && !cefProbe) {
+        check = "close";
         await windows.remove(tab.windowId);
     }
 }

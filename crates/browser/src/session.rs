@@ -4,6 +4,7 @@ use crate::saved::{
     Book, Layout, MAX_TABS, MAX_WORKSPACES, SavedTab, valid_color, valid_name, valid_order,
 };
 use serde::Serialize;
+use std::collections::HashMap;
 
 #[derive(Serialize)]
 pub struct Tab {
@@ -242,16 +243,57 @@ impl Session {
         Ok(())
     }
 
-    pub fn delete_workspace(&mut self, id: u32) -> Result<Vec<u32>, String> {
+    fn take_workspace(&mut self, id: u32) -> Result<Workspace, String> {
         let index = self.workspace_index(id)?;
         if self.spaces.len() == 1 {
-            return Err("Cannot delete the last workspace.".into());
+            return Err("Keep at least one workspace.".into());
         }
         let removed = self.spaces.remove(index);
         if index < self.current || self.current == self.spaces.len() {
             self.current -= 1;
         }
-        Ok(removed.tabs.into_iter().map(|t| t.id).collect())
+        Ok(removed)
+    }
+
+    pub fn delete_workspace(&mut self, id: u32) -> Result<Vec<u32>, String> {
+        let space = self.take_workspace(id)?;
+        Ok(space.tabs.into_iter().map(|t| t.id).collect())
+    }
+
+    /// Only for two detached, validated Books. Moving an unloaded workspace
+    /// preserves its order and selection, while every ID changes ownership.
+    pub fn move_workspace_to(&mut self, target: &mut Self, id: u32) -> Result<(), String> {
+        let space = self.space();
+        if space.id != id {
+            return Err("Workspace changed. Select it again.".into());
+        }
+        if target.spaces.len() >= MAX_WORKSPACES || target.count() + space.tabs.len() > MAX_TABS {
+            return Err("Destination workspace or tab limit reached.".into());
+        }
+        // Reserve enough IDs before removing anything. Build the map once
+        // because a new group ID can equal a different group's old ID.
+        let needed = 1 + space.groups.len() + space.tabs.len();
+        target
+            .next
+            .checked_add(needed as u32)
+            .ok_or("Session ID limit reached.")?;
+        let mut space = self.take_workspace(id)?;
+        space.id = target.issue()?;
+        let mut groups = HashMap::new();
+        for group in &mut space.groups {
+            let new = target.issue()?;
+            groups.insert(group.id, new);
+            group.id = new;
+        }
+        for tab in &mut space.tabs {
+            tab.id = target.issue()?;
+            if let Some(old) = tab.group {
+                tab.group = Some(*groups.get(&old).ok_or("Unknown workspace group.")?);
+            }
+        }
+        target.current = target.spaces.len();
+        target.spaces.push(space);
+        Ok(())
     }
 
     fn index(&self, id: u32) -> Result<usize, String> {
@@ -269,14 +311,20 @@ impl Session {
     }
 
     pub fn add(&mut self) -> Result<(), String> {
+        self.add_address(None).map(|_| ())
+    }
+
+    pub fn add_address(&mut self, address: Option<String>) -> Result<u32, String> {
         if self.count() >= MAX_TABS {
             return Err("Tab limit reached.".into());
         }
-        let tab = self.blank()?;
+        let mut tab = self.blank()?;
+        let id = tab.id;
+        tab.address = address;
         let space = &mut self.spaces[self.current];
         space.selected = space.tabs.len();
         space.tabs.push(tab);
-        Ok(())
+        Ok(id)
     }
 
     pub fn set_pinned(&mut self, id: u32, pinned: bool) -> Result<(), String> {

@@ -1,6 +1,6 @@
 //! One regular desktop, one writer, one ordered projection. The event loop
 //! serializes native readiness checks, durable edits and projection readback.
-use crate::{saved::Book, session::Session};
+use crate::{options::address, saved::Book, session::Session};
 use rustriva_store::{Commit, Desktop, DesktopStore, MAX_WINDOWS, Receipt, StoreError};
 use std::path::{Path, PathBuf};
 
@@ -310,6 +310,48 @@ impl Controller {
     }
 
     fn move_candidate(&self, from: u32, to: u32, tab: u32) -> Result<Desktop, String> {
+        self.transfer_candidate(from, to, |source, target| {
+            if source.space().tabs.len() == 1 {
+                return Err("Keep at least one tab in the source workspace.".into());
+            }
+            let record = source
+                .space()
+                .tabs
+                .iter()
+                .find(|t| t.id == tab)
+                .ok_or("Unknown source tab.")?;
+            let id = target.add_address(record.address.clone())?;
+            target.set_pinned(id, record.pinned)?;
+            if let Some(group) = record.group {
+                let metadata = source
+                    .space()
+                    .groups
+                    .iter()
+                    .find(|g| g.id == group)
+                    .ok_or(INVALID)?;
+                // Equal names do not identify a group. The selected arrival
+                // needs its own expanded run even if the source was collapsed.
+                target.group_tab(id, metadata.name.clone(), metadata.color.clone())?;
+            }
+            source.close(tab)
+        })
+    }
+
+    /// The host must exclude live views for every tab in the active workspace.
+    pub fn transfer_workspace(&mut self, from: u32, to: u32, space: u32) -> Result<(), String> {
+        let next = self.transfer_candidate(from, to, |source, target| {
+            source.move_workspace_to(target, space)
+        })?;
+        self.save(next)
+    }
+
+    fn transfer_candidate(
+        &self,
+        from: u32,
+        to: u32,
+        edit: impl FnOnce(&mut Session, &mut Session) -> Result<(), String>,
+    ) -> Result<Desktop, String> {
+        self.ready(self.revision())?;
         let (src, dst) = (self.index(from)?, self.index(to)?);
         if src == dst {
             return Err("Select another window.".into());
@@ -317,27 +359,26 @@ impl Controller {
         let mut next = self.desktop.clone();
         let mut source = Session::from_book(std::mem::take(&mut next.windows[src].1));
         let mut target = Session::from_book(std::mem::take(&mut next.windows[dst].1));
-        if source.space().tabs.len() == 1 {
-            return Err("Keep at least one tab in the source workspace.".into());
-        }
-        let record = source
-            .space()
-            .tabs
-            .iter()
-            .find(|t| t.id == tab)
-            .ok_or("Unknown source tab.")?;
-        if record.group.is_some() {
-            return Err("Ungroup this tab before moving it.".into());
-        }
-        target.add()?;
-        let id = target.tab().id;
-        target.get_mut(id).ok_or(INVALID)?.address = record.address.clone();
-        target.set_pinned(id, record.pinned)?;
-        source.close(tab)?;
+        edit(&mut source, &mut target)?;
         next.windows[src].1 = source.book();
         next.windows[dst].1 = target.book();
         next.active = to;
         Ok(next)
+    }
+
+    /// Reserve one fresh unloaded tab for an explicit external request.
+    /// Navigation is a separate host action after successful projection.
+    pub fn external(&mut self, url: &str) -> Result<(u32, u32), String> {
+        self.ready(self.revision())?;
+        let url = address(url).ok_or("Invalid external address.")?;
+        let window = self.active();
+        let mut next = self.desktop.clone();
+        let book = &mut next.windows[self.index(window)?].1;
+        let mut session = Session::from_book(std::mem::take(book));
+        let tab = session.add_address(Some(url))?;
+        *book = session.book();
+        self.save(next)?;
+        Ok((window, tab))
     }
 }
 

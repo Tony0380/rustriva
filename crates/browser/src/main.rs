@@ -24,10 +24,17 @@ mod workspace;
 
 #[cfg(any(windows, target_os = "macos"))]
 fn main() -> std::process::ExitCode {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let Ok(args) = std::env::args_os()
+        .skip(1)
+        .map(|a| a.into_string())
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        eprintln!("Rustriva: Invalid command line encoding.");
+        return std::process::ExitCode::FAILURE;
+    };
     if args == ["--help"] || args == ["-h"] {
         println!(
-            "Rustriva\n\nUsage: rustriva [--profile 1|2 | --private]\n       rustriva --check-shell\n       rustriva --check-engine PORT\n       rustriva --check-import PORT\n       rustriva --check-open PORT\n       rustriva --check-profiles PORT\n       rustriva --check-recovery PORT\n       rustriva [--mcp | --mcp-http PORT] [--allow-origin ORIGIN ...] [--hidden]\n\nMCP uses a disposable browser session. List each permitted HTTP(S) origin explicitly.\nHTTP mode binds to loopback and requires RUSTRIVA_MCP_TOKEN. --hidden is for agent tests. With --mcp-http and --hidden, --exit-on-stdin-close ends a supervised session on EOF."
+            "Rustriva\n\nUsage: rustriva [--profile 1|2 [--open URL] | --private]\n       rustriva --check-desktop PORT\n       rustriva --check-shell\n       rustriva --check-engine PORT\n       rustriva --check-import PORT\n       rustriva --check-open PORT\n       rustriva --check-profiles PORT\n       rustriva --check-recovery PORT\n       rustriva [--mcp | --mcp-http PORT] [--allow-origin ORIGIN ...] [--hidden]\n\nMCP uses a disposable browser session. List each permitted HTTP(S) origin explicitly.\nHTTP mode binds to loopback and requires RUSTRIVA_MCP_TOKEN. --hidden is for agent tests. With --mcp-http and --hidden, --exit-on-stdin-close ends a supervised session on EOF."
         );
         return std::process::ExitCode::SUCCESS;
     }

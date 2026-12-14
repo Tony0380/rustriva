@@ -248,9 +248,9 @@ def trial(executable, root, index):
     print(f"PASS trial {index}: {proof['before']} events before restart, {proof['after']} after", flush=True)
 
 
-VERSIONS = {"seed": "0.1.0", "update": "0.1.1", "interrupt": "0.1.2",
+VERSIONS = {"seed": "0.1.0", "update": "0.1.1", "restricted": "0.1.1", "interrupt": "0.1.2",
             "recover": "0.1.2", "reopen": "0.1.0"}
-FAILURES = ("metadata", "inventory", "storage", "document", "receipt")
+FAILURES = ("metadata", "inventory", "storage", "document", "alarms", "receipt", "close")
 
 
 def close_profile(child, *, mac_chrome):
@@ -268,11 +268,19 @@ def close_profile(child, *, mac_chrome):
     require(status == 0, "Profile close failed")
 
 
-def validate_profile(record, launch, version):
+def validate_profile(record, launch, version, *, lifecycle=False):
     require(type(record) is dict, "Invalid profile record")
     if "failed" in record:
         require(record["failed"] in FAILURES, "Unknown profile failure")
         raise Failed("Profile check failed at " + record["failed"])
+    if lifecycle:
+        record = record.copy()
+        alarm = record.pop("alarm", None)
+        enabled = launch not in ("update", "restricted")
+        require(type(alarm) is dict and set(alarm) == {"declared", "granted", "operation"}
+                and alarm["declared"] is enabled and alarm["granted"] is enabled
+                and alarm["operation"] == ("created-cleared" if enabled else "unavailable"),
+                "Alarm permission mismatch")
     require(set(record) == {"launch", "version", "tab", "document"} and
             record["launch"] == launch and record["version"] == version and
             type(record["tab"]) is int and 0 <= record["tab"] <= 2147483647 and
@@ -301,7 +309,8 @@ class ProfileFixture(Fixture):
                 server.binding.request()
                 return
             nonce = record.pop("nonce", None) if server.binding and type(record) is dict else None
-            pair = validate_profile(record, server.launch, VERSIONS[server.launch])
+            pair = validate_profile(record, server.launch, VERSIONS[server.launch],
+                                    lifecycle=server.lifecycle)
             if server.binding:
                 server.binding.verify([[pair[0], pair[1], nonce]], {pair[0]: 0})
             server.reports.put_nowait(pair)
@@ -313,9 +322,11 @@ class ProfileFixture(Fixture):
             raise ValueError() from None
 
 
-def publish_version(directory, version):
+def publish_version(directory, version, *, withdraw_alarms=False):
     manifest = json.loads((HERE / "manifest.json").read_text(encoding="utf-8"))
     manifest["version"] = version
+    if withdraw_alarms:
+        manifest["permissions"].remove("alarms")
     path = directory / "companion/manifest.json"
     staged = path.with_suffix(".new")
     staged.write_text(json.dumps(manifest), encoding="utf-8")
@@ -334,13 +345,13 @@ def profile_launch(executable, directory, server, origin, launch, marker, reopen
         (script / "worker.js").write_bytes((HERE / "profile.js").read_bytes())
         if cef_check:
             (script / "challenge.js").write_bytes((HERE / "challenge.js").read_bytes())
-        config = dict(origin=origin, identity=server.extension.split("//")[1],
+        config = dict(origin=origin, identity=server.extension.split("//")[1], testAlarms=server.lifecycle,
                       marker=marker, stages={v: k for k, v in stages.items()}, cefProbe=bool(cef_check))
         (script / "config.js").write_text(
             "".join(f"const {name} = {json.dumps(value)};\n" for name, value in config.items()),
             encoding="utf-8")
     if launch in ("seed", "update", "interrupt"):
-        publish_version(directory, VERSIONS[launch])
+        publish_version(directory, VERSIONS[launch], withdraw_alarms=server.lifecycle and launch == "update")
     env = os.environ.copy()
     server.binding = cef_check(directory, server.run, scope) if cef_check else None
     if cef_check:
@@ -364,7 +375,7 @@ def profile_launch(executable, directory, server, origin, launch, marker, reopen
             except queue.Empty:
                 raise Failed("Profile timeout during " + launch) from None
             if isinstance(observed, Failed):
-                raise observed
+                raise Failed(f"{launch}: {observed}")
             require(child.poll() is None or not cef_check and launch != "interrupt", "Early exit")
             if launch == "interrupt":
                 child.kill()
@@ -384,24 +395,33 @@ def profile_launch(executable, directory, server, origin, launch, marker, reopen
                 child.kill()
 
 
-def profile_trials(executable, root, trials, cef_check=None):
+def profile_trials(executable, root, trials, cef_check=None, *, lifecycle=False):
+    require(not (lifecycle and cef_check), "Use the standalone lifecycle control")
+    sequence = [("A", "seed"), ("B", "seed"), ("A", "update")]
+    if lifecycle:
+        sequence.append(("A", "restricted"))
+    sequence.extend([("A", "interrupt"), ("A", "recover"), ("B", "reopen")])
     total = 0
     for index in range(1, trials + 1):
         base = root / f"profiles-{index}"
         with fixture(base / "A", ProfileFixture, combined=bool(cef_check)) as (server, origin, _):
+            server.lifecycle = lifecycle
             profiles = {key: (secrets.token_hex(16), secrets.token_hex(16),
-                              {stage: secrets.token_hex(16) for stage in VERSIONS},
+                              {stage: secrets.token_hex(16) for owner, stage in sequence if owner == key},
                               secrets.token_hex(16)) for key in "AB"}
             documents = set()
             matched = 0
-            for key, launch in (("A", "seed"), ("B", "seed"), ("A", "update"), ("A", "interrupt"),
-                                ("A", "recover"), ("B", "reopen")):
+            for key, launch in sequence:
                 document, equal = profile_launch(executable, base / key, server, origin, launch,
                                                  *profiles[key], cef_check)
                 require(document not in documents, "Stale profile document")
                 documents.add(document)
                 matched += equal
         total += matched
+        if lifecycle:
+            print(f"PASS lifecycle trial {index}: two roots, seven documents, five alarm controls, "
+                  "permission absent across two launches, restored across interruption", flush=True)
+            continue
         comparison = f", CEF/extension IDs equal {matched}/5, six challenge proofs" if cef_check else ""
         print(f"PASS profile trial {index}: two roots, two unpacked version changes, "
               f"clean reopen, interrupted process recovery, six documents{comparison}", flush=True)
@@ -412,15 +432,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trials", type=int, choices=range(1, 6), default=3)
     parser.add_argument("--archive", type=Path, help="Local copy of the exact official ZIP")
+    parser.add_argument("--lifecycle-only", action="store_true",
+                        help="Exercise MV3 permission withdrawal and restoration across version changes")
     args = parser.parse_args()
     build = target()
     with tempfile.TemporaryDirectory(prefix="rustriva-companion-") as work:
         root = Path(work).resolve()
         executable = acquire(root, build, args.archive)
         print(f"Chrome for Testing {VERSION} {build}, archive verified", flush=True)
-        for index in range(1, args.trials + 1):
-            trial(executable, root, index)
-        profile_trials(executable, root, args.trials)
+        if not args.lifecycle_only:
+            for index in range(1, args.trials + 1):
+                trial(executable, root, index)
+        profile_trials(executable, root, args.trials, lifecycle=args.lifecycle_only)
     print("PASS: disposable profiles removed")
 
 

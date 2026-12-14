@@ -2,7 +2,7 @@
 
 ## Native browser checks
 
-Run these commands from the repository root with Python 3.10+ and the [desktop prerequisites](../README.md#quick-start). Use `python3` on macOS and omit the `.exe` suffix there.
+Run these commands from the repository root with Python 3.11+ and the [desktop prerequisites](../README.md#quick-start). Use `python3` on macOS and omit the `.exe` suffix there.
 
 ```sh
 cargo build --locked -p rustriva -p rustriva-inspect
@@ -11,6 +11,8 @@ python -I -B -S tools/smoke-browser.py target/debug/rustriva.exe
 python -I -B -S tools/check-isolation.py target/debug/rustriva.exe
 python -I -B -S tools/check-profiles.py target/debug/rustriva.exe
 python -I -B -S tools/check-open.py target/debug/rustriva.exe
+python -I -B -S -W error tools/check-desktop.py target/debug/rustriva.exe
+python -I -B -S -W error tools/rehearse-update.py --output target/rehearsal.json
 python -I -B -S -W error bench/restore_workload.py target/debug/rustriva.exe --runs 1
 python -I -B -S -W error bench/import_workload.py target/debug/rustriva.exe --runs 1
 ```
@@ -18,6 +20,8 @@ python -I -B -S -W error bench/import_workload.py target/debug/rustriva.exe --ru
 The first check opens the bundled toolbar in a temporary window, tests workspace and tab edits, switches to Italian and compact mode, saves and reopens the SQLite record. It requires the new workspace to contain a pin, a collapsed green group and a separate active tab. The second starts a loopback fixture and runs `--check-engine PORT` in a temporary profile. Two different documents with the same URL open in separate workspaces. The [probe](../crates/browser/src/host/check.rs) withholds an actual title read until the first workspace becomes active again. It requires rejection of that result, then saves both layouts, drops the content views, reopens SQLite and checks the restored toolbar. Exactly two fixture requests are allowed. This is a store reopen in the same window. A separate [process test](../crates/browser/src/saved.rs) covers interruption after an explicit save.
 
 The harness then drives all 14 [MCP tools](mcp.md) over both stdio and authenticated loopback HTTP and checks actual DOM changes, redirect destinations, same-document URL readback, a controlled HTTP 410 document, history, stale controls after a new snapshot or workspace switch, disallowed addresses and fresh-session isolation. The isolation check opens simultaneous disposable sessions and a fresh successor. It reports page-initiated network side effects separately from the result of navigation controls. Neither check uses an Edge profile. These checks do not cover the OS accessibility tree, signed packages or public website compatibility.
+
+The [desktop probe](../tools/check-desktop.py) refuses denied or malformed activations before storage. A separate regular fixture selects profile 2, opens a loopback page and a favorite, and checks edits, stale writes and workspace transfer. The controller builds 44 additional blank tabs without sending UI events. A fresh process reads both toolbars and the retained favorite. The listener must observe only the two explicit page loads and its two controls. The Mac fixture uses a visible window and posts a synthetic F6 only to that process. The update rehearsal requires a fresh output path and never installs a package.
 
 The [import workload](../bench/import_workload.py) uses the bundled English and Italian toolbar, two positive listener checks and a temporary collection. It cancels one review, imports two batches, undoes both and requires zero browser connections to the fixture. The test substitutes synthetic input for the native file chooser. It does not measure unrelated network traffic. Separate transaction tests exercise writer exits, replay and conflicting edits.
 

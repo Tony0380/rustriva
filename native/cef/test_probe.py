@@ -38,6 +38,46 @@ class PackageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check(dict(self.row, files=[self.entry, self.entry]))
 
+    def test_upgrade_inventory_requires_both_platforms_and_signed_windows_runtime(self):
+        def candidate(platform, patch):
+            chromium = "158.0.8127." + str(patch)
+            version = "158.0.7+g8900448+chromium-" + chromium
+            files = [dict(type=p.kind, name=p.name_for(version), size=1, sha1="e" * 40)
+                     for p in (probe.WINDOWS, probe.SIGNED, probe.MAC) if p.target == platform]
+            return dict(self.row, chromium_version=chromium, cef_version=version, files=files)
+
+        index = {target: {"versions": [candidate(target, n) for n in (108, 89, 110)]}
+                 for target in ("windows64", "macosarm64")}
+
+        def patches():
+            return [chromium[-1] for chromium, _ in probe.upgrade_window(index)]
+
+        self.assertEqual(patches(), [89, 108, 110])
+        mac = index["macosarm64"]["versions"]
+        win = index["windows64"]["versions"]
+        for change in ({"channel": "beta"}, {"sandbox_compat": "other"},
+                       {"files": []}, candidate("macosarm64", 111)):
+            mac[2] = {**candidate("macosarm64", 110), **change}
+            self.assertEqual(patches(), [89, 108])
+        mac[2] = candidate("macosarm64", 110)
+        signed = win[2]["files"].pop()
+        self.assertEqual(patches(), [89, 108])
+        win[2]["files"].append(signed)
+        for invalid in ({"name": "other"}, {"size": True}, {"sha1": "x" * 40}):
+            win[2]["files"][1] = {**signed, **invalid}
+            with self.assertRaises(ValueError):
+                patches()
+        win[2]["files"][1] = signed
+        mac.append(mac[0])
+        with self.assertRaises(ValueError):
+            patches()
+        mac.pop()
+        # A standard SDK and signed runtime split over conflicting metadata
+        # rows must never be treated as one complete candidate.
+        win.append({**win[2], "files": [win[2]["files"].pop()]})
+        with self.assertRaises(ValueError):
+            patches()
+
     def test_archive_integrity(self):
         data = b"fixture"
         pin = replace(self.sdk, size=len(data),

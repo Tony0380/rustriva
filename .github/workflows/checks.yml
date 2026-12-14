@@ -26,6 +26,9 @@ jobs:
       - name: Check native profile evidence and failure cases
         run: python3 -I -B -S -W error -m unittest discover -s tools -p 'test_profiles*.py' -v
 
+      - name: Check synthetic update faults and stale preview evidence
+        run: python3 -I -B -S -W error -m unittest discover -s tools -p 'test_update*.py' -v
+
   desktop:
     name: Browser on ${{ matrix.os }}
     env:
@@ -43,7 +46,7 @@ jobs:
             binary: target/debug/rustriva
             host: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 28
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,6 +61,10 @@ jobs:
       - name: Exercise the toolbar and reopen a saved layout
         shell: bash
         run: ${{ matrix.binary }} --check-shell
+      - name: Exercise regular profile activation, favorites and desktop restart
+        run: ${{ matrix.python }} -I -B -S -W error tools/check-desktop.py ${{ matrix.binary }}
+      - name: Rehearse two synthetic generations without installation
+        run: ${{ matrix.python }} -I -B -S -W error tools/rehearse-update.py --output target/rehearsal.json
       - name: Use the native engine through the embedded MCP server
         run: ${{ matrix.python }} -B tools/smoke-browser.py ${{ matrix.binary }}
       - name: Check concurrent sessions and report navigation side effects

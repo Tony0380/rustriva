@@ -1,4 +1,7 @@
-//! Compile a per-session WebKit rule list before accepting MCP actions.
+//! Regular content shortcuts and per-session WebKit rule lists for MCP.
+
+#[cfg(any(target_os = "macos", test))]
+pub mod accelerators;
 
 #[cfg(target_os = "macos")]
 mod macos;

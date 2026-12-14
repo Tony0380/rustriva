@@ -1,6 +1,7 @@
-//! Session-scoped diagnostics and an offline runner policy for TRUST-01.
+//! Session-scoped diagnostics, desktop policy and offline runner routing.
 use std::{io::Write, sync::Arc};
 
+pub mod policy;
 pub mod routing;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

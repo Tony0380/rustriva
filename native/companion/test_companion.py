@@ -49,6 +49,39 @@ class CompanionTests(unittest.TestCase):
                 self.assertEqual(probe.extension_origin(staged), ORIGIN)
                 self.assertNotIn("update_url", staged)
 
+    def test_alarm_withdrawal_preserves_identity_and_other_permissions(self):
+        manifest = json.loads((probe.HERE / "manifest.json").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory(prefix="rustriva-alarms-test-") as work:
+            root = Path(work)
+            (root / "companion").mkdir()
+            path = root / "companion/manifest.json"
+            probe.publish_version(root, "0.1.1", withdraw_alarms=True)
+            restricted = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(restricted, {**manifest, "version": "0.1.1",
+                                         "permissions": ["tabs", "scripting", "storage"]})
+            self.assertEqual(probe.extension_origin(restricted), ORIGIN)
+            probe.publish_version(root, "0.1.2")
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {**manifest, "version": "0.1.2"})
+
+    def test_lifecycle_requires_declaration_grant_and_real_operation_per_launch(self):
+        for launch, version in probe.VERSIONS.items():
+            enabled = launch not in ("update", "restricted")
+            alarm = {"declared": enabled, "granted": enabled,
+                     "operation": "created-cleared" if enabled else "unavailable"}
+            report = {"launch": launch, "version": version, "tab": 1, "document": "A1" * 16}
+            probe.validate_profile({**report, "alarm": alarm}, launch, version, lifecycle=True)
+            with self.assertRaises(probe.Failed):
+                probe.validate_profile({**report, "alarm": alarm}, launch, version)
+            with self.assertRaises(probe.Failed):
+                probe.validate_profile(report, launch, version, lifecycle=True)
+            for bad in (None, {}, {**alarm, "granted": not enabled}, {**alarm, "declared": not enabled},
+                        {**alarm, "declared": int(enabled)}, {**alarm, "granted": int(enabled)},
+                        {**alarm, "operation": "unavailable" if enabled else "created-cleared"},
+                        {**alarm, "operation": "private-canary"}, {**alarm, "extra": True}):
+                with self.subTest(launch=launch, evidence=bad), self.assertRaises(probe.Failed) as failure:
+                    probe.validate_profile({**report, "alarm": bad}, launch, version, lifecycle=True)
+                self.assertNotIn("private-canary", str(failure.exception))
+
     def test_profile_report_requires_matching_launch_and_runtime_version(self):
         report = {"launch": "recover", "version": "0.1.2", "tab": 1, "document": "A1" * 16}
         self.assertEqual(probe.validate_profile(report, "recover", "0.1.2"), (1, report["document"]))
@@ -61,7 +94,7 @@ class CompanionTests(unittest.TestCase):
 
     def test_cef_profile_receipt_requires_verified_document_challenge(self):
         handler = object.__new__(probe.ProfileFixture)
-        server = handler.server = Mock(loaded=True, launch="seed", reports=queue.Queue())
+        server = handler.server = Mock(loaded=True, launch="seed", lifecycle=False, reports=queue.Queue())
         handler.record({"challenge": "seed"})
         server.binding.request.assert_called_once_with()
         self.assertTrue(server.reports.empty())

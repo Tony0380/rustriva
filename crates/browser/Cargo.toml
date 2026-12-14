@@ -6,6 +6,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+rustriva-trust.workspace = true
 rustriva-transfer.workspace = true
 rustriva-identity.workspace = true
 rustriva-mcp.workspace = true

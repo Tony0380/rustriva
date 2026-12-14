@@ -169,19 +169,40 @@ byId("confirm").onclick = () => {
 byId("options").onclick = () => {
     showPanel(byId("settings"), "options");
     byId("options").setAttribute("aria-expanded", "true");
-    byId("compact").focus();
+    (byId("settings").querySelector("button:enabled") || byId("cancel")).focus();
 };
-byId("compact").onclick = () => send("compact", { enabled: !state.compact });
+byId("compact").onclick = () => {
+    if (!state.compactManaged) send("compact", { enabled: !state.compact });
+};
 
 // The toolbar belongs to windowId even when another window has focus.
 const windowButton = byId("windows");
 const focusWindow = byId("window-focus");
 const moveWindow = byId("window-move");
+const moveWorkspace = byId("window-workspace");
+const narrowWindow = matchMedia("(max-width: 720px)");
 const temporary = (snapshot = state) => snapshot.agent || snapshot.private || snapshot.isolated;
 const otherProfile = () => state.profile === 1 ? 2 : 1;
 const needsRepair = () => !windowButton.hidden && state.persistence !== "applied";
-const canMoveWindow = () => !state.live && state.tabs.length > 1
-    && state.tabs.some(tab => tab.id === state.active && tab.group == null);
+
+function windowDestinations() {
+    if (!state || windowButton.hidden) return;
+    for (const [select, text, short] of [
+        [focusWindow, labels.switchWindow, labels.switchShort],
+        [moveWindow, labels.moveWindow, labels.moveTabShort],
+        [moveWorkspace, labels.moveWorkspace, labels.moveSpaceShort],
+    ]) {
+        const prompt = new Option(narrowWindow.matches ? short : text, "", true, true);
+        prompt.disabled = true;
+        select.replaceChildren(prompt);
+        for (const w of state.windows) {
+            if (w.id === state.windowId || (w.closed && select !== focusWindow)) continue;
+            const suffix = w.active && select === focusWindow ? " · " + labels.activeWindow : "";
+            select.add(new Option(w.closed ? labels.reopenWindow(w.id) : labels.windowName(w.id) + suffix, String(w.id)));
+        }
+    }
+}
+narrowWindow.onchange = windowDestinations;
 
 function windowControls(prev) {
     const here = !temporary() && state.windows?.find(w => w.id === state.windowId);
@@ -205,38 +226,36 @@ function windowControls(prev) {
     }
     if (!here) return;
     const status = labels.persistence[state.persistence];
-    const name = w => labels.windowName(w.id) + (w.active ? " · " + labels.activeWindow : "");
+    const managed = state.managed;
+    const name = labels.windowName(here.id) + (here.active ? " · " + labels.activeWindow : "");
     const profile = labels.profile(state.profile);
     windowButton.dataset.active = String(here.active);
     windowButton.dataset.profile = state.profile;
     windowButton.dataset.windowId = here.id;
     windowButton.dataset.persistence = state.persistence;
     byId("profile-name").textContent = profile;
+    byId("managed").hidden = !managed;
     byId("window-name").textContent = labels.windowName(here.id);
     byId("window-repair").classList.toggle("required", blocked);
     if (byId("persistence").textContent !== status) byId("persistence").textContent = status;
-    label(windowButton, [labels.windows, profile, name(here), status].join(" · "));
+    label(windowButton, [labels.windows, profile, name, status, managed && labels.managed].filter(Boolean).join(" · "));
     byId("window-actions").setAttribute("aria-label", windowButton.title);
     const only = state.windows.length === 1;
-    for (const control of [focusWindow, moveWindow, byId("window-new"), byId("window-forget")]) {
+    for (const control of [focusWindow, moveWindow, moveWorkspace, byId("window-new"), byId("window-forget")]) {
         control.hidden = control.disabled = blocked;
     }
     if (only) focusWindow.disabled = byId("window-forget").disabled = true;
-    moveWindow.disabled = blocked || only || !canMoveWindow();
+    const destination = state.windows.some(w => w.id !== here.id && !w.closed);
+    moveWindow.disabled = blocked || !destination || !state.canMoveTab || state.live;
+    moveWorkspace.disabled = blocked || !destination || !state.canMoveWorkspace || state.live;
     byId("window-rollback").hidden = state.persistence !== "dirty";
     label(focusWindow, labels.switchWindow);
-    label(moveWindow, moveWindow.disabled && !only ? labels.moveUnavailable : labels.moveWindow);
-    if (!prev || temporary(prev) || prev.language !== state.language || prev.windowId !== here.id
-        || JSON.stringify(prev.windows) !== JSON.stringify(state.windows)) {
-        focusWindow.replaceChildren(new Option(labels.switchWindow, ""));
-        moveWindow.replaceChildren(new Option(labels.moveWindow, ""));
-        focusWindow.options[0].disabled = moveWindow.options[0].disabled = true;
-        for (const w of state.windows) {
-            if (w.id === here.id) continue;
-            focusWindow.add(new Option(name(w), String(w.id)));
-            moveWindow.add(new Option(labels.windowName(w.id), String(w.id)));
-        }
+    for (const [select, action, reason] of [[moveWindow, labels.moveWindow, labels.moveUnavailable],
+        [moveWorkspace, labels.moveWorkspace, labels.workspaceUnavailable]]) {
+        label(select, !select.disabled ? action : action + " " + (destination ? reason : labels.noDestination));
     }
+    if (!prev || temporary(prev) || prev.language !== state.language || prev.windowId !== here.id
+        || JSON.stringify(prev.windows) !== JSON.stringify(state.windows)) windowDestinations();
     for (const [id, text] of [
         ["window-new", labels.newWindow], ["window-private", labels.newPrivate],
         ["window-profile", labels.openProfile(otherProfile())],
@@ -261,11 +280,13 @@ function windowAction(command) {
     hidePanel(true);
     raw(command);
 }
-for (const select of [focusWindow, moveWindow]) {
+for (const select of [focusWindow, moveWindow, moveWorkspace]) {
     select.onchange = () => {
         const id = Number(select.value);
         select.selectedIndex = 0;
-        if (select.disabled || id === state.windowId || !state.windows?.some(w => w.id === id)) return;
+        if (select.disabled || id === state.windowId || panel?.row !== byId("window-actions")) return;
+        const destination = state.windows.find(w => w.id === id);
+        if (!destination || (destination.closed && select !== focusWindow)) return window.notice("moveError");
         windowAction(select.id + ":" + id);
     };
 }
@@ -308,7 +329,11 @@ const duplicate = byId("duplicate");
 let importPending;
 
 function importControls() {
-    byId("preview").disabled = byId("import-history").disabled = Boolean(temporary() || importPending);
+    const denied = state.importsEnabled === false;
+    for (const [id, text] of [["preview", labels.preview], ["import-history", labels.history]]) {
+        byId(id).disabled = Boolean(temporary() || denied || importPending || favoritePending || favoritesDialog.open);
+        label(byId(id), denied && !temporary() ? text + " · " + labels.policyDenied : text);
+    }
 }
 
 function importScroll() {
@@ -316,7 +341,8 @@ function importScroll() {
 }
 
 function requestImport(kind, args = {}) {
-    if (temporary() || importPending) return;
+    if (temporary() || importPending || favoritesDialog.open || favoritePending ||
+        (state.importsEnabled === false && kind !== "cancel_import")) return;
     importPending = kind;
     importControls();
     if (importDialog.open) {
@@ -561,7 +587,213 @@ window.renderImport = view => {
     }
     importPending = undefined;
     importControls();
-    if (!temporary()) showImport(view);
+    if (!temporary() && !favoritesDialog.open && !favoritePending && (!view || state.importsEnabled !== false)) showImport(view);
+};
+
+// Local favorites and imported copies have separate host authorities. The
+// toolbar can identify a favorite, but never supplies a navigation address.
+const favoritesButton = byId("favorites");
+const favoritesDialog = byId("favorites-dialog");
+const favoritesBody = byId("favorites-body");
+const favoriteList = byId("favorite-list");
+const favoriteStatus = byId("favorite-status");
+const favoriteAdd = byId("favorite-add");
+const favoriteClose = byId("favorites-close");
+const favoriteEditor = byId("favorite-editor");
+const favoriteTitle = byId("favorite-title");
+const favoriteSelection = byId("favorite-selection");
+address.setAttribute("aria-keyshortcuts", macOS ? "Meta+L F6" : "Control+L F6");
+favoritesButton.setAttribute("aria-keyshortcuts", macOS ? "Meta+Shift+O" : "Control+Shift+O");
+let favoriteView;
+let favoritePending;
+let favoriteEdit;
+
+function favoriteControls() {
+    favoritesButton.hidden = Boolean(temporary() || state.favoriteEnabled == null);
+    favoritesButton.disabled = Boolean(!state.favoriteEnabled || needsRepair() || favoritePending);
+    label(favoritesButton, labels.favorites);
+    favoritesButton.title += !state.favoriteEnabled ? " · " + labels.policyDenied
+        : (macOS ? " (⌘⇧O)" : " (Ctrl+Shift+O)") + " · " + labels.addFavorite + (macOS ? " (⌘D)" : " (Ctrl+D)");
+    favoriteAdd.disabled = Boolean(favoritePending || !favoriteView?.canAdd || !state.canBookmark || favoriteView.error);
+}
+
+function favoriteScroll() {
+    favoritesBody.tabIndex = favoriteEdit && favoritesBody.scrollHeight > favoritesBody.clientHeight ? 0 : -1;
+}
+
+function favoriteRequest(operation, message) {
+    if (favoritePending) return;
+    favoritePending = { operation, active: state.active, address: currentAddress(state) };
+    if (favoritesDialog.open) {
+        favoriteStatus.textContent = labels.working;
+        favoritesDialog.querySelectorAll("button, input").forEach(control => control.disabled = true);
+    }
+    favoriteControls();
+    importControls();
+    raw(message);
+}
+
+function requestFavorites(bookmark = false) {
+    if (favoritePending || importPending || importDialog.open || needsRepair()) return;
+    if (temporary() || !state.favoriteEnabled) return window.notice("policyDenied");
+    if (bookmark && !state.canBookmark) return window.notice("favoriteNeedsPage");
+    hidePanel();
+    byId("message").hidden = true;
+    favoriteRequest(bookmark ? "bookmark" : "list", "favorites");
+}
+
+function changeFavorite(operation, id, title) {
+    if (!favoritesDialog.open || !favoriteView || temporary() || !state.favoriteEnabled || needsRepair()) return;
+    const favorite = { operation, revision: favoriteView.revision, id, title };
+    favoriteRequest(operation, JSON.stringify({ favorite }));
+}
+
+favoritesButton.onclick = () => requestFavorites();
+byId("favorite-refresh").onclick = () => requestFavorites();
+favoriteAdd.onclick = () => changeFavorite("add");
+byId("favorite-confirm").onclick = () => {
+    if (favoriteEdit?.operation === "remove") changeFavorite("remove", favoriteEdit.entry.id);
+};
+favoriteEditor.onsubmit = event => {
+    event.preventDefault();
+    if (favoriteEdit?.operation !== "rename" || favoritePending) return;
+    const title = favoriteTitle.value.trim();
+    if (!title || [...title].length > 256 || /\p{Cc}/u.test(title)) {
+        byId("favorite-validation").textContent = labels.favoriteValidation;
+        favoriteTitle.setAttribute("aria-invalid", "true");
+        favoriteTitle.focus();
+        return;
+    }
+    changeFavorite("rename", favoriteEdit.entry.id, title);
+};
+function clearFavoriteError() {
+    favoriteTitle.removeAttribute("aria-invalid");
+    byId("favorite-validation").textContent = "";
+}
+favoriteTitle.oninput = clearFavoriteError;
+
+function favoriteDetails(entry) {
+    const details = document.createElement("div");
+    const title = document.createElement("bdi");
+    const url = document.createElement("bdi");
+    title.textContent = title.title = entry.title || labels.untitled;
+    url.dir = "ltr";
+    url.textContent = url.title = entry.url;
+    details.append(title, url);
+    return details;
+}
+
+function favoriteRow(entry, index) {
+    const row = document.createElement("li");
+    const details = favoriteDetails(entry);
+    details.id = "favorite-details-" + index;
+    row.append(details);
+    const action = (operation, text, icon) => {
+        const control = button(text, () => {
+            if (!control.isConnected || favoriteEdit || favoritePending) return;
+            if (operation === "open") changeFavorite("open", entry.id);
+            else showFavoriteEdit({ operation, entry, control });
+        }, "favorite-" + operation);
+        control.setAttribute("aria-describedby", details.id);
+        if (icon) {
+            label(control, text);
+            control.replaceChildren(icon.cloneNode(true));
+        }
+        row.append(control);
+    };
+    action("open", labels.favoriteOpen);
+    action("rename", labels.favoriteRename, byId("pencil").content);
+    action("remove", labels.favoriteRemove, byId("window-forget").querySelector("svg"));
+    return row;
+}
+
+function showFavoriteEdit(edit) {
+    favoriteEdit = edit;
+    const rename = edit?.operation === "rename";
+    const remove = edit?.operation === "remove";
+    clearFavoriteError();
+    favoriteTitle.value = rename ? edit.entry.title : "";
+    favoriteSelection.replaceChildren();
+    if (edit) favoriteSelection.append(favoriteDetails(edit.entry));
+    favoriteSelection.hidden = !edit;
+    favoriteList.hidden = favoriteAdd.hidden = Boolean(edit);
+    favoriteEditor.hidden = byId("favorite-save").hidden = !rename;
+    byId("favorite-confirm").hidden = !remove;
+    byId("favorites-title").textContent = rename ? labels.favoriteRename : remove ? labels.favoriteQuestion : labels.favorites;
+    favoriteClose.textContent = edit ? labels.cancel : labels.close;
+    favoriteClose.removeAttribute("aria-describedby");
+    favoriteStatus.textContent = !edit && !state.canBookmark ? labels.favoriteNeedsPage : "";
+    favoritesBody.scrollTop = 0;
+    favoriteScroll();
+    if (rename) {
+        favoriteTitle.focus();
+        favoriteTitle.select();
+    } else if (remove) {
+        favoriteClose.setAttribute("aria-describedby", "favorites-title favorite-selection");
+        favoriteClose.focus();
+    }
+}
+
+function dismissFavorites() {
+    if (favoritePending) return;
+    if (!favoriteEdit) return favoriteRequest("close", "favorites-close");
+    const { control } = favoriteEdit;
+    showFavoriteEdit();
+    control.focus();
+}
+favoriteClose.onclick = dismissFavorites;
+favoritesDialog.oncancel = event => {
+    event.preventDefault();
+    dismissFavorites();
+};
+
+window.renderFavorites = view => {
+    const request = favoritePending;
+    favoritePending = undefined;
+    favoriteView = undefined;
+    favoriteList.replaceChildren();
+    showFavoriteEdit();
+    favoritesDialog.querySelectorAll("button, input").forEach(control => control.disabled = false);
+    if (!view || temporary() || !state.favoriteEnabled || needsRepair() || importDialog.open || importPending) {
+        favoriteControls();
+        if (favoritesDialog.open) {
+            favoritesDialog.close();
+            favoritesButton.focus();
+        }
+        importControls();
+        return;
+    }
+    const bookmark = request?.operation === "bookmark";
+    if (bookmark && (request.active !== state.active || request.address !== currentAddress(state))) {
+        view = { ...view, error: "stale" };
+    }
+    favoriteView = view;
+    const { error, entries } = view;
+    const refresh = Boolean(error && !["invalid", "full", "denied"].includes(error));
+    const blocked = refresh || error === "denied";
+    byId("favorites-profile").textContent = labels.profile(state.profile);
+    byId("favorites-empty").textContent = labels.favoritesEmpty;
+    byId("favorites-empty").hidden = blocked || Boolean(entries.length);
+    byId("favorite-refresh").hidden = !refresh;
+    byId("favorite-refresh").textContent = labels.refresh;
+    byId("favorite-name").textContent = labels.favoriteName;
+    byId("favorite-save").textContent = labels.favoriteSave;
+    byId("favorite-confirm").textContent = labels.confirm;
+    favoriteAdd.querySelector("span").textContent = labels.addFavorite;
+    favoriteList.hidden = blocked || !entries.length;
+    if (!blocked) favoriteList.append(...entries.map(favoriteRow));
+    if (!favoritesDialog.open) favoritesDialog.showModal();
+    favoriteControls();
+    importControls();
+    byId("favorites-title").focus();
+    if (error) {
+        favoriteStatus.textContent = Object.hasOwn(copy.en.favoriteErrors, error)
+            ? labels.favoriteErrors[error] || copy.en.favoriteErrors[error] : labels.favoriteErrors.unavailable;
+    } else if (request?.operation === "add") favoriteStatus.textContent = labels.favoriteAdded;
+    else if (request?.operation === "rename") favoriteStatus.textContent = labels.favoriteRenamed;
+    else if (request?.operation === "remove") favoriteStatus.textContent = labels.favoriteRemoved;
+    else if (bookmark && !favoriteAdd.disabled) changeFavorite("add");
+    else if (bookmark) favoriteStatus.textContent = labels.favoriteNeedsPage;
 };
 
 function tabTitle(tab) {
@@ -790,6 +1022,7 @@ function revealTab() {
 }
 window.addEventListener("resize", () => {
     importScroll();
+    if (favoritesDialog.open) favoriteScroll();
     updateOverflow();
     revealTab();
 });
@@ -824,9 +1057,20 @@ window.render = next => {
     byId("agent").hidden = !state.agent;
     const oldWidth = windowButton.offsetWidth;
     windowControls(prev);
+    if (favoritesDialog.open || favoritePending) {
+        if (temporary() || !state.favoriteEnabled || state.profile !== prev?.profile || state.windowId !== prev?.windowId) {
+            window.renderFavorites(null);
+        } else if (needsRepair()) {
+            raw("favorites-close");
+            window.renderFavorites(null);
+        }
+    }
+    favoriteControls();
     importControls();
     if (temporary() && importDialog.open) showImport(null);
     byId("compact").setAttribute("aria-checked", String(state.compact));
+    byId("compact").disabled = Boolean(state.compactManaged);
+    label(byId("compact"), state.compactManaged ? labels.compact + " · " + labels.managed : labels.compact);
     bar.classList.toggle("compact", state.compact);
     if (changed || languageChanged || tabsChanged || groupsChanged) tabList(changed);
     byId("back").disabled = !state.back;
@@ -855,7 +1099,6 @@ window.render = next => {
         byId("settings").setAttribute("aria-label", labels.options);
         byId("compact").textContent = labels.compact;
         for (const [id, text] of [["preview", labels.preview], ["import-history", labels.history]]) {
-            label(byId(id), text);
             byId(id).querySelector("span").textContent = text;
         }
         byId("new-group").textContent = labels.newGroup;
@@ -866,6 +1109,7 @@ window.render = next => {
         updateOverflow();
         revealTab();
     }
+    if (favoritesDialog.open) return;
     if (needsRepair() && prev?.persistence !== state.persistence && !importDialog.open) {
         if (panel?.row !== byId("window-actions")) windowButton.click();
         byId("window-repair").focus();
@@ -902,7 +1146,57 @@ byId("language").onclick = () => raw("language");
 byId("save").onclick = () => { if (!temporary()) raw("save"); };
 byId("add").onclick = () => send("new_tab");
 for (const id of ["back", "forward", "reload"]) byId(id).onclick = () => send(id);
+
+// The content view and the toolbar use the same commands and modal guards.
+window.browserShortcut = command => {
+    if (!state || needsRepair() || importDialog.open || importPending || favoritesDialog.open || favoritePending) return;
+    switch (command) {
+        case "address":
+            hidePanel();
+            address.focus();
+            address.select();
+            break;
+        case "content":
+            hidePanel();
+            if (!state.live) start.focus();
+            else if (!windowButton.hidden) raw("focus-content");
+            break;
+        case "new": hidePanel(); send("new_tab"); break;
+        case "close": hidePanel(); send("close_tab", { id: state.active }); break;
+        case "reload": hidePanel(); if (state.live) send("reload"); break;
+        case "favorite": requestFavorites(true); break;
+        case "favorites": requestFavorites(); break;
+        case "next":
+        case "previous": {
+            const tabs = visibleTabs();
+            const index = tabs.findIndex(t => t.id === state.active);
+            const step = command === "next" ? 1 : -1;
+            if (tabs.length > 1) byId("tab-" + tabs[(index + step + tabs.length) % tabs.length].id).click();
+            break;
+        }
+    }
+};
+
+function favoritesKey(event) {
+    if (event.isComposing || event.defaultPrevented) return;
+    if (event.key === "Escape") {
+        event.preventDefault();
+        if (!event.repeat) dismissFavorites();
+    } else if (event.key === "Tab" && !event.ctrlKey && !event.altKey && !event.metaKey) {
+        const controls = [...favoritesDialog.querySelectorAll("button:enabled, input:enabled, [tabindex='0']")]
+            .filter(control => control.getClientRects().length);
+        const first = controls[0];
+        const last = controls.at(-1);
+        if (favoritePending || document.activeElement === byId("favorites-title")
+            || document.activeElement === (event.shiftKey ? first : last)) {
+            event.preventDefault();
+            (event.shiftKey ? last : first)?.focus();
+        }
+    } else if (event.repeat && ["Enter", " "].includes(event.key)) event.preventDefault();
+}
+
 document.addEventListener("keydown", event => {
+    if (favoritesDialog.open) return favoritesKey(event);
     if (importDialog.open) {
         if (event.key === "Escape" && !event.isComposing) {
             event.preventDefault();
@@ -932,21 +1226,29 @@ document.addEventListener("keydown", event => {
         event.preventDefault();
         return;
     }
-    if (needsRepair()) return;
+    if (needsRepair() || favoritePending || importPending) return;
+    if (plain && event.key === "F6") {
+        event.preventDefault();
+        window.browserShortcut(document.activeElement === address ? "content" : "address");
+        return;
+    }
     if ((event.key === "ContextMenu" || (event.shiftKey && event.key === "F10"))
         && event.target.matches?.("#tabs .choose")) {
         event.preventDefault();
         tabActions(state.tabs[Number(event.target.closest(".tab").dataset.index)], event.target.id);
         return;
     }
-    const cycle = event.key === "Tab" && event.ctrlKey && !event.metaKey;
-    if (cycle || (plain && event.target.matches?.("#tabs .choose"))) {
+    if (event.key === "Tab" && event.ctrlKey && !event.metaKey) {
+        event.preventDefault();
+        window.browserShortcut(event.shiftKey ? "previous" : "next");
+        return;
+    }
+    if (plain && event.target.matches?.("#tabs .choose")) {
         const tabs = visibleTabs();
         const index = tabs.findIndex(t => t.id === state.active);
         const count = tabs.length;
-        const key = cycle ? (event.shiftKey ? "ArrowLeft" : "ArrowRight") : event.key;
         let next;
-        switch (key) {
+        switch (event.key) {
             case "ArrowLeft": next = (index + count - 1) % count; break;
             case "ArrowRight": next = (index + 1) % count; break;
             case "Home": next = 0; break;
@@ -958,14 +1260,12 @@ document.addEventListener("keydown", event => {
         return;
     }
     const primary = macOS ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
-    if (!primary || event.shiftKey) return;
+    if (!primary) return;
     const key = event.key.toLowerCase();
-    if (!["l", "t", "w", "r"].includes(key)) return;
+    const command = event.shiftKey ? (key === "o" ? "favorites" : null)
+        : { l: "address", t: "new", w: "close", r: "reload", d: "favorite" }[key];
+    if (!command) return;
     event.preventDefault();
-    hidePanel();
-    if (key === "l") { address.focus(); address.select(); }
-    if (key === "t") send("new_tab");
-    if (key === "w") send("close_tab", { id: state.active });
-    if (key === "r" && state.live) send("reload");
+    window.browserShortcut(command);
 });
 raw("ready");

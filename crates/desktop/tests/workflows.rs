@@ -207,6 +207,9 @@ fn every_command_has_a_distinct_accessible_name_in_both_languages() {
         Reload,
         FindInPage,
         AddFavorite,
+        OpenFavorites,
+        MoveWorkspace,
+        ReopenWindow,
         OpenDownloads,
         NewPrivateWindow,
         NewTab,
@@ -245,4 +248,23 @@ fn every_command_has_a_distinct_accessible_name_in_both_languages() {
         }
     }
     assert_eq!(Command::CloseTab.accessible_name("en"), "Close tab");
+}
+
+#[test]
+fn regular_content_shortcuts_are_layout_aware() {
+    for platform in [Windows, MacOS] {
+        assert_eq!(
+            platform.shortcut(Key::F6, Modifiers::NONE),
+            Some(FocusAddressBar)
+        );
+        assert_eq!(platform.shortcut(Key::F6, Modifiers::ALT), None);
+        assert_eq!(
+            platform.shortcut(Character('O'), shifted(platform.primary_modifier())),
+            Some(OpenFavorites)
+        );
+        assert_eq!(
+            platform.shortcut(Character('o'), platform.primary_modifier()),
+            None
+        );
+    }
 }

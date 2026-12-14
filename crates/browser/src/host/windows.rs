@@ -9,6 +9,7 @@ use std::{
 use tao::event_loop::EventLoopWindowTarget;
 use tempfile::TempDir;
 
+mod favorites;
 pub(super) mod recovery;
 use recovery::Scenario;
 
@@ -17,6 +18,8 @@ type Result<T = ()> = std::result::Result<T, String>;
 
 struct ProfileWindows {
     control: Desktop,
+    favorites_identity: Option<u128>,
+    favorites: Option<rustriva_store::favorites::Favorites>,
     directory: PathBuf,
     // OS close suspends a saved window. Only confirmed Forget removes it.
     suspended: HashSet<u32>,
@@ -28,6 +31,7 @@ struct Browser {
     temporary: BTreeMap<u64, TempDir>,
     next: u64,
     root: PathBuf,
+    policy: Policy,
     events: EventLoopProxy<Message>,
     logo: Icon,
     html: String,
@@ -35,13 +39,13 @@ struct Browser {
     import_fixture: Option<u16>,
 }
 
-pub(super) fn regular(profile: u8) -> Result {
+pub(super) fn regular(profile: u8, policy: Policy, external: Option<String>) -> Result {
     let root = if profile == 0 {
         PathBuf::new()
     } else {
         regular_directory()?
     };
-    run(root, profile, &mut Scenario::Regular)
+    run(root, profile, &mut Scenario::Regular { policy, external })
 }
 
 fn run(root: PathBuf, profile: u8, test: &mut Scenario) -> Result {
@@ -53,6 +57,7 @@ fn run(root: PathBuf, profile: u8, test: &mut Scenario) -> Result {
         temporary: BTreeMap::new(),
         next: 0,
         root,
+        policy: test.policy(),
         events: events.create_proxy(),
         logo,
         html,
@@ -66,6 +71,9 @@ fn run(root: PathBuf, profile: u8, test: &mut Scenario) -> Result {
         browser.attach(profile)?;
         test.recovered(start.elapsed());
         browser.project(&events, profile, true)?;
+        if let Some(url) = test.startup() {
+            browser.launch(&events, profile, &url)?;
+        }
     }
     let mut next_read = Instant::now();
     let mut result = Ok(());
@@ -174,6 +182,8 @@ impl Browser {
             profile,
             ProfileWindows {
                 control,
+                favorites: None,
+                favorites_identity: None,
                 directory: base,
                 suspended: HashSet::new(),
             },
@@ -220,6 +230,11 @@ impl Browser {
         };
         let host = Host {
             views: HashMap::new(),
+            policy: self.policy,
+            shortcuts: HashMap::new(),
+            activation: Activation::default(),
+            favorites_dialog: false,
+            bookmark: None,
             toolbar,
             context,
             window,
@@ -312,6 +327,10 @@ impl Browser {
             if let Role::Regular(p) = h.role {
                 let state = self.profiles[&p].control.state();
                 if state != h.persistence {
+                    h.activation.invalidate();
+                    if state != "applied" && h.favorites_dialog {
+                        let _ = h.favorite_result(Value::Null);
+                    }
                     h.intent = h.intent.saturating_add(1);
                     h.persistence = state;
                     h.render()
@@ -336,7 +355,7 @@ impl Browser {
         let list = Value::Array(
             books
                 .iter()
-                .map(|(id, _)| json!({"id":id,"active":*id==active}))
+                .map(|(id, book)| json!({"id":id,"active":*id==active,"closed":group.suspended.contains(id),"workspace":book.layouts[book.active].id}))
                 .collect(),
         );
 
@@ -351,6 +370,9 @@ impl Browser {
             let h = self.host_mut(key)?;
             let changed = h.session.book() != *book;
             if changed {
+                if h.favorites_dialog {
+                    h.favorite_result(Value::Null)?;
+                }
                 h.controller.invalidate();
                 let mut next = Session::from_book(book.clone());
                 h.views.retain(|&id, _| {
@@ -366,6 +388,7 @@ impl Browser {
                     tab.title = std::mem::take(&mut old.title);
                     true
                 });
+                h.shortcuts.retain(|id, _| h.views.contains_key(id));
                 h.session = next;
             }
             if h.window_list != list {
@@ -373,6 +396,7 @@ impl Browser {
             }
             if h.window_list != list || changed || h.persistence != "applied" {
                 h.window_list = list.clone();
+                h.activation.invalidate();
                 h.intent = h.intent.checked_add(1).ok_or(FAILED)?;
                 h.persistence = "applied";
                 h.send_state()?;
@@ -467,6 +491,11 @@ impl Browser {
                         .insert(id);
                 }
                 self.hosts.remove(&key);
+                if let Role::Regular(p) = role
+                    && self.hosts.values().any(|other| other.role == role)
+                {
+                    self.project(target, p, false)?;
+                }
                 if let Some(dir) = self.temporary.get(&key) {
                     privacy::remove(dir.path())?;
                     self.temporary.remove(&key);
@@ -474,7 +503,10 @@ impl Browser {
                 return Ok(self.hosts.is_empty());
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => h.layout(),
-            WindowEvent::Focused(false) => h.controller.invalidate(),
+            WindowEvent::Focused(false) => {
+                h.activation.invalidate();
+                h.controller.invalidate()
+            }
             WindowEvent::Focused(true) if self.test_port.is_none() => {
                 if let Role::Regular(p) = role
                     && self.control(p)?.state() == "applied"
@@ -538,6 +570,10 @@ impl Browser {
         let Some(command) = raw.strip_prefix(&prefix) else {
             // The action belongs to a previous projection, never retarget it.
             h.render();
+            if h.favorites_dialog || raw.contains("favorite") {
+                h.favorite_result(Value::Null)?;
+            }
+            h.notice("staleAction");
             return Ok(());
         };
         self.shell(target, key, command)
@@ -546,6 +582,7 @@ impl Browser {
     fn open_import(&mut self, target: &Target, key: u64, url: &str) -> Result {
         let source = self.host_mut(key)?;
         if !matches!(source.role, Role::Regular(_))
+            || !source.policy.imports()
             || !source.import_dialog
             || !source.imports.as_ref().is_some_and(|w| w.busy)
             || !source.access.allows(url)
@@ -574,8 +611,24 @@ impl Browser {
             return h.shell(raw);
         };
         let id = h.window_id;
-        if raw == "ready"
-            || h.import_dialog
+        if raw == "focus-content" && !h.dialog() {
+            if let Some(view) = h.visible.and_then(|id| h.views.get(&id)) {
+                view.focus().map_err(|_| FAILED)?;
+            }
+            return Ok(());
+        }
+        if raw == "ready" {
+            h.render();
+            return Ok(());
+        }
+        if h.favorites_dialog
+            || raw == "favorites"
+            || raw == "favorites-close"
+            || raw.starts_with("{\"favorite\":")
+        {
+            return self.favorite_command(target, key, p, raw);
+        }
+        if h.import_dialog
             || raw.starts_with('{') && serde_json::from_str::<import::Request>(raw).is_ok()
         {
             return h.shell(raw);
@@ -591,6 +644,8 @@ impl Browser {
                 return Err(FAILED.into());
             }
             let other = other.parse().map_err(|_| FAILED)?;
+            // Finish saves before changing profiles. Never redirect a dirty edit.
+            self.flush(key)?;
             self.attach(other)?;
             return self.project(target, other, true);
         }
@@ -625,15 +680,33 @@ impl Browser {
         if let Some(dest) = raw.strip_prefix("window-focus:") {
             return self.activate(target, p, dest.parse().map_err(|_| FAILED)?, true);
         }
+        if let Some(dest) = raw.strip_prefix("window-workspace:") {
+            let h = &self.hosts[&key];
+            let space = h.session.space().id;
+            if !h.can_move_workspace() {
+                h.notice("moveError");
+                return Ok(());
+            }
+            self.control(p)?
+                .transfer_workspace(id, dest.parse().map_err(|_| FAILED)?, space)?;
+            return self.project(target, p, true);
+        }
         if let Some(dest) = raw.strip_prefix("window-move:") {
             let h = &self.hosts[&key];
             let tab = h.session.tab().id;
-            if h.views.contains_key(&tab) {
-                return Err(FAILED.into());
+            if !h.can_move_tab() {
+                h.notice("moveError");
+                return Ok(());
             }
             self.control(p)?
                 .transfer(id, dest.parse().map_err(|_| FAILED)?, tab)?;
             return self.project(target, p, true);
+        }
+        if self.policy.compact().is_some()
+            && matches!(serde_json::from_str::<Edit>(raw), Ok(Edit::Compact { .. }))
+        {
+            self.hosts[&key].notice("policyDenied");
+            return Ok(());
         }
         // Validate structural edits in a detached session. Never tear down
         // live tabs for a speculative deletion that could fail to commit.

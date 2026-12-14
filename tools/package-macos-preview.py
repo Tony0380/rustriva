@@ -74,7 +74,7 @@ def main():
     if sys.platform != "darwin" or platform.machine() != "arm64":
         sys.exit("Run this preview build on Apple silicon.")
     if PACKAGE.exists() or any((PACKAGE.parent / f"macos-arm64{suffix}.json").exists()
-                               for suffix in ("", "-imports", "-restore")):
+                               for suffix in ("", "-imports", "-restore", "-release")):
         sys.exit("A preview or measurement file already exists.")
     run("cargo", "build", "--release", "--locked", "-p", "rustriva", timeout=900)
     PACKAGE.parent.mkdir(exist_ok=True)
@@ -88,16 +88,23 @@ def main():
         if run("lipo", "-archs", binary, capture=True) != "arm64":
             sys.exit("Unexpected executable architecture.")
         run("codesign", "--verify", "--strict", "--deep", "--arch", "arm64", app)
+        # Preserve the identity of this candidate before any launch. A failed
+        # smoke test must remain distinguishable from a failed baseline.
+        with (PACKAGE.parent / "macos-arm64-release.json").open("x", encoding="ascii") as stream:
+            json.dump({"role": "release", "platform": "macos-arm64",
+                       "revision": run("git", "rev-parse", "HEAD", capture=True),
+                       "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+                       "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest()}, stream)
         run(binary, "--check-shell", timeout=65)
         run(sys.executable, "-I", "-B", "-S", "tools/smoke-browser.py", binary, timeout=320)
-        for script in ("tools/check-isolation.py", "tools/check-profiles.py", "tools/check-open.py"):
+        for script in ("tools/check-isolation.py", "tools/check-profiles.py", "tools/check-open.py", "tools/check-desktop.py"):
             run(sys.executable, "-I", "-B", "-S", script, binary, timeout=320)
         run(sys.executable, "-I", "-B", "-S", "-W", "error", "bench/import_workload.py",
             binary, "--runs", "3", "--output", PACKAGE.parent / "macos-arm64-imports.json", timeout=190)
         run(sys.executable, "-I", "-B", "-S", "-W", "error", "bench/restore_workload.py",
             binary, "--runs", "3", "--output", PACKAGE.parent / "macos-arm64-restore.json", timeout=330)
         run(sys.executable, "-I", "-B", "-S", "-W", "error", "bench/workloads.py",
-            binary, "--runs", "3", "--output", PACKAGE.parent / "macos-arm64.json", timeout=360)
+            binary, "--role", "release", "--runs", "3", "--output", PACKAGE.parent / "macos-arm64.json", timeout=360)
         print(f"SHA256 {hashlib.sha256(archive.read_bytes()).hexdigest()} {archive.name}")
         archive.rename(PACKAGE)
 

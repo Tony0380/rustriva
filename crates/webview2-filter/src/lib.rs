@@ -1,19 +1,47 @@
-//! Request interception for disposable WebView2 content views only.
+//! WebView2 profile settings, regular content shortcuts and disposable request filtering.
 #![cfg(windows)]
+
+pub mod accelerators;
 
 use webview2_com::{
     CoTaskMemPWSTR,
     Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
-        ICoreWebView2_22, ICoreWebView2WebResourceRequestedEventArgs,
+        ICoreWebView2_22, ICoreWebView2Settings4, ICoreWebView2WebResourceRequestedEventArgs,
     },
     WebResourceRequestedEventHandler,
 };
 use windows::{
     Win32::Foundation::E_UNEXPECTED,
-    core::{Interface, PWSTR, Result, w},
+    core::{BOOL, Interface, PWSTR, Result, w},
 };
 use wry::{WebView, WebViewExtWindows};
+
+/// Apply and verify both profile-wide switches before navigating a fresh view.
+/// Discard the view on error. Existing passwords and cards are outside these
+/// switches. This does not read or erase previously saved data.
+#[allow(unsafe_code)]
+pub fn disable_autofill(view: &WebView) -> Result<()> {
+    let mut passwords = BOOL::from(true);
+    let mut forms = BOOL::from(true);
+    // SAFETY: Wry owns this view on the UI apartment. Both BOOL outputs are
+    // writable for the entire call. Missing interfaces and read failures fail
+    // setup even if Wry already attempted to disable general autofill.
+    unsafe {
+        let settings = view
+            .webview()
+            .Settings()?
+            .cast::<ICoreWebView2Settings4>()?;
+        settings.SetIsPasswordAutosaveEnabled(false)?;
+        settings.SetIsGeneralAutofillEnabled(false)?;
+        settings.IsPasswordAutosaveEnabled(&mut passwords)?;
+        settings.IsGeneralAutofillEnabled(&mut forms)?;
+    }
+    if passwords.as_bool() || forms.as_bool() {
+        return Err(E_UNEXPECTED.into());
+    }
+    Ok(())
+}
 
 /// Install once on a new, blank content view on Wry's UI thread. Discard the
 /// view on error. The predicate must be synchronous and must not call WebView2.

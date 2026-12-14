@@ -1,4 +1,4 @@
-//! Self-contained hidden checks. The seeding process writes only inside a
+//! Self-contained checks. The AppKit focus test uses a visible fixture window. The seeding process writes only inside a
 //! fresh empty temporary directory and never receives a profile path.
 use super::*;
 use std::{
@@ -7,7 +7,20 @@ use std::{
 };
 
 pub(super) enum Scenario {
-    Regular,
+    Regular {
+        policy: Policy,
+        external: Option<String>,
+    },
+    Desktop {
+        port: u16,
+        started: bool,
+        ready: bool,
+        done: bool,
+    },
+    Restart {
+        port: u16,
+        seen: HashSet<u32>,
+    },
     Seed(u16),
     Restore {
         port: u16,
@@ -60,7 +73,7 @@ pub(in crate::host) fn run(port: u16) -> Result {
     test.finish()
 }
 
-pub(in crate::host) fn seed(port: u16) -> Result {
+fn checked_seed_dir() -> Result<PathBuf> {
     let dir = std::env::current_dir().map_err(|_| FAILED)?;
     let canonical = dir.canonicalize().map_err(|_| FAILED)?;
     if canonical.parent()
@@ -78,7 +91,10 @@ pub(in crate::host) fn seed(port: u16) -> Result {
     {
         return Err(FAILED.into());
     }
-    super::run(dir, 1, &mut Scenario::Seed(port))
+    Ok(dir)
+}
+pub(in crate::host) fn seed(port: u16) -> Result {
+    super::run(checked_seed_dir()?, 1, &mut Scenario::Seed(port))
 }
 
 pub(in crate::host) fn open(port: u16) -> Result {
@@ -98,10 +114,28 @@ pub(in crate::host) fn open(port: u16) -> Result {
 }
 
 impl Scenario {
+    pub(super) fn policy(&self) -> Policy {
+        if let Self::Regular { policy, .. } = self {
+            *policy
+        } else {
+            Policy::default()
+        }
+    }
+    pub(super) fn startup(&self) -> Option<String> {
+        match self {
+            Self::Regular { external, .. } => external.clone(),
+            Self::Desktop { port, .. } => Some(format!("http://127.0.0.1:{port}/favorite")),
+            _ => None,
+        }
+    }
     pub(super) fn port(&self) -> Option<u16> {
         match self {
-            Self::Regular => None,
-            Self::Seed(p) | Self::Restore { port: p, .. } | Self::Open { port: p, .. } => Some(*p),
+            Self::Regular { .. } => None,
+            Self::Restart { port: p, .. }
+            | Self::Desktop { port: p, .. }
+            | Self::Seed(p)
+            | Self::Restore { port: p, .. }
+            | Self::Open { port: p, .. } => Some(*p),
         }
     }
     pub(super) fn import_port(&self) -> Option<u16> {
@@ -122,7 +156,8 @@ impl Scenario {
     }
     pub(super) fn finish(self) -> Result {
         match self {
-            Self::Regular => Ok(()),
+            Self::Restart { seen, .. } if seen.len() == 2 => Ok(()),
+            Self::Regular { .. } | Self::Desktop { done: true, .. } => Ok(()),
             Self::Open {
                 approved: true,
                 opened: true,
@@ -159,7 +194,90 @@ impl Scenario {
             _ => "",
         };
         match self {
-            Self::Regular => {}
+            Self::Regular { .. } => {}
+            Self::Restart { port, seen } => {
+                if text == "ready" {
+                    verify_books(&b.profiles[&2].control, *port)?;
+                    let h = b.host_mut(key)?;
+                    if h.role != Role::Regular(2) || !h.views.is_empty() {
+                        return Err(FAILED.into());
+                    }
+                    h.send_state()?;
+                    b.shell(target, key, "favorites")?;
+                    let h = b.host_mut(key)?;
+                    let script = format!(
+                        r#"(() => {{
+                       const tabs = [...document.querySelectorAll('#tabs .choose')];
+                       const choices=document.querySelectorAll('#favorite-list .favorite-open');
+                       const ok = state.profile===2 && !state.live && state.windowId==={id}
+                         && tabs.length===({id}===1 ? 3 : 46)
+                         && tabs.at(-1).id==='tab-'+state.active
+                         && document.querySelector('#tabs .active .choose')===tabs.at(-1)
+                         && document.getElementById('favorites-dialog').open
+                         && choices.length===1 && document.querySelector('#favorite-list bdi')?.textContent==='Synthetic favorite';
+                       window.ipc.postMessage(ok?'resumed':'resume-error');
+                    }})()"#,
+                        id = h.window_id
+                    );
+                    h.toolbar.evaluate_script(&script).map_err(|_| FAILED)?;
+                    return Ok(Some(false));
+                }
+                if text == "resume-error" {
+                    return Err("Reopened desktop toolbar mismatch.".into());
+                }
+                if text == "resumed" {
+                    seen.insert(b.hosts[&key].window_id);
+                    return Ok(Some(seen.len() == 2));
+                }
+            }
+            Self::Desktop {
+                started,
+                ready,
+                done,
+                ..
+            } => {
+                if text == "desktop-error" {
+                    return Err("Desktop toolbar check failed.".into());
+                }
+                if text == "desktop-ok" && *started {
+                    verify_desktop(b, target, key)?;
+                    *done = true;
+                    return Ok(Some(true));
+                }
+                let h = b.host_mut(key)?;
+                if text == "ready" {
+                    *ready = true;
+                    h.send_state()?;
+                }
+                if !*started {
+                    if let Message::Title(read, title) = event
+                        && title == "Synthetic favorite"
+                    {
+                        h.set_title(read.clone(), title.clone());
+                    }
+                    if *ready && h.session.tab().title == "Synthetic favorite" {
+                        *started = true;
+                        h.send_state()?;
+                        #[cfg(windows)]
+                        check_controls(h)?;
+                        #[cfg(target_os = "macos")]
+                        {
+                            h.window.set_visible(true);
+                            h.window.set_focus();
+                            h.toolbar
+                                .evaluate_script(
+                                    "setTimeout(()=>window.ipc.postMessage('focus-view'),150)",
+                                )
+                                .map_err(|_| FAILED)?;
+                        }
+                        return Ok(Some(false));
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                if *started && focus_step(h, text)? {
+                    return Ok(Some(false));
+                }
+            }
             Self::Seed(port) if text == "ready" => {
                 populate(b, target, key, *port)?;
                 println!("COMMITTED");
@@ -283,6 +401,50 @@ impl Scenario {
     }
 }
 
+fn check_controls(h: &Host) -> Result {
+    h.toolbar
+        .evaluate_script(include_str!("../../check-desktop.js"))
+        .map_err(|_| FAILED.into())
+}
+
+#[cfg(target_os = "macos")]
+fn focus_step(h: &Host, text: &str) -> Result<bool> {
+    let view = h.views.get(&h.session.tab().id);
+    match text {
+        "focus-view" => {
+            if h.window.is_focused() {
+                let view = view.ok_or(FAILED)?;
+                view.focus().map_err(|_| FAILED)?;
+                view.evaluate_script("document.querySelector('input').focus()")
+                    .map_err(|_| FAILED)?;
+                h.toolbar
+                    .evaluate_script("setTimeout(()=>window.ipc.postMessage('focus-key'),150)")
+                    .map_err(|_| FAILED)?;
+            } else {
+                h.toolbar
+                    .evaluate_script("setTimeout(()=>window.ipc.postMessage('focus-view'),100)")
+                    .map_err(|_| FAILED)?;
+            }
+        }
+        "focus-key" => {
+            rustriva_webkit_filter::accelerators::post_fixture_key(view.ok_or(FAILED)?)?;
+            h.toolbar.evaluate_script(r#"(() => {
+                const end=performance.now()+5000;
+                function check(){
+                   if (document.activeElement?.id==='url' && document.hasFocus()) window.ipc.postMessage('focus-ok');
+                   else if(performance.now()>end)window.ipc.postMessage('focus-failed');
+                   else setTimeout(check,40);
+                }
+                setTimeout(check,40);
+            })()"#).map_err(|_|FAILED)?;
+        }
+        "focus-ok" => check_controls(h)?,
+        "focus-failed" => return Err("AppKit did not move focus into the address bar.".into()),
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 fn populate(b: &mut Browser, t: &Target, a: u64, port: u16) -> Result {
     for command in [
         r#"{"set_pinned":{"id":2,"pinned":true}}"#,
@@ -356,4 +518,163 @@ fn verify(b: &Browser, port: u16) -> Result {
         return Err("Saved and projected windows differ.".into());
     }
     Ok(())
+}
+pub(in crate::host) fn desktop_seed(port: u16) -> Result {
+    let first = checked_seed_dir()?.join("Preview-0.2");
+    let mut test = Scenario::Desktop {
+        port,
+        ready: false,
+        started: false,
+        done: false,
+    };
+    super::run(first, 2, &mut test)?;
+    test.finish()?;
+    println!("DESKTOP SAVED");
+    Ok(())
+}
+
+pub(in crate::host) fn desktop(port: u16) -> Result {
+    let dir = scratch()?;
+    let result = desktop_roundtrip(dir.path(), port);
+    privacy::remove(dir.path())?;
+    result?;
+    println!(
+        "PASS: profile 2, two explicit opens, favorites, two windows, moved workspace, 50 tabs and restart"
+    );
+    Ok(())
+}
+
+fn desktop_roundtrip(dir: &Path, port: u16) -> Result {
+    let output = Command::new(std::env::current_exe().map_err(|_| FAILED)?)
+        .args(["--check-desktop-seed", &port.to_string()])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|_| FAILED)?;
+    if !output.status.success() || output.stdout != b"DESKTOP SAVED\n" {
+        for code in [
+            "AppKit did not move focus into the address bar.",
+            "Web content did not receive focus.",
+            "Desktop verification timed out.",
+            "Desktop toolbar check failed.",
+            "Cannot attach browser keyboard controls.",
+        ] {
+            if String::from_utf8_lossy(&output.stderr).contains(code) {
+                return Err(code.into());
+            }
+        }
+        return Err("The desktop writer failed to exit cleanly.".into());
+    }
+    let first = dir.join("Preview-0.2");
+    if first.exists() {
+        return Err("External activation touched the other profile.".into());
+    }
+    let mut test = Scenario::Restart {
+        port,
+        seen: HashSet::new(),
+    };
+    super::run(first.clone(), 2, &mut test)?;
+    test.finish()?;
+    if first.exists() {
+        return Err(FAILED.into());
+    }
+    let base = dir.join("Preview-0.4-Profile-2");
+    let favorites = rustriva_store::favorites::Favorites::open(&base.join("Favorites"), 2)
+        .and_then(|f| f.snapshot())
+        .map_err(|_| FAILED)?;
+    if favorites.revision != 4
+        || favorites.entries.len() != 1
+        || favorites.entries[0].url != format!("http://127.0.0.1:{port}/favorite")
+    {
+        return Err("Favorite edits did not persist.".into());
+    }
+    Ok(())
+}
+
+fn verify_books(control: &Desktop, port: u16) -> Result {
+    let [(1, a), (2, b)] = control.windows() else {
+        return Err(FAILED.into());
+    };
+    let [original] = a.layouts.as_slice() else {
+        return Err(FAILED.into());
+    };
+    let [_, studio] = b.layouts.as_slice() else {
+        return Err(FAILED.into());
+    };
+    let expected = format!("http://127.0.0.1:{port}/favorite");
+    if control.active() != 2
+        || b.active != 1
+        || original.tabs.len() != 3
+        || original.selected != 2
+        || original.tabs[1..]
+            .iter()
+            .any(|t| t.address.as_ref() != Some(&expected))
+        || original.tabs[1].id == original.tabs[2].id
+        || studio.name != "Studio"
+        || studio.tabs.len() != 46
+        || !studio.tabs[0].pinned
+        || studio.selected != 45
+        || studio.groups.len() != 1
+        || studio.groups[0].name != "Study"
+        || studio.tabs[1].group != Some(studio.groups[0].id)
+    {
+        return Err("Workspace projection and selection changed.".into());
+    }
+    Ok(())
+}
+
+fn verify_desktop(b: &mut Browser, t: &Target, a: u64) -> Result {
+    let first = b.host_mut(a)?;
+    if first.role != Role::Regular(2) || first.views.len() != 2 || first.dialog() {
+        return Err(FAILED.into());
+    }
+    // Keep one favorite for the new process. The stale edit must not
+    // recreate or delete anything after the toolbar's third revision.
+    b.shell(t, a, "favorites")?;
+    b.shell(t, a, r#"{"favorite":{"operation":"add","revision":"1"}}"#)?;
+    b.shell(t, a, r#"{"favorite":{"operation":"add","revision":"3"}}"#)?;
+    b.shell(t, a, "favorites-close")?;
+    b.shell(t, a, "window-new")?;
+    let z = b.key(2, 2).ok_or(FAILED)?;
+    b.shell(t, z, "window-focus:1")?;
+    b.shell(t, a, r#"{"create_workspace":{"name":"Studio"}}"#)?;
+    let pin = b.hosts[&a].session.tab().id;
+    b.shell(
+        t,
+        a,
+        &json!({"set_pinned":{"id":pin,"pinned":true}}).to_string(),
+    )?;
+    b.shell(t, a, r#""new_tab""#)?;
+    let group = b.hosts[&a].session.tab().id;
+    b.shell(
+        t,
+        a,
+        &json!({"group_tab":{"id":group,"name":"Study","color":"green"}}).to_string(),
+    )?;
+    // Keep creation independent of renderer throughput. Every tab is an
+    // actual desktop occurrence, only the two explicit opens allocate views.
+    let mut book = b.hosts[&a].session.book();
+    for _ in 2..46 {
+        book = reduce(&book, r#""new_tab""#)?.ok_or(FAILED)?;
+    }
+    let c = b.control(2)?;
+    let mut windows = c.windows().to_vec();
+    windows[0].1 = book;
+    c.commit(c.revision(), windows, 1)?;
+    b.project(t, 2, false)?;
+    let command = format!(
+        "{}:{}:window-workspace:2",
+        b.hosts[&a].intent,
+        b.hosts[&a].session.tab().id
+    );
+    b.received(t, a, &command)?;
+    b.received(t, a, &command)?;
+    if b.native(t, z, WindowEvent::CloseRequested)? || b.key(2, 2).is_some() {
+        return Err(FAILED.into());
+    }
+    b.shell(t, a, "window-focus:2")?;
+    if b.key(2, 2).is_none() || b.key(2, 2) == Some(z) {
+        return Err("Closed window not recreated.".into());
+    }
+    verify_books(&b.profiles[&2].control, b.test_port.ok_or(FAILED)?)
 }

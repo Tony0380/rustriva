@@ -41,24 +41,105 @@
     check(key("Escape") && focused("options"));
     // These local snapshots never send a window action to the legacy host.
     const desk = { ...regular, profile: 1, windowId: 7, persistence: "applied",
-        windows: [{ id: 7, active: true }, { id: 12, active: false }] };
+        favoriteEnabled: true, canBookmark: false, canMoveTab: false, canMoveWorkspace: false,
+        windows: [{ id: 7, active: true, closed: false }, { id: 12, active: false, closed: false }] };
+    const favorite = { id: "9223372036854775807", title: "<i>sample</i>", url: "https://example.test/one" };
+    const favorites = { revision: "11", entries: [favorite, { ...favorite, id: "3" }], canAdd: true };
+    const dialog = get("favorites-dialog");
+    const list = get("favorite-list");
     for (const [mode, text] of [["private", "Private"], ["isolated", "Isolated"]]) {
         window.render({ ...desk, [mode]: true });
         check(get("windows").hidden && !get("session-mode").hidden && get("session-mode").textContent === text);
         check(get("save").disabled && get("preview").disabled && get("import-history").disabled);
         window.renderImport({ kind: "history", batches: [] });
         check(!get("import-dialog").open);
+        window.renderFavorites(favorites);
+        check(!dialog.open && get("favorites").hidden);
     }
+    window.render({ ...desk, managed: true, compactManaged: true, favoriteEnabled: false, importsEnabled: false });
+    check(!get("managed").hidden && name(get("windows")).includes("Managed by policy"));
+    check(get("compact").disabled && get("favorites").disabled && get("preview").disabled && get("import-history").disabled);
+    check(key("d", primary) && get("message").dataset.code === "policyDenied");
+    check(key("O", { ...primary, shiftKey: true }) && !dialog.open);
+    get("options").click();
+    check(focused("cancel") && key("Escape"));
+    window.render(desk);
+    check(get("managed").hidden && !get("compact").disabled && !get("favorites").disabled);
+    check(key("d", primary) && get("message").dataset.code === "favoriteNeedsPage");
+    check(!key("o", primary) && !key("d", { ...primary, shiftKey: true }));
+    check(key("F6") && focused("url") && key("F6") && focused("address"));
+    window.browserShortcut("address");
+    check(focused("url"));
+    window.renderFavorites({ revision: "0", entries: [], canAdd: false });
+    check(dialog.open && focused("favorites-title") && get("favorite-add").disabled && !get("favorites-empty").hidden);
+    check(key("Tab") && focused("favorites-close"));
+    window.browserShortcut("new");
+    window.browserShortcut("address");
+    check(focused("favorites-close"));
+    window.renderFavorites(null);
+    check(focused("favorites") && !dialog.open);
+    window.render({ ...desk, canBookmark: true });
+    window.renderFavorites(favorites);
+    check(list.children.length === 2 && !get("favorite-add").disabled);
+    check(list.textContent.includes(favorite.title) && !dialog.querySelector("i, img, a, iframe"));
+    check(!dialog.textContent.includes(favorite.id) && list.querySelector(".favorite-open").textContent === "Open in new tab");
+    check(key("Tab", { shiftKey: true }) && focused("favorites-close"));
+    check(key("Tab") && focused("favorite-add"));
+    const rename = list.children[1].querySelector(".favorite-rename");
+    rename.click();
+    check(focused("favorite-title") && get("favorite-title").value === favorite.title);
+    for (const invalid of ["  ", "a\u0001b", "x".repeat(257)]) {
+        get("favorite-title").value = invalid;
+        get("favorite-save").click();
+        check(get("favorite-title").getAttribute("aria-invalid") === "true" && focused("favorite-title"));
+    }
+    check(!key("Escape", { isComposing: true }) && key("Escape") && document.activeElement === rename);
+    const removeFavorite = list.children[1].querySelector(".favorite-remove");
+    removeFavorite.click();
+    check(focused("favorites-close") && get("favorites-close").textContent === "Cancel");
+    check(key("Tab", { shiftKey: true }) && focused("favorite-confirm"));
+    check(key("Escape") && document.activeElement === removeFavorite);
+    removeFavorite.click();
+    window.renderFavorites({ ...favorites, error: "stale" });
+    check(get("favorite-confirm").hidden && !get("favorite-refresh").hidden && list.hidden);
+    check(get("favorite-status").textContent.includes("Refresh") && get("favorite-add").disabled);
+    window.renderFavorites({ ...favorites, error: "denied" });
+    check(get("favorite-status").textContent.includes("policy") && list.hidden && get("favorite-refresh").hidden);
+    // Simulate host replies without dispatching a write from the legacy check window.
+    const capacity = Array.from({ length: 256 }, (_, i) => ({ ...favorite, id: String(i + 1) }));
+    window.renderFavorites({ revision: "255", entries: capacity.slice(0, -1), canAdd: true });
+    check(!get("favorite-add").disabled && list.childElementCount === 255);
+    favoritePending = { operation: "add" };
+    window.renderFavorites({ revision: "256", entries: capacity, canAdd: false });
+    check(get("favorite-status").textContent === "Page added to favorites." && list.childElementCount === 256);
+    check(get("favorite-add").disabled && !list.lastChild.querySelector(".favorite-rename").disabled);
+    capacity[255] = { ...capacity[255], title: "Last item" };
+    favoritePending = { operation: "rename" };
+    window.renderFavorites({ revision: "257", entries: capacity, canAdd: false });
+    check(get("favorite-status").textContent === "Favorite renamed." && list.lastChild.textContent.includes("Last item"));
+    window.renderFavorites({ revision: "257", entries: capacity, canAdd: false, error: "full" });
+    check(get("favorite-status").textContent.includes("Delete") && !list.hidden && get("favorite-add").disabled);
+    get("favorite-add").click();
+    check(!favoritePending && list.childElementCount === 256 && !list.lastChild.querySelector(".favorite-remove").disabled);
+    window.renderFavorites({ ...favorites, error: "synthetic-private-value" });
+    check(!dialog.textContent.includes("synthetic-private-value") && !get("favorite-refresh").hidden);
+    window.renderFavorites(null);
+    check(!list.childElementCount && !dialog.textContent.includes(favorite.url) && !get("favorite-title").value);
     window.render({ ...desk, windows: [desk.windows[0]] });
     check(!get("windows").hidden && name(get("windows")).includes("Profile 1 · Window 7 · Active"));
     check(get("session-mode").hidden && !get("save").disabled && !get("preview").disabled);
     get("windows").click();
-    check(get("window-forget").disabled && get("window-focus").disabled && get("window-move").disabled);
+    check(get("window-forget").disabled && get("window-focus").disabled && get("window-move").disabled
+        && get("window-workspace").disabled);
     check(focused("window-new") && name(get("window-profile")) === "Open profile 2");
     check(document.querySelector("header").offsetHeight === 94);
     window.render(desk);
     check(!get("window-forget").disabled && !get("window-focus").disabled && get("window-move").disabled);
     check(get("window-focus").options.length === 2 && get("window-focus").options[1].value === "12");
+    window.render({ ...desk, canMoveTab: true, canMoveWorkspace: true,
+        windows: [desk.windows[0], { ...desk.windows[1], closed: true }] });
+    check(get("window-focus").options[1].textContent === "Reopen window 12");
+    check(get("window-workspace").disabled && get("window-move").disabled && get("window-workspace").options.length === 1);
     get("window-forget").click();
     check(focused("cancel") && !get("forget-confirm").hidden && get("window-question").textContent.includes("7"));
     check(key("Escape") && focused("windows"));
@@ -160,16 +241,28 @@
 
     // Simulate a lazy restore in the toolbar only. Never submit the fixture or change the book.
     const original = state;
-    const secondWindow = { ...original, profile: 2, windowId: 12, windows: desk.windows, persistence: "applied" };
+    const secondWindow = { ...original, profile: 2, windowId: 12, windows: desk.windows, persistence: "applied",
+        favoriteEnabled: true, canMoveTab: true, canMoveWorkspace: true };
     window.render(secondWindow);
+    window.renderFavorites(favorites);
+    check(get("favorites-title").textContent === "Preferiti" && get("favorites-profile").textContent === "Profilo 2");
+    check(list.querySelector(".favorite-open").textContent === "Apri in nuova scheda");
+    list.querySelector(".favorite-remove").click();
+    check(get("favorite-confirm").textContent === "Elimina" && get("favorites-close").textContent === "Annulla");
+    window.renderFavorites({ ...favorites, error: "stale" });
+    check(get("favorite-status").textContent.includes("Aggiorna") && get("favorite-refresh").textContent === "Aggiorna");
+    window.renderFavorites(null);
     get("windows").click();
     check(focused("window-focus") && name(get("window-profile")) === "Apri profilo 1");
     check(get("window-focus").options[1].textContent === "Finestra 7 · Attiva");
     check(!get("window-move").disabled && get("window-move").options[1].value === "7");
+    check(!get("window-workspace").disabled && get("window-workspace").options[1].value === "7");
     window.render({ ...secondWindow, live: true });
-    check(get("window-move").disabled);
+    check(get("window-move").disabled && get("window-workspace").disabled);
     window.render({ ...secondWindow, tabs: original.tabs.map(t => ({ ...t, group: 4 })) });
-    check(get("window-move").disabled);
+    check(!get("window-move").disabled);
+    window.render({ ...secondWindow, canMoveWorkspace: false });
+    check(get("window-workspace").disabled && !get("window-move").disabled);
     window.render(original);
     check(get("windows").hidden && get("window-actions").hidden);
     const saved = "https://example.test/saved";

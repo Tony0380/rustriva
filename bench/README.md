@@ -139,9 +139,9 @@ the applicable command. Each output file must be new. Omit `--output` to
 print JSON instead. The last command checks the harness offline.
 
 ```sh
-python -I -B -S -W error bench/workloads.py target/release/rustriva.exe --runs 3 --output perf.json
-python3 -I -B -S -W error bench/workloads.py target/release/rustriva --runs 3 --output perf.json
-python -I -B -S -W error bench/workloads.py local/phase-2-integration/windows-x64/rustriva.exe --capacity 48 --runs 3 --output previous.json
+python -I -B -S -W error bench/workloads.py target/release/rustriva.exe --role release --runs 3 --output perf.json
+python3 -I -B -S -W error bench/workloads.py target/release/rustriva --role release --runs 3 --output perf.json
+python -I -B -S -W error bench/workloads.py local/phase-2-integration/windows-x64/rustriva.exe --role previous --capacity 48 --runs 3 --output previous.json
 python -I -B -S -W error -m unittest discover -s bench -v
 ```
 
@@ -153,6 +153,12 @@ The MCP allowlist contains that server's origin only. This does not isolate
 all network traffic. The report retains timings, counts, platform, binary,
 script and fixture hashes. Keep compiler, revision, lockfile, engine build
 and host conditions with the report. Cache and background load can vary.
+
+Use `--role release` for the package under test, `--role previous` for the
+comparison build and the default `standalone` for an independent run. The
+caller supplies this label. Verify the executable hash against the actual
+build, including when both builds use the same path at different times.
+Only the bounded tab workload accepts this flag.
 
 | Logical tabs | Workspace sizes | Pages loaded | Blank tabs |
 | ---: | --- | ---: | ---: |
@@ -206,12 +212,51 @@ A zero delta can reflect counter granularity. Memory samples are snapshots.
 WebView helpers, GPU, renderer and shared services are outside the measured
 scope. Never compare these values to whole-browser totals or across OSes.
 
-Exit 0 requires all checks and stable executable hashes. Exit 1 retains the
-first failing row without medians. A missing counter or changed process
-identity invalidates the run. Exit 2 indicates invalid arguments or inability
-to prepare or write the report. The MCP exercise budget is 90 seconds after
-launch, with 20 seconds per navigation and 10 seconds for EOF shutdown.
-The native engine check has a 50-second budget.
+### Interrupted runs
+
+With `--output`, the harness publishes a complete JSON document before the
+first trial, at phase transitions and on exit. Use a fresh path on a local
+filesystem supporting hard links and atomic replacement. The first snapshot
+claims the path exclusively. Later writes replace the harness's own snapshot.
+No trial resumes or retries. Without a file, stdout only carries the final
+report. Checkpoint I/O can affect startup, elapsed times, host samples and
+timeouts. Keep the same harness and output mode for paired measurements.
+
+Read `role`, `binary_sha256`, `harness_sha256` and `stage` first. The last
+block contains the active or failed MCP row with `requested_tabs`, or the
+separate `engine_check` row. Its `phase` identifies the last operation.
+`exit_code` stays null until observed. `kill_requested` distinguishes a
+harness intervention from a natural exit. `shutdown_ns` spans the stdin
+close request to observed MCP exit. The [shared stderr reader](../tools/smoke-browser.py)
+exports only fixed labels, including `empty`, `unrecognized` and
+`agent_directory_busy`. A failed read is `unavailable`. The harness checks
+for an agent directory before removing its outer disposable directory.
+
+| Result | Interpretation |
+| --- | --- |
+| Exit 0, `complete: true` | All checks passed and executable and harness hashes stayed stable. Only this result has medians. |
+| Exit 1, `failed` | The first failing observation or changed hash stops the series. Missing telemetry, failed diagnostic capture and residual agent directories invalidate it. |
+| Exit 2 | Invalid arguments, setup, verification or report I/O failure. A failed write may leave only the preceding snapshot. |
+| Exit 130, `interrupted` | A handled interruption preserves the observations available after child cleanup. |
+| `running` after termination | An abrupt stop may leave the last published phase. Missing outcomes are unknown. |
+
+The MCP exercise budget is 90 seconds after launch, with 20 seconds per
+navigation and 10 seconds for EOF shutdown. The native engine check has a
+50-second budget. Budget expiry fails the trial even when a forced exit
+returns a code. Do not compare incomplete series.
+
+### Windows shutdown controls
+
+On local Windows x64, three rotating rounds with the archived 0.2, 0.3
+and 0.4 packages each exercised 10 tabs, 50 tabs and the native engine
+check in separate disposable directories. All 18 MCP and nine engine
+processes exited 0 with empty stderr and no remaining agent directory.
+The archived binaries differ from the failed same-runner rebuilds.
+In a separate 0.2 control, holding a synthetic file open inside the agent
+directory through stdin closure at 50 tabs produced exit 1 and
+`agent_directory_busy` after 4.107 seconds. All three fixture responses
+had completed. The outer directory was removed after releasing the handle.
+This reproduces one failure mechanism. Both hosted causes remain open.
 
 ### Windows 0.1.0 reference
 

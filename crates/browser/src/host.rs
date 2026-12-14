@@ -17,7 +17,9 @@ use crate::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rustriva_desktop::Command;
 use rustriva_mcp::Action;
+use rustriva_trust::policy::Policy;
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::{
     collections::HashMap,
     io::Cursor,
@@ -47,6 +49,7 @@ enum Message {
     Shell(String),
     Agent(Action, Reply, Instant),
     Changed(u32),
+    Shortcut(u32, Arc<()>, u64, &'static str),
     Title(Read, String),
     Document(Read, Option<String>, Value, Reply, Instant),
     ImportResult(Value),
@@ -94,8 +97,45 @@ impl Role {
     }
 }
 
+/// A view can still exist after the user leaves and returns to a tab. Stamp
+/// the queued native shortcut at receipt, separately from the view lifetime.
+#[derive(Clone, Default)]
+struct Activation(Arc<std::sync::atomic::AtomicU64>);
+
+impl Activation {
+    fn current(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn invalidate(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn allows(&self, stamp: u64) -> bool {
+        self.current() == stamp
+    }
+}
+
+#[test]
+fn queued_shortcuts_retire_on_reactivation_and_focus_loss() {
+    let gate = Activation::default();
+    let handler = gate.clone();
+    let close_a = handler.current();
+    gate.invalidate();
+    gate.invalidate();
+    assert!(!gate.allows(close_a));
+    let address = handler.current();
+    assert!(gate.allows(address));
+    gate.invalidate();
+    assert!(!gate.allows(address));
+    assert!(gate.allows(handler.current()));
+}
+
 struct Host {
     views: HashMap<u32, WebView>,
+    shortcuts: HashMap<u32, Arc<()>>,
+    activation: Activation,
+    policy: Policy,
+    favorites_dialog: bool,
+    bookmark: Option<(String, String)>,
     #[cfg(target_os = "macos")]
     filter: Option<rustriva_webkit_filter::Filter>,
     toolbar: WebView,
@@ -228,10 +268,19 @@ pub fn run(options: Options) -> Result<(), String> {
             "WebView2 environment overrides are incompatible with profile isolation.".into(),
         );
     }
+    let policy = Policy::from_environment().map_err(|e| e.to_string())?;
     if let Some(profile) = options.profile {
-        return windows::regular(profile);
+        if options.external.is_some() && !policy.external() {
+            return Err("External activation is disabled by policy.".into());
+        }
+        return windows::regular(profile, policy, options.external);
+    }
+    if policy.managed() && options.check.is_some() {
+        return Err("Run isolated checks outside a managed session.".into());
     }
     match options.check {
+        Some(Check::DesktopSeed(port)) => return recovery::desktop_seed(port),
+        Some(Check::Desktop(port)) => return recovery::desktop(port),
         Some(Check::Profiles(port)) => return privacy::run(port),
         Some(Check::Recovery(port)) => return recovery::run(port),
         Some(Check::Seed(port)) => return recovery::seed(port),
@@ -247,7 +296,7 @@ pub fn run(options: Options) -> Result<(), String> {
         Some(temp) => temp.path().to_owned(),
         None => regular_directory()?,
     };
-    let result = desktop(options, &dir).and_then(|()| {
+    let result = desktop(options, &dir, policy).and_then(|()| {
         if matches!(check, Some(Check::Toolbar)) {
             let (_, book) = Profile::open(&dir)?;
             if !check::matches_toolbar_save(&book) {
@@ -259,13 +308,7 @@ pub fn run(options: Options) -> Result<(), String> {
     });
     // A WebView2 helper can retain handles briefly after the final controller closes.
     if let Some(scratch) = scratch {
-        for _ in 0..40 {
-            if std::fs::remove_dir_all(scratch.path()).is_ok() {
-                return result;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        return Err("The agent data directory is still in use.".into());
+        privacy::remove(scratch.path()).map_err(|_| "The agent data directory is still in use.")?;
     }
     result
 }
@@ -299,7 +342,7 @@ fn toolbar(
         .map_err(|_| "Cannot start the platform WebView.".into())
 }
 
-fn desktop(options: Options, dir: &std::path::Path) -> Result<(), String> {
+fn desktop(options: Options, dir: &std::path::Path, policy: Policy) -> Result<(), String> {
     let check = options.check.is_some();
     let mut probe = match options.check {
         Some(Check::Engine(port)) => Some(check::Probe::new(port)),
@@ -348,6 +391,11 @@ fn desktop(options: Options, dir: &std::path::Path) -> Result<(), String> {
     let toolbar = toolbar(&window, &mut context, &route, &html, role, true)?;
     let mut host = Host {
         views: HashMap::new(),
+        shortcuts: HashMap::new(),
+        activation: Activation::default(),
+        policy,
+        favorites_dialog: false,
+        bookmark: None,
         toolbar,
         context,
         window,
@@ -495,11 +543,26 @@ fn desktop(options: Options, dir: &std::path::Path) -> Result<(), String> {
 }
 
 impl Host {
+    fn dialog(&self) -> bool {
+        self.import_dialog || self.favorites_dialog
+    }
+    fn can_move_workspace(&self) -> bool {
+        self.session.spaces.len() > 1
+            && self
+                .session
+                .space()
+                .tabs
+                .iter()
+                .all(|tab| !self.views.contains_key(&tab.id))
+    }
+    fn can_move_tab(&self) -> bool {
+        self.session.space().tabs.len() > 1 && !self.views.contains_key(&self.session.tab().id)
+    }
     fn layout(&self) {
         let _ = self.toolbar.set_bounds(bounds(
             &self.window,
             false,
-            self.import_dialog || self.visible.is_none(),
+            self.dialog() || self.visible.is_none(),
         ));
         if let Some(view) = self.visible.and_then(|id| self.views.get(&id)) {
             let _ = view.set_bounds(bounds(&self.window, true, false));
@@ -514,13 +577,14 @@ impl Host {
         let id = self.session.tab().id;
         let next = self.views.contains_key(&id).then_some(id);
         if self.visible != next {
+            self.activation.invalidate();
             if let Some(old) = self.visible.and_then(|id| self.views.get(&id)) {
                 let _ = old.set_visible(false);
             }
             self.visible = next;
             self.layout();
             if let Some(view) = self.views.get(&id) {
-                let _ = view.set_visible(!self.import_dialog);
+                let _ = view.set_visible(!self.dialog());
                 // Refresh the page separately from the durable layout projection.
                 let _ = self.proxy.send_event(Message::Changed(id));
             } else {
@@ -542,7 +606,12 @@ impl Host {
         .map(|c| c.accessible_name(locale));
         let state = json!({"space":self.session.space().id,"spaces":self.workspaces()["workspaces"],
    "tabs":self.session.space().tabs,"active":id,"live":view.is_some(),
-   "groups":self.session.space().groups,"compact":self.session.compact,
+   "groups":self.session.space().groups,"compact":self.policy.compact().unwrap_or(self.session.compact),
+   "compactManaged":self.policy.compact().is_some(),"managed":self.policy.managed(),
+   "favoriteEnabled":matches!(self.role,Role::Regular(_)) && self.policy.favorites(),
+   "canBookmark":self.session.tab().address.is_some() && self.policy.favorites() && matches!(self.role,Role::Regular(_)),
+   "canMoveTab":self.can_move_tab(),"canMoveWorkspace":self.can_move_workspace(),
+   "importsEnabled":self.role.profile().is_ok() && self.policy.imports(),
    "back":view.is_some_and(|v|v.can_go_back().unwrap_or(false)),
    "forward":view.is_some_and(|v|v.can_go_forward().unwrap_or(false)),
    "agent":self.role==Role::Agent,"language":locale,"labels":messages,
@@ -633,15 +702,34 @@ impl Host {
                 .with_document_title_changed_handler(move |_| {
                     let _ = title.send_event(Message::Changed(id));
                 });
-            // Defer the first MCP load until the native filter is attached.
-            let filter = self.role == Role::Agent;
-            let builder = if filter {
-                builder
-            } else {
-                builder.with_url(&url)
-            };
+            // Configure native permissions, accelerators and filters before the first load.
             let view = builder.build_as_child(&self.window).map_err(|_| FAILED)?;
-            if filter {
+            let regular = matches!(self.role, Role::Regular(_));
+            let token = Arc::new(());
+            if regular {
+                let route = self.proxy.clone();
+                let lifetime = token.clone();
+                let activation = self.activation.clone();
+                #[cfg(target_os = "macos")]
+                use rustriva_webkit_filter::accelerators;
+                #[cfg(windows)]
+                use rustriva_webview2_filter::accelerators;
+                accelerators::install(&view, move |name| {
+                    let _ = route.send_event(Message::Shortcut(
+                        id,
+                        lifetime.clone(),
+                        activation.current(),
+                        name,
+                    ));
+                })
+                .map_err(|_| "Cannot attach browser keyboard controls.")?;
+            }
+            #[cfg(windows)]
+            if !regular {
+                rustriva_webview2_filter::disable_autofill(&view)
+                    .map_err(|_| "Cannot disable browser autofill.")?;
+            }
+            if self.role == Role::Agent {
                 #[cfg(windows)]
                 crate::network::install(&view, &self.access)?;
                 #[cfg(target_os = "macos")]
@@ -649,7 +737,10 @@ impl Host {
                     use wry::WebViewExtMacOS;
                     self.filter.as_ref().ok_or(FAILED)?.install(&view.manager());
                 }
-                view.load_url(&url).map_err(|_| FAILED)?;
+            }
+            view.load_url(&url).map_err(|_| FAILED)?;
+            if regular {
+                self.shortcuts.insert(id, token);
             }
             self.views.insert(id, view);
         }
@@ -685,6 +776,7 @@ impl Host {
             CloseTab { id } => {
                 self.session.close(id)?;
                 self.views.remove(&id);
+                self.shortcuts.remove(&id);
             }
             Navigate { url } => self.navigate(&url)?,
             Back | Forward | Reload => {
@@ -778,9 +870,10 @@ impl Host {
         if let Some(worker) = &mut self.imports {
             worker.busy = false;
         }
+        self.activation.invalidate();
         self.import_dialog = !view.is_null();
         if let Some(tab) = self.visible.and_then(|id| self.views.get(&id)) {
-            let _ = tab.set_visible(!self.import_dialog);
+            let _ = tab.set_visible(!self.dialog());
         }
         self.layout();
         let _ = self.toolbar.focus();
@@ -793,6 +886,10 @@ impl Host {
         if raw.starts_with('{')
             && let Ok(request) = serde_json::from_str::<import::Request>(raw)
         {
+            if !self.policy.imports() || self.favorites_dialog {
+                self.notice("policyDenied");
+                return Ok(());
+            }
             if self.imports.as_ref().is_some_and(|worker| worker.busy) {
                 return Ok(());
             }
@@ -833,10 +930,15 @@ impl Host {
             }
             _ => {
                 if let Ok(edit) = serde_json::from_str::<Edit>(raw) {
+                    if self.policy.compact().is_some() && matches!(edit, Edit::Compact { .. }) {
+                        self.notice("policyDenied");
+                        return Ok(());
+                    }
                     let retired = edit.apply(&mut self.session)?;
                     self.controller.invalidate();
                     for id in retired {
                         self.views.remove(&id);
+                        self.shortcuts.remove(&id);
                     }
                     self.render();
                 } else {
@@ -892,6 +994,24 @@ impl Host {
                 let _ = reply.send(result);
             }
             Message::OpenImport(_) => self.import_result(json!({"kind":"error","error":"policy"})),
+            Message::Shortcut(id, token, stamp, name) => {
+                if self.visible == Some(id)
+                    && self.views.contains_key(&id)
+                    && self.session.tab().id == id
+                    && !self.dialog()
+                    && self.activation.allows(stamp)
+                    && self.persistence == "applied"
+                    && self
+                        .shortcuts
+                        .get(&id)
+                        .is_some_and(|current| Arc::ptr_eq(current, &token))
+                {
+                    let _ = self.toolbar.focus();
+                    let _ = self
+                        .toolbar
+                        .evaluate_script(&format!("if (state?.intent === '{}' && state.active === {id}) window.browserShortcut?.({})", self.intent, json!(name)));
+                }
+            }
             Message::Quit(_) | Message::Routed(_, _) => {}
         }
     }
