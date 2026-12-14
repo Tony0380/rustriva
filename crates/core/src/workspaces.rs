@@ -91,7 +91,7 @@ impl Catalog {
     ) -> Result<WorkspaceId, WorkspaceError> {
         validate(&label)?;
         let next = NEXT_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| WorkspaceError::Exhausted)?;
         let id = WorkspaceId(next);
         self.activate(id)?;
