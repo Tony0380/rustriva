@@ -3,10 +3,10 @@ use rustriva_core::{
     WebAddress, WorkspaceLabel,
     bindings::{BindingError, Bindings, Observation},
     identity::{
-        GroupId, HostSessionId, IntentId, LayoutId, LayoutRef, ProfileId, Scope, SlotId, TabId,
-        WorkspaceId,
+        GroupId, HostSessionId, IntentId, LayoutId, LayoutRef, MembershipError, ProfileId, Scope,
+        SlotId, TabId, WorkspaceId,
     },
-    intents::{Admission, GroupAction, IntentKey, MoveRequest, ProfileEndpoint},
+    intents::{Admission, GroupAction, IntentError, IntentKey, MoveRequest, ProfileEndpoint},
     reducer::{Action, Error, Graph, Group, Layout, Snapshot, Tab, Workspace},
 };
 use std::collections::HashSet;
@@ -204,6 +204,102 @@ fn v04_move_a_collapsed_group_and_reject_partial_or_split_runs_atomically() {
 }
 
 #[test]
+fn transferred_tabs_reject_old_callbacks_after_rebinding_the_same_slots() {
+    let g = Graph::restore(fixture()).unwrap();
+    let a = step(&g, Action::Show(slot(1), target(1)));
+    let b = step(&a, Action::Show(slot(2), target(2)));
+    let mut host = Bindings::new(HostSessionId::new(1).unwrap(), b.membership());
+    let old = host.show(slot(1), target(1)).unwrap();
+    let tab = host.attach(old, tid(2)).unwrap();
+    let load = host.start_load(tab).unwrap();
+    let moved = step(
+        &b,
+        movement(&b, 1, 2, &[1, 2, 3], Some(5), GroupAction::Preserve, true),
+    );
+    check_layout(&moved, 1, &[4], Some(4));
+    check_layout(&moved, 2, &[1, 2, 3, 5], Some(1));
+    assert!(moved.snapshot().layouts[1].tabs[0].pinned);
+    drop(host);
+
+    // A reconnect starts with fresh membership. The numerical slot and
+    // generation can both match a previous session.
+    let mut host = Bindings::new(HostSessionId::new(2).unwrap(), moved.membership());
+    let src = host
+        .show(moved.owner(target(1)).unwrap(), target(1))
+        .unwrap();
+    let dst = host
+        .show(moved.owner(target(2)).unwrap(), target(2))
+        .unwrap();
+    assert_eq!(src.generation(), old.generation());
+    assert_eq!(
+        host.attach(src, tid(2)),
+        Err(BindingError::Membership(MembershipError::WrongTab))
+    );
+    let survivor = host.attach(src, tid(4)).unwrap();
+    let transferred = host.attach(dst, tid(2)).unwrap();
+    for late in [Observation::WindowClosed(old), Observation::TabClosed(tab)] {
+        assert_eq!(host.observe(late, 9), Err(BindingError::StaleBinding));
+    }
+    assert_eq!(host.complete_load(load), Err(BindingError::StaleBinding));
+    host.observe(Observation::Selection(survivor), 1).unwrap();
+    host.observe(Observation::Selection(transferred), 1)
+        .unwrap();
+}
+
+#[test]
+fn a_noop_move_accepts_one_revision_and_retries_return_the_original_receipt() {
+    let g = Graph::restore(fixture()).unwrap();
+    let shown = step(&g, Action::Show(slot(1), target(1)));
+    let action = movement(&shown, 1, 1, &[2, 3], Some(4), GroupAction::Preserve, true);
+    let moved = step(&shown, action.clone());
+    let mut expected = shown.snapshot().clone();
+    expected.revision += 1;
+    assert!(moved.snapshot() == &expected);
+    assert_eq!(moved.owner(target(1)), Some(slot(1)));
+
+    // Simulate a committed receipt and a lost response. By retry time the
+    // anchor is gone, so resolving targets before the ledger would fail.
+    let Action::Move(approved) = &action else {
+        unreachable!()
+    };
+    let receipt = approved.clone().committed();
+    assert_eq!(receipt.revision(), expected.revision);
+    let later = step(&moved, Action::CloseTab(target(1), tid(4)));
+    let endpoint = ProfileEndpoint::new(later.membership(), later.snapshot().revision).unwrap();
+    let lookup = |key| {
+        assert_eq!(key, receipt.key());
+        Ok(Some(receipt.clone()))
+    };
+    let mut request = approved.request().clone();
+    assert_eq!(
+        endpoint.admit(request.clone(), lookup),
+        Ok(Admission::Replay(receipt.clone()))
+    );
+    request.activate = false;
+    assert_eq!(
+        endpoint.admit(request, lookup),
+        Err(IntentError::ChangedInput)
+    );
+    assert!(matches!(apply(&later, &action), Err(Error::InvalidMove)));
+    check_layout(&later, 1, &[1, 2, 3], Some(2));
+}
+
+#[test]
+fn move_checks_the_source_order_and_anchor_again_on_the_candidate() {
+    let g = Graph::restore(fixture()).unwrap();
+    let action = movement(&g, 1, 2, &[2, 3], Some(5), GroupAction::Preserve, false);
+    let mut reordered = fixture();
+    reordered.layouts[0].tabs.swap(1, 2);
+    let mut missing_anchor = fixture();
+    missing_anchor.layouts[1] = layout(2, &[]);
+    for candidate in [reordered, missing_anchor] {
+        let changed = Graph::restore(candidate.clone()).unwrap();
+        assert!(matches!(apply(&changed, &action), Err(Error::InvalidMove)));
+        assert!(changed.snapshot() == &candidate);
+    }
+}
+
+#[test]
 fn explicit_detach_join_and_neighbor_fallback_keep_occurrences_distinct() {
     let g = Graph::restore(fixture()).unwrap();
     let joined = step(
@@ -234,6 +330,33 @@ fn explicit_detach_join_and_neighbor_fallback_keep_occurrences_distinct() {
     let empty = step(&left, Action::CloseTab(target(1), tid(1)));
     check_layout(&empty, 1, &[], None);
     assert!(empty.snapshot().layouts[0].groups.is_empty());
+}
+
+#[test]
+fn new_tabs_extend_the_pin_prefix_or_requested_group_without_splitting_a_run() {
+    let g = Graph::restore(fixture()).unwrap();
+    let mut pin = tab(8);
+    pin.pinned = true;
+    let pinned = step(&g, Action::NewTab(target(1), pin));
+    check_layout(&pinned, 1, &[1, 8, 2, 3, 4], Some(8));
+
+    let mut member = tab(9);
+    member.group = Some(group());
+    assert!(matches!(
+        apply(&pinned, &Action::NewTab(target(2), member.clone())),
+        Err(Error::InvalidGroup)
+    ));
+    let joined = step(&pinned, Action::NewTab(target(1), member.clone()));
+    check_layout(&joined, 1, &[1, 8, 2, 3, 9, 4], Some(9));
+    assert!(joined.snapshot().layouts[0].groups == fixture().layouts[0].groups);
+    member.id = tid(10);
+    member.pinned = true;
+    assert!(matches!(
+        apply(&joined, &Action::NewTab(target(1), member)),
+        Err(Error::InvalidPins)
+    ));
+    let ordinary = step(&joined, Action::NewTab(target(1), tab(10)));
+    check_layout(&ordinary, 1, &[1, 8, 2, 3, 9, 4, 10], Some(10));
 }
 
 #[test]
@@ -347,6 +470,49 @@ fn close_is_reversible_and_only_a_current_confirmation_deletes_the_reviewed_set(
 }
 
 #[test]
+fn deletion_confirmation_binds_owners_even_when_flattened_ids_are_identical() {
+    let graph = Graph::restore(fixture()).unwrap();
+    let delete = Action::DeleteWorkspace(graph.review_delete(workspace(1).id).unwrap());
+
+    // Both alternatives have the original profile, revision, layout, tab
+    // and group IDs in the original order, but different ownership edges.
+    let mut moved = fixture();
+    let last = moved.layouts[0].tabs.pop().unwrap();
+    moved.layouts[1].tabs.insert(0, last);
+    let mut regrouped = fixture();
+    regrouped.layouts[0].tabs[3].group = Some(group());
+    for candidate in [moved, regrouped] {
+        let changed = Graph::restore(candidate.clone()).unwrap();
+        assert!(matches!(
+            apply(&changed, &delete),
+            Err(Error::StaleConfirmation)
+        ));
+        assert!(changed.snapshot() == &candidate);
+    }
+}
+
+#[test]
+fn foreign_scope_is_rejected_before_window_or_workspace_lookup() {
+    let graph = Graph::restore(fixture()).unwrap();
+    let shown = step(&graph, Action::Show(slot(1), target(1)));
+    let mut foreign = layout(8, &[]);
+    foreign.target.scope = Scope::Profile(ProfileId::new(2).unwrap());
+    foreign.target.workspace = WorkspaceId::new(99);
+    for action in [
+        Action::NewTab(foreign.target, tab(8)),
+        Action::OpenWindow(slot(1), foreign.clone()),
+        Action::OpenWindow(slot(2), foreign),
+    ] {
+        assert!(matches!(
+            apply(&shown, &action),
+            Err(Error::Membership(MembershipError::WrongScope))
+        ));
+    }
+    assert_eq!(shown.shown(slot(1)), Some(target(1)));
+    assert_eq!(shown.shown(slot(2)), None);
+}
+
+#[test]
 fn reject_invalid_storage_scope_membership_and_revision_before_publication() {
     let invalid: [fn(&mut Snapshot); 10] = [
         |s| s.recent[0].label.name.clear(),
@@ -389,35 +555,77 @@ fn generate(graph: &Graph, seed: &mut u64, fresh: u128) -> Action {
         (*seed % bound as u64) as usize
     };
     let layouts = &graph.snapshot().layouts;
-    let l = &layouts[draw(layouts.len())];
+    let src = &layouts[draw(layouts.len())];
     let place = slot(1 + draw(3) as u128);
-    let command = draw(9);
+    let command = draw(14);
     match command {
-        0 => return Action::Show(place, l.target),
+        0 => return Action::Show(place, src.target),
         1 => return Action::CloseWindow(place),
         2 => return Action::CloseWorkspace(workspace(1 + draw(2) as u128).id),
-        3 => return Action::NewTab(l.target, tab(fresh)),
-        _ if l.tabs.is_empty() => return Action::NewTab(l.target, tab(fresh)),
+        3 => {
+            let mut new = tab(fresh);
+            new.pinned = draw(2) == 1;
+            return Action::NewTab(src.target, new);
+        }
+        4 => return Action::OpenWindow(place, layout(fresh, &[])),
+        5 => {
+            return match src.target.workspace {
+                Some(id) => Action::DeleteWorkspace(graph.review_delete(id).unwrap()),
+                None => Action::Create(workspace(fresh)),
+            };
+        }
+        6 => {
+            let recent = &graph.snapshot().recent;
+            if recent.is_empty() {
+                return Action::Create(workspace(fresh));
+            }
+            let mut renamed = recent[draw(recent.len())].clone();
+            renamed.label.name = format!("Study {fresh}");
+            return Action::Rename(renamed);
+        }
+        _ if src.tabs.is_empty() => return Action::NewTab(src.target, tab(fresh)),
         _ => {}
     }
-    let t = &l.tabs[draw(l.tabs.len())];
+    let t = &src.tabs[draw(src.tabs.len())];
     match command {
-        4 => Action::Pin(l.target, t.id, !t.pinned),
-        5 => Action::Select(l.target, t.id),
-        6 => Action::CloseTab(l.target, t.id),
-        _ => movement(
-            graph,
-            l.target.layout.get(),
-            layouts[draw(layouts.len())].target.layout.get(),
-            &[t.id.get()],
-            None,
-            if command == 7 {
-                GroupAction::Preserve
+        7 => Action::Pin(src.target, t.id, !t.pinned),
+        8 => Action::Select(src.target, t.id),
+        9 => Action::CloseTab(src.target, t.id),
+        _ => {
+            let dst = &layouts[draw(layouts.len())];
+            let ids = if command == 12 && t.group.is_some() {
+                src.tabs
+                    .iter()
+                    .filter(|x| x.group == t.group)
+                    .map(|x| x.id.get())
+                    .collect()
             } else {
-                GroupAction::Detach
-            },
-            draw(2) == 1,
-        ),
+                vec![t.id.get()]
+            };
+            let anchors: Vec<_> = dst
+                .tabs
+                .iter()
+                .map(|x| x.id.get())
+                .filter(|id| !ids.contains(id))
+                .collect();
+            let before = anchors.get(draw(anchors.len() + 1)).copied();
+            let group_action = match command {
+                11 => GroupAction::Detach,
+                13 if !dst.groups.is_empty() => {
+                    GroupAction::Join(dst.groups[draw(dst.groups.len())].id)
+                }
+                _ => GroupAction::Preserve,
+            };
+            movement(
+                graph,
+                src.target.layout.get(),
+                dst.target.layout.get(),
+                &ids,
+                before,
+                group_action,
+                draw(2) == 1,
+            )
+        }
     }
 }
 
@@ -425,16 +633,34 @@ fn generate(graph: &Graph, seed: &mut u64, fresh: u128) -> Action {
 fn generated_prefixes_replay_acceptance_order_and_live_ownership_after_each_step() {
     let mut successes = 0;
     let mut failures = 0;
-    for mut seed in 1..=16 {
+    for mut seed in 1..=32 {
         let mut graph = Graph::restore(fixture()).unwrap();
         let mut log = Vec::new();
-        for i in 0..32 {
+        let mut issued: HashSet<_> = (1..=7).map(tid).collect();
+        let mut recent = vec![workspace(1).id, workspace(2).id];
+        for i in 0..48 {
             let action = generate(&graph, &mut seed, i + 8);
             let result = apply(&graph, &action);
             let error = match result {
                 Ok(next) => {
                     successes += 1;
                     assert_eq!(next.snapshot().revision, graph.snapshot().revision + 1);
+                    if let Action::NewTab(_, tab) = &action {
+                        assert!(issued.insert(tab.id));
+                    }
+                    let active = match &action {
+                        Action::Create(w) => Some(w.id),
+                        Action::Show(_, target) => target.workspace,
+                        Action::OpenWindow(_, layout) => layout.target.workspace,
+                        _ => None,
+                    };
+                    if let Some(id) = active {
+                        recent.retain(|&w| w != id);
+                        recent.insert(0, id);
+                    }
+                    if matches!(action, Action::DeleteWorkspace(_)) {
+                        recent.retain(|w| !next.snapshot().retired.workspaces.contains(w));
+                    }
                     graph = next;
                     None
                 }
@@ -454,11 +680,29 @@ fn generated_prefixes_replay_acceptance_order_and_live_ownership_after_each_step
                 }
             }
             assert!(graph == replay);
+            assert!(
+                graph
+                    .snapshot()
+                    .recent
+                    .iter()
+                    .map(|w| w.id)
+                    .eq(recent.iter().copied())
+            );
+            // The generator only opens empty windows. Every issued tab must
+            // survive at exactly one live location or as one tombstone.
+            let mut accounted = graph.snapshot().retired.tabs.clone();
+            for layout in &graph.snapshot().layouts {
+                for tab in &layout.tabs {
+                    assert!(accounted.insert(tab.id));
+                }
+            }
+            assert_eq!(accounted, issued);
             let restored = Graph::restore(graph.snapshot().clone()).unwrap();
             assert!(restored.snapshot() == graph.snapshot());
             for n in 1..=3 {
                 assert_eq!(restored.shown(slot(n)), None);
                 if let Some(target) = graph.shown(slot(n)) {
+                    graph.membership().check(target).unwrap();
                     assert_eq!(graph.owner(target), Some(slot(n)));
                 }
             }

@@ -76,10 +76,16 @@ pub struct Deletion {
     profile: ProfileId,
     revision: u64,
     workspace: WorkspaceId,
-    layouts: Vec<LayoutId>,
-    tabs: Vec<TabId>,
-    groups: Vec<GroupId>,
+    layouts: Vec<ReviewedLayout>,
     slots: HashMap<SlotId, LayoutRef>,
+}
+
+// Preserve ownership at each level without copying page content into the review.
+#[derive(Clone, PartialEq, Eq)]
+struct ReviewedLayout {
+    id: LayoutId,
+    tabs: Vec<(TabId, Option<GroupId>)>,
+    groups: Vec<GroupId>,
 }
 
 #[derive(Clone)]
@@ -295,6 +301,23 @@ impl Snapshot {
 }
 
 impl Layout {
+    fn open_tab(&mut self, tab: &Tab) -> Result<(), Error> {
+        let index = match (tab.pinned, tab.group) {
+            (true, Some(_)) => return Err(Error::InvalidPins),
+            (true, None) => self.tabs.partition_point(|t| t.pinned),
+            (false, Some(group)) => self
+                .tabs
+                .iter()
+                .rposition(|t| t.group == Some(group))
+                .map(|last| last + 1)
+                .ok_or(Error::InvalidGroup)?,
+            (false, None) => self.tabs.len(),
+        };
+        self.tabs.insert(index, tab.clone());
+        self.selected = Some(tab.id);
+        Ok(())
+    }
+
     /// Select a surviving neighbor in the original order, before removal.
     fn take(&mut self, ids: &HashSet<TabId>) -> Vec<Tab> {
         if let Some(index) = self
@@ -346,31 +369,28 @@ impl Graph {
 
     pub fn review_delete(&self, id: WorkspaceId) -> Result<Deletion, Error> {
         self.data.workspace(id)?;
-        let mut review = Deletion {
+        Ok(Deletion {
             profile: self.data.profile,
             revision: self.data.revision,
             workspace: id,
-            layouts: Vec::new(),
-            tabs: Vec::new(),
-            groups: Vec::new(),
+            layouts: self
+                .data
+                .layouts
+                .iter()
+                .filter(|l| l.target.workspace == Some(id))
+                .map(|l| ReviewedLayout {
+                    id: l.target.layout,
+                    tabs: l.tabs.iter().map(|t| (t.id, t.group)).collect(),
+                    groups: l.groups.iter().map(|g| g.id).collect(),
+                })
+                .collect(),
             slots: self
                 .slots
                 .iter()
                 .filter(|(_, l)| l.workspace == Some(id))
                 .map(|(&slot, &target)| (slot, target))
                 .collect(),
-        };
-        for l in self
-            .data
-            .layouts
-            .iter()
-            .filter(|l| l.target.workspace == Some(id))
-        {
-            review.layouts.push(l.target.layout);
-            review.tabs.extend(l.tabs.iter().map(|t| t.id));
-            review.groups.extend(l.groups.iter().map(|g| g.id));
-        }
-        Ok(review)
+        })
     }
 
     /// The caller authenticates the profile and uses the revision captured
@@ -399,6 +419,9 @@ impl Graph {
                 data.activate(*target)?;
             }
             Action::OpenWindow(slot, layout) => {
+                if layout.target.scope != self.members.scope() {
+                    return Err(Error::Membership(MembershipError::WrongScope));
+                }
                 if slots.insert(*slot, layout.target).is_some() {
                     return Err(Error::OccupiedSlot);
                 }
@@ -406,9 +429,8 @@ impl Graph {
                 data.layouts.push(layout.clone());
             }
             Action::NewTab(target, tab) => {
-                let layout = data.layout_mut(*target)?;
-                layout.tabs.push(tab.clone());
-                layout.selected = Some(tab.id);
+                self.members.check(*target)?;
+                data.layout_mut(*target)?.open_tab(tab)?;
             }
             Action::Select(target, id) => {
                 self.members.position(*target, *id)?;
@@ -446,7 +468,10 @@ impl Graph {
                 slots.retain(|_, l| l.workspace != Some(*id));
             }
             Action::DeleteWorkspace(review) => {
-                if self.review_delete(review.workspace)? != *review {
+                if review.profile != profile
+                    || review.revision != base
+                    || self.review_delete(review.workspace).as_ref() != Ok(review)
+                {
                     return Err(Error::StaleConfirmation);
                 }
                 let id = review.workspace;
@@ -454,9 +479,13 @@ impl Graph {
                 data.recent.retain(|w| w.id != id);
                 data.layouts.retain(|l| l.target.workspace != Some(id));
                 data.retired.workspaces.insert(id);
-                data.retired.layouts.extend(&review.layouts);
-                data.retired.tabs.extend(&review.tabs);
-                data.retired.groups.extend(&review.groups);
+                for layout in &review.layouts {
+                    data.retired.layouts.insert(layout.id);
+                    data.retired
+                        .tabs
+                        .extend(layout.tabs.iter().map(|(id, _)| id));
+                    data.retired.groups.extend(&layout.groups);
+                }
             }
         }
         data.revision = next;

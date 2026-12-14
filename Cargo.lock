@@ -2130,6 +2130,7 @@ name = "rustriva-store"
 version = "0.1.0"
 dependencies = [
  "rusqlite",
+ "rustriva-core",
  "tempfile",
 ]
 
