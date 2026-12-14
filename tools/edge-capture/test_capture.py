@@ -44,7 +44,8 @@ class MacEligibility(unittest.TestCase):
     def test_require_both_signatures(self, run):
         for statuses in ([1], [0, 1]):
             run.reset_mock()
-            run.side_effect = [SimpleNamespace(returncode=code) for code in statuses]
+            run.side_effect = [SimpleNamespace(returncode=code, stderr=b"invalid signature")
+                               for code in statuses]
             with self.assertRaises(capture.Failure):
                 capture.mac_preflight("bundle", "executable")
             self.assertEqual(len(statuses), run.call_count)
@@ -52,6 +53,7 @@ class MacEligibility(unittest.TestCase):
                 self.assertIn("--strict", args[0])
                 self.assertIn("arm64", args[0])
                 self.assertIn("-R", args[0])
+                self.assertTrue(args[0][args[0].index("-R") + 1].startswith("=anchor apple"))
 
     @patch.object(capture.subprocess, "run")
     def test_reject_redirection_and_ambiguous_preferences(self, run):

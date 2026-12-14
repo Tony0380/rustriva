@@ -38,14 +38,23 @@ def require(condition, reason="Unexpected fixture state"):
 
 def mac_preflight(app, executable):
     domain = "com.microsoft.edgemac"
-    requirement = (f'anchor apple generic and identifier "{domain}" and '
+    # The leading '=' tells codesign this is inline text, not a file name.
+    requirement = (f'=anchor apple generic and identifier "{domain}" and '
                    'certificate leaf[subject.OU] = "UBF8T346G9"')
-    for path in (app, executable):
+    for kind, path in (("bundle", app), ("executable", executable)):
         result = subprocess.run(
             ["/usr/bin/codesign", "--verify", "--strict", "--arch", "arm64",
              "-R", requirement, path], capture_output=True, timeout=60, check=False,
         )
-        require(result.returncode == 0, "Microsoft Edge arm64 signature verification failed")
+        if result.returncode:
+            category = "verification error"
+            for marker in (b"code or signature have been modified", b"invalid signature",
+                           b"does not satisfy", b"not signed", b"resource envelope",
+                           b"unrecognized", b"no usable signature"):
+                if marker in result.stderr.lower():
+                    category = marker.decode("ascii")
+                    break
+            raise Failure(f"Edge arm64 {kind} signature check ({result.returncode}, {category})")
     for name in ("UserDataDir", "DiskCacheDir", "RoamingProfileLocation",
                  "CloudManagementEnrollmentToken"):
         result = subprocess.run(["/usr/bin/defaults", "read", domain, name],
