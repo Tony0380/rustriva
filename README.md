@@ -4,7 +4,7 @@
 
 <h1 align="center">Rustriva</h1>
 
-<p align="center">A workspace browser built in Rust for Windows and macOS.</p>
+<p align="center">An independent rewrite of Microsoft Edge in Rust for Windows and macOS.</p>
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
@@ -13,7 +13,7 @@
   <a href="docs/migration.md">Migration</a>
 </p>
 
-**Developer preview.** Rustriva opens web pages, keeps tabs organized by workspace and lets you save a layout to reopen later. Use test data while the browser is in development.
+**Developer preview.** Rustriva brings Edge-style tabs and workspaces to a Rust browser shell with built-in MCP support. The current build renders pages with WebView2 on Windows and WKWebView on macOS. Use test data while the browser is in development.
 
 ## Features
 
