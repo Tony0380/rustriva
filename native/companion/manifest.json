@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "Rustriva tab lifecycle probe",
+  "version": "0.1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwOGTaJMfKzhgu5/xyptAs2gKi/gzb4f0qjKb3TfXq6+kJTxYrYLVCA5hmJViCjVBfc52kneiaCVax8SrNpabTjkmagCYw6P00NYwqSVHbO22rCT7ErLY0GTpqxhXLsCStUmsVse2CMSd1ogujakaaifQGt9O0nNoBnlns16RMVw9V4uB35EqjH9gFyxn0kKuAYGqroC6MLD5sE7WniQCwyG+d9THOyGCmDoMBOBKVKrRErNkt2vMnFBon9Yw8Rb5Rza5Cx9sDzEOzZ5pZ8Mz2X0QF17x1+Bs3oanHyWoAWpT2EcoPEhv/wWIwgVKnOsdfp82fXx6+2BDql8ED71CzQIDAQAB",
+  "background": { "service_worker": "worker.js" },
+  "incognito": "not_allowed",
+  "permissions": ["tabs", "scripting", "alarms", "storage"],
+  "host_permissions": ["http://127.0.0.1/*"]
+}

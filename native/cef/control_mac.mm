@@ -68,6 +68,8 @@ int main(int argc, char** argv) {
 @end
 
 @implementation ControlApplication
+@synthesize handlingSendEvent = handlingSendEvent_;
+
 - (BOOL)isHandlingSendEvent {
   return self.handlingSendEvent;
 }
