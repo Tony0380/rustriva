@@ -250,6 +250,21 @@ VERSIONS = {"seed": "0.1.0", "update": "0.1.1", "interrupt": "0.1.2",
 FAILURES = ("metadata", "inventory", "storage", "document", "receipt")
 
 
+def close_profile(child, *, mac_chrome):
+    # On macOS closing the final window can leave the application running.
+    # Only request shutdown of the specific Chrome child after its receipt.
+    # The separate interruption trial uses kill() and requires a nonzero exit.
+    try:
+        status = child.wait(timeout=2 if mac_chrome else 20)
+    except subprocess.TimeoutExpired:
+        if not mac_chrome:
+            raise
+        child.terminate()
+        status = child.wait(timeout=15)
+        print(f"  macOS Chrome shutdown requested after receipt, exit {status}", flush=True)
+    require(status == 0, "Profile close failed")
+
+
 def validate_profile(record, launch, version):
     require(type(record) is dict, "Invalid profile record")
     if "failed" in record:
@@ -340,7 +355,7 @@ def profile_launch(executable, directory, server, origin, launch, marker, reopen
             else:
                 if cef_check:
                     (directory / "finished").touch(exist_ok=False)
-                require(child.wait(timeout=20) == 0, "Profile close failed")
+                close_profile(child, mac_chrome=sys.platform == "darwin" and not cef_check)
                 if cef_check:
                     matched = cef_check((directory / "passed").read_bytes(), observed[0])
                     if launch == "seed":

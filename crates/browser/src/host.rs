@@ -50,6 +50,8 @@ enum Message {
 
 struct Host {
     views: HashMap<u32, WebView>,
+    #[cfg(target_os = "macos")]
+    filter: Option<rustriva_webkit_filter::Filter>,
     toolbar: WebView,
     context: WebContext,
     window: Window,
@@ -201,6 +203,18 @@ fn desktop(options: Options, dir: &std::path::Path) -> Result<(), String> {
     };
     let (icon, html) = branding()?;
     let mut events = EventLoopBuilder::<Message>::with_user_event().build();
+    #[cfg(target_os = "macos")]
+    let filter = if agent {
+        let Access::Agent(origins) = &options.access else {
+            return Err(FAILED.into());
+        };
+        Some(
+            rustriva_webkit_filter::Filter::compile(dir, origins)
+                .ok_or("Cannot prepare the WebKit agent request filter.")?,
+        )
+    } else {
+        None
+    };
     let window = WindowBuilder::new()
         .with_title(if agent { "Rustriva · MCP" } else { "Rustriva" })
         .with_window_icon(Some(icon))
@@ -241,6 +255,8 @@ fn desktop(options: Options, dir: &std::path::Path) -> Result<(), String> {
         session: Session::from_book(book),
         controller: Controller::default(),
         visible: None,
+        #[cfg(target_os = "macos")]
+        filter,
         disposable: agent || check,
         imports: None,
         import_path: dir.join("Imports"),
@@ -504,18 +520,22 @@ impl Host {
                 .with_document_title_changed_handler(move |_| {
                     let _ = title.send_event(Message::Changed(id));
                 });
-            // Install WebView2 request interception before the first MCP
-            // navigation. Other views keep their existing initial navigation.
-            let filter = cfg!(windows) && self.profile.is_none();
+            // Defer the first MCP load until the native filter is attached.
+            let filter = self.profile.is_none();
             let builder = if filter {
                 builder
             } else {
                 builder.with_url(&url)
             };
             let view = builder.build_as_child(&self.window).map_err(|_| FAILED)?;
-            #[cfg(windows)]
             if filter {
+                #[cfg(windows)]
                 crate::network::install(&view, &self.access)?;
+                #[cfg(target_os = "macos")]
+                {
+                    use wry::WebViewExtMacOS;
+                    self.filter.as_ref().ok_or(FAILED)?.install(&view.manager());
+                }
                 view.load_url(&url).map_err(|_| FAILED)?;
             }
             self.views.insert(id, view);

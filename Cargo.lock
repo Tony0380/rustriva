@@ -2108,6 +2108,7 @@ dependencies = [
  "rustriva-mcp",
  "rustriva-store",
  "rustriva-transfer",
+ "rustriva-webkit-filter",
  "rustriva-webview2-filter",
  "serde",
  "serde_json",
@@ -2199,6 +2200,17 @@ dependencies = [
 [[package]]
 name = "rustriva-trust"
 version = "0.3.0"
+
+[[package]]
+name = "rustriva-webkit-filter"
+version = "0.3.0"
+dependencies = [
+ "block2",
+ "objc2",
+ "objc2-foundation",
+ "objc2-web-kit",
+ "serde_json",
+]
 
 [[package]]
 name = "rustriva-webview2-filter"

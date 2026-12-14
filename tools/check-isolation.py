@@ -392,10 +392,8 @@ def verify(source, target, *, permitted):
     if permitted:
         require(all(target.counts(path) == expected for path in PROBES),
                 "Missing cross-port request or cookie in positive control")
-    elif sys.platform == "win32":
-        require(target.counts() == (0, 0), "Request reached the excluded Windows destination")
-    elif target.counts()[0]:
-        print("LIMIT: WKWebView sent traffic to the excluded port. See destination counts.")
+    else:
+        require(target.counts() == (0, 0), "Request reached the excluded destination")
 
 
 def main():

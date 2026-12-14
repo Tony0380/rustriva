@@ -10,6 +10,7 @@ members = [
     "crates/store",
     "crates/trust",
     "crates/transfer",
+    "crates/webkit-filter",
     "crates/webview2-filter",
 ]
 default-members = ["crates/inspect"]

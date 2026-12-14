@@ -8,6 +8,7 @@ import queue
 import tempfile
 import threading
 import unittest
+from unittest.mock import Mock
 
 
 SPEC = importlib.util.spec_from_file_location("companion_probe", Path(__file__).with_name("probe.py"))
@@ -20,6 +21,22 @@ COMPLETE = {"status": "pass", "phase": "verified",
 
 
 class CompanionTests(unittest.TestCase):
+    def test_only_mac_chrome_can_request_shutdown_after_receipt(self):
+        timeout = probe.subprocess.TimeoutExpired("synthetic", 2)
+        child = Mock()
+        child.wait.side_effect = [timeout, 0]
+        probe.close_profile(child, mac_chrome=True)
+        child.terminate.assert_called_once_with()
+        child.kill.assert_not_called()
+        child.wait.side_effect = [timeout, -15]
+        with self.assertRaises(probe.Failed):
+            probe.close_profile(child, mac_chrome=True)
+        child.reset_mock()
+        child.wait.side_effect = [timeout]
+        with self.assertRaises(probe.subprocess.TimeoutExpired):
+            probe.close_profile(child, mac_chrome=False)
+        child.terminate.assert_not_called()
+
     def test_unpacked_versions_change_only_the_version(self):
         manifest = json.loads((probe.HERE / "manifest.json").read_text(encoding="utf-8"))
         with tempfile.TemporaryDirectory(prefix="rustriva-version-test-") as work:
