@@ -93,8 +93,16 @@
         }
 
         if (index === null) {
-            if (!Object.hasOwn(doc, slot)) {
-                window.addEventListener("pagehide", () => { delete doc[slot]; }, { once: true });
+            // Returning to the original URL does not restore authority. Keep
+            // one set of listeners per document, including a bfcache restore.
+            const watching = Symbol.for("rustriva.mcp.watching");
+            if (!Object.hasOwn(doc, watching)) {
+                const retire = () => { delete doc[slot]; };
+                for (const event of ["pagehide", "popstate", "hashchange"]) {
+                    window.addEventListener(event, retire, true);
+                }
+                window.navigation?.addEventListener("currententrychange", retire);
+                Object.defineProperty(doc, watching, {value: true});
             }
             delete doc[slot];
             if (!doc.body) return fail("page unavailable");

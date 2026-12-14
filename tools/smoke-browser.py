@@ -36,13 +36,35 @@ def require(condition, message):
 class Fixture(BaseHTTPRequestHandler):
     versions = itertools.count(1)
     duplicates = 0
+    change_route = threading.Event()
+    returned = threading.Event()
 
     def log_message(self, *_):
         pass
 
     def do_GET(self):
         url = urlsplit(self.path)
-        if url.path == "/duplicate":
+        if url.path == "/route":
+            title = "Route fixture"
+            body = FORM + """
+            <p>Original route</p><script>
+            fetch("/await-change").then(() => {
+                addEventListener("hashchange", () => {
+                    history.replaceState(null, "", "/route");
+                    fetch("/returned");
+                }, {once: true});
+                location.hash = "other";
+            });
+            </script>"""
+        elif url.path == "/await-change":
+            if not self.change_route.wait(timeout=20):
+                self.send_error(408)
+                return
+            title, body = "Change", ""
+        elif url.path == "/returned":
+            self.returned.set()
+            title, body = "Returned", ""
+        elif url.path == "/duplicate":
             type(self).duplicates += 1
             title, body = f"Instance {type(self).duplicates}", "<p>Disposable instance</p>"
         elif url.path in ("/form", "/other"):
@@ -176,6 +198,16 @@ def control(page, name, role):
 
 
 async def exercise_page(client, origin):
+    # The original document, address, node, label and position all survive this
+    # route change. A control observed before it must still be retired.
+    await client.call("navigate", url=origin + "/route")
+    first = await client.page("Route fixture", "Original route")
+    Fixture.change_route.set()
+    require(await asyncio.to_thread(Fixture.returned.wait, 10), "Page did not return to route")
+    await client.denied("fill", index=control(first, "Sample", "textbox"), text="stale")
+    current = await client.page("Route fixture", "Original route")
+    await client.call("fill", index=control(current, "Sample", "textbox"), text="fresh")
+    print("PASS: stale control rejected after a page-initiated same-document round trip")
     await client.call("navigate", url=origin + "/form")
     form = await client.page("Sample form", "Request ")
     await client.call("reload")

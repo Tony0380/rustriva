@@ -1,11 +1,86 @@
-# PERF-01 · Short-lived helper calibration
+# Performance probes
+
+## Hidden MCP startup
+
+[startup.py](startup.py) measures one native Rustriva process and its first
+useful synthetic document through stdio MCP. Run from the repository root
+with Python 3.11+ on a Windows or macOS desktop. Supply an existing trusted
+executable. Use `python3` on macOS and omit `.exe`.
+
+```sh
+python -I -B -S -W error bench/startup.py local/phase-2/windows-x64/rustriva.exe
+python -I -B -S -W error bench/startup.py target/release/rustriva.exe
+```
+
+Each command is a separate series. The first path was used for the Windows
+checkpoint below. Use the second command after an integrated release build
+with the default Cargo target directory. Record the actual binary hash and
+build settings for each run. The harness does not build or replace the app.
+
+One warm-up precedes 30 sequential measured launches. Each uses a new
+working and temporary directory, a disposable browser context and one
+loopback HTTP origin on an ephemeral port. The same 150-byte document is
+served with caching disabled. Only the child receives the temporary paths
+and necessary Windows system directory variables. The [smoke client](../tools/smoke-browser.py)
+handles JSON-RPC. The driver's monotonic `perf_counter_ns` markers are
+cumulative from `launch_request`, immediately before process creation.
+
+| Marker | Observation by the driver |
+| --- | --- |
+| `launched` | Process creation and stdio pipe setup returned. |
+| `mcp_discovered` | MCP initialization, initialized notification and tool discovery succeeded. |
+| `first_command` | The first browser tool returned one active blank tab. |
+| `navigate_request`, `navigate_ack` | Navigation was requested and acknowledged for that tab. A commit can occur later. |
+| `document_seen` | A snapshot matched the fixture title, text and single Start button. |
+| `click_ack`, `dom_echo` | MCP accepted a click using the fresh control index. A subsequent snapshot showed the expected changed text and button name. **The latter is the document endpoint.** |
+| `exited` | After verifying the same active tab and exact address, the driver closed stdin and observed process exit. |
+
+Each snapshot phase probes immediately, then targets 20 ms between probe
+starts without overlapping requests. Scheduling, IPC and validation affect
+the observed times. One successful fixture response, a clean exit and
+scratch cleanup are required. The interaction budget is 15 s from launch
+request. OS process creation can block. After 10 s waiting for EOF shutdown
+the driver kills only its own child and waits up to 5 s. A failure stops
+the series with exit 1 and retains the failed row. Only a complete series
+with matching executable hashes before and after has a summary and exits
+0. Invalid usage or inability to verify the run exits 2. JSON omits paths,
+ports, PIDs and page or tool replies.
+
+### Windows MCP checkpoint · 2026-12-14
+
+[Ordered samples and SHA-256 digests](windows-startup.json) from the supplied
+Windows x64 executable on build 26300, CPython 3.11.9, WebView2 development
+host. The executable's source revision, compiler flags and engine build
+were not independently established. The clock reported 100 ns resolution.
+The warm-up and all 30 measured launches passed with one fixture response
+each. No samples were excluded. Times in ms use nearest-rank p95 and the
+inclusive interquartile range.
+
+| From launch request to | Median | p95 | IQR |
+| --- | ---: | ---: | ---: |
+| Process and pipes | 4.379 | 5.021 | 0.250 |
+| MCP discovery | 266.375 | 307.522 | 19.299 |
+| First browser tool | 269.588 | 310.778 | 19.103 |
+| Matched document | 326.902 | 372.621 | 18.365 |
+| Verified click response | 329.137 | 376.021 | 20.237 |
+
+The click response ranged from 310.958 to 393.458 ms. Exit occurred as
+late as 1,417.539 ms from launch and is outside the document endpoint.
+This hidden test exercises DOM input through MCP. Visible keyboard echo,
+frame presentation and user-perceived readiness require separate replays.
+OS cache state and background load were uncontrolled. No helper inventory,
+OS trace, memory, CPU, Edge, minimal host or macOS result was collected.
+The comparative protocol
+and PERF-02 acceptance checks remain open.
+
+## PERF-01 · Short-lived helper calibration
 
 This is the synthetic part of P01.
 It checks whether a sampler sees a known set of direct children. **Browser
 comparisons remain blocked.** No browser, profile, network service, process
 inventory, external package or temporary file is needed.
 
-## Run
+### Run
 
 From the repository root with Python 3.11 or later on Windows or macOS,
 use `python3` in place of `python` if needed.
@@ -21,7 +96,7 @@ The second command is the portable CI check. For a negative control, run
 An unusually long-lived process may still be observed. The test suite also
 forces misses by placing the first tick beyond the helper deadline.
 
-## What the counts mean
+### What the counts mean
 
 - Fixture `synthetic-pipes-v1` runs two blocks, AB then BA. A and B run the
   same interpreter, [helper](helper.py) and requests. Each control starts
@@ -47,7 +122,7 @@ forces misses by placing the first tick beyond the helper deadline.
   itself can block. Exit 2 indicates invalid usage or an incomplete run.
   Output omits paths, PIDs, raw replies and exception messages.
 
-## Windows evidence · 2026-12-14
+### Windows evidence · 2026-12-14
 
 Local Windows x64 build 26300, CPython 3.11.9, base revision `b19af4f`
 with this harness. One run per mode. The reported clock resolution was
@@ -63,7 +138,7 @@ Both runs had empty standard error. The coarse run reported only
 result is claimed. These small control blocks do not establish latency
 percentiles, overhead or a performance gain.
 
-## Remaining evidence
+### Remaining evidence
 
 Repeat both modes and the tests on native macOS. The driver only knows
 its own direct children. It cannot discover detached or pre-existing
@@ -71,5 +146,14 @@ helpers, validate browser roles, or attribute CPU, memory, GPU or disk
 activity. No WPR/ETW or Instruments System Trace was collected. Independently
 reconcile process identities, creation times, exits and CPU with those OS
 traces on each platform before using the browser protocol.
-Edge, a minimal host and the full shell remain unmeasured here. Mac Edge
+Edge, a minimal host and the visible shell remain unmeasured here. Mac Edge
 launches remain suspended under M04.
+
+## Integrated Windows release
+
+The [second sample](windows-integrated.json) records the integrated Windows
+x64 binary identified by SHA-256 `fa9301e122fb22d2b1d0902cdc0c4c026734f028161998b90be8bfad2cead8c2`.
+The warm-up and all 30 measured runs passed. Launch to the verified click
+response took 329.350 ms at the median and 394.770 ms at p95. This measures a
+hidden client using stdio and a local fixture. No visible startup, resource
+usage or comparative Edge result follows from these timings.
