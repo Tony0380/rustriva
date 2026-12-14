@@ -1,4 +1,4 @@
-"""Reproduce the ENG-01 package checks and Windows control outside Cargo."""
+"""Reproduce the ENG-01 package checks and ENG-02 Windows lifecycle control."""
 
 import argparse
 from collections import Counter
@@ -172,14 +172,27 @@ def sample_helpers(pid):
     return Counter(output.decode("ascii").split())
 
 
-def check_run(status, receipt, helpers):
+def check_run(status, receipt, helpers, *, require_same_window=False):
     require(status == 0, f"control exited with code {status}")
-    require(receipt == VERSION.encode("ascii"), "missing or wrong completion receipt")
+    # Compare exact ordered events from this single run. Never infer a native
+    # tab strip from successful command dispatch or two lifecycle callbacks.
+    events = (receipt or b"").split(b"\n")
+    require(len(events) == 13 and events[4] in (b"same root", b"distinct roots"),
+            "missing or wrong completion receipt")
+    topology = events[4].decode("ascii")
+    require(events == [
+        VERSION.encode("ascii"), b"created A", b"ready A", b"created B", events[4],
+        b"ready B", b"veto A", b"retained A", b"accept A", b"closed A",
+        b"retired A", b"retained B", b"closed B",
+    ], "incomplete or inconsistent lifecycle")
     require(all(helpers[role] > 0 for role in ("renderer", "gpu-process", "utility")),
             "incomplete helper sample")
+    require(not require_same_window or topology == "same root",
+            "native duplicate used distinct top-level windows")
+    return topology
 
 
-def run(exe, root):
+def run(exe, root, *, require_same_window=False):
     root.mkdir()
     env = dict(os.environ, RUSTRIVA_CONTROL_ROOT=str(root))
     with subprocess.Popen([exe], cwd=root, env=env, stdout=subprocess.DEVNULL,
@@ -192,8 +205,10 @@ def run(exe, root):
             if child.poll() is None:
                 child.kill()
     passed = root / "passed"
-    check_run(status, passed.read_bytes() if passed.exists() else None, helpers)
-    print(f"Chrome style, restricted renderer and DOM input verified. Helpers {dict(helpers)}")
+    topology = check_run(status, passed.read_bytes() if passed.exists() else None, helpers,
+                         require_same_window=require_same_window)
+    print("Chrome style, restricted renderers, duplicate URL, close veto and "
+          f"independent form state verified. Window topology: {topology}. Helpers {dict(helpers)}")
 
 
 def main():
@@ -202,7 +217,11 @@ def main():
     parser.add_argument("--archives", type=Path, help="Reuse local CEF archives by exact name")
     parser.add_argument("--cmake", default="cmake.exe")
     parser.add_argument("--signtool", default="signtool.exe")
+    parser.add_argument("--require-same-window", action="store_true",
+                        help="Fail if the native duplicate uses another top-level window")
     args = parser.parse_args()
+    require(not args.require_same_window or args.action == "windows",
+            "same-window checks require a Windows trial")
     if args.action == "windows":
         require(sys.platform == "win32" and platform.machine().lower() == "amd64",
                 "Windows x64 required")
@@ -224,7 +243,7 @@ def main():
                 extract_windows(acquire(root, args.archives, package), subdirectory)
             exe = build(root, args.cmake, args.signtool)
             for trial in range(3):
-                run(exe, root / f"trial-{trial}")
+                run(exe, root / f"trial-{trial}", require_same_window=args.require_same_window)
 
 
 if __name__ == "__main__":

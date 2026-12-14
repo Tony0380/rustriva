@@ -54,16 +54,45 @@ class PackageTests(unittest.TestCase):
 
 
 class ObservationTests(unittest.TestCase):
+    def setUp(self):
+        self.helpers = Counter(["gpu-process", "utility", "renderer"])
+        self.receipt = (
+            probe.VERSION.encode("ascii") + b"\ncreated A\nready A\ncreated B\ndistinct roots"
+            b"\nready B\nveto A\nretained A\naccept A\nclosed A\nretired A\nretained B\nclosed B"
+        )
+
     def test_completion_requires_all_evidence(self):
-        helpers = Counter(["gpu-process", "utility", "renderer"])
-        receipt = probe.VERSION.encode("ascii")
-        probe.check_run(0, receipt, helpers)
-        for status, value in ((0, None), (0, b"wrong"), (21, receipt)):
+        for status, value in ((0, None), (0, b"wrong"), (21, self.receipt),
+                              (0, probe.VERSION.encode("ascii"))):
             with self.assertRaises(ValueError):
-                probe.check_run(status, value, helpers)
-        for role in helpers:
+                probe.check_run(status, value, self.helpers)
+        for role in self.helpers:
             with self.subTest(role=role), self.assertRaises(ValueError):
-                probe.check_run(0, receipt, helpers - Counter([role]))
+                probe.check_run(0, self.receipt, self.helpers - Counter([role]))
+
+    def test_strict_window_gate(self):
+        self.assertEqual(probe.check_run(0, self.receipt, self.helpers), "distinct roots")
+        with self.assertRaisesRegex(ValueError, "distinct top-level"):
+            probe.check_run(0, self.receipt, self.helpers, require_same_window=True)
+        same = self.receipt.replace(b"distinct roots", b"same root")
+        self.assertEqual(probe.check_run(0, same, self.helpers, require_same_window=True),
+                         "same root")
+
+    def test_reject_event_gaps_reordering_and_cross_target_callbacks(self):
+        events = self.receipt.split(b"\n")
+        for i in range(len(events)):
+            with self.subTest(missing=i), self.assertRaises(ValueError):
+                probe.check_run(0, b"\n".join(events[:i] + events[i+1:]), self.helpers)
+        for invalid in (
+            self.receipt.replace(b"veto A\nretained A", b"retained A\nveto A"),
+            self.receipt.replace(b"closed A", b"closed B"),
+            self.receipt.replace(b"distinct roots", b"unknown"),
+            self.receipt.replace(b"created B", b"created A"),
+            self.receipt + b"\nclosed B",
+            b"changed" + self.receipt,
+        ):
+            with self.subTest(receipt=invalid), self.assertRaises(ValueError):
+                probe.check_run(0, invalid, self.helpers)
 
 
 if __name__ == "__main__":

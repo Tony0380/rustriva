@@ -1,7 +1,7 @@
-# ENG-01 · Packaged CEF control
+# ENG-01 and ENG-02 · Packaged CEF control
 
 This isolated experiment tests the host study
-at repository baseline `b19af4f`. It has no Cargo dependency, product window,
+from repository baseline `b19af4f`. It has no Cargo dependency, product window,
 agent endpoint or access to a daily browser profile. It runs only the embedded
 synthetic fixture. Leave the stock `cefsimple` binary closed. It has a remote
 default page and is built only to compare SDK packaging.
@@ -33,7 +33,10 @@ python -B native/cef/probe.py windows --cmake $cmake --signtool $sign
 ```
 
 `windows` fetches 517 MB, builds the stock sample and the instrumented client
-DLL in Release mode, and runs three hidden trials. Each has a fresh data root.
+DLL in Release mode, and runs three isolated trials. Each has a fresh data root.
+The initial Views window stays hidden. A native duplicate may briefly appear
+before the probe identifies and hides its own second window. Append
+`--require-same-window` to fail when the two pages use separate Win32 roots.
 The SDK grants its required LPAC read/execute access to the disposable output
 folders only. The runner removes its work directory at exit. Either archive
 check accepts `--archives DIR` to reuse files under their original names.
@@ -57,7 +60,56 @@ and [distribution signing](https://github.com/chromiumembedded/cef/blob/89004482
 remain separate gates. Retain the CEF and Chromium licenses and third-party
 notices in any future distribution. No SDK files are vendored here.
 
-## Evidence on 2026-12-14
+## ENG-02 · Duplicate pages and close veto on 2026-12-14
+
+The Windows control at `14e17ec` passed again before the new experiment.
+The extended [client](control_win.cc) then passed **three of three** Windows
+x64 trials on the same CEF pin. Each OS sample found one GPU, two utility
+and three renderer processes. The following observations came from each
+trial, with a new cache directory and no extension or debugging connection.
+
+1. A trusted synthetic R key populated page A and installed a beforeunload
+   handler. The probe resolved [IDC_DUPLICATE_TAB](https://github.com/chromium/chromium/blob/5ff9b21a37fbc784561076fb23670ae4694bb605/chrome/app/chrome_command_ids.h#L50)
+   by name, checked availability and used the [Chrome command API](https://github.com/chromiumembedded/cef/blob/89004482e7003e635a6178275ac8c294c1512103/include/cef_browser.h#L1067-L1088).
+2. The second creation callback identified B. Both loaded the exact same
+   embedded URL. Both reported Chrome style and restricted main-frame
+   renderers. Their [running CEF identities](https://github.com/chromiumembedded/cef/blob/89004482e7003e635a6178275ac8c294c1512103/include/cef_browser.h#L124-L138)
+   differed and their request contexts shared storage. A fixed fixture
+   script set B's input to a different value.
+3. The first ordinary close of A invoked the CEF beforeunload callback.
+   The probe canceled it. A trusted V key confirmed A's original value
+   survived. The second request received explicit acceptance. After
+   `OnBeforeClose` returned, lookup by A's ID yielded no valid browser.
+   B still held its independent input value and then closed normally.
+4. The post-shutdown receipt contains the version and ordered synthetic
+   labels only. The reader rejected every single-line omission from all
+   three receipts. Six offline tests include wrong-target, out-of-order,
+   missing and extra events. This tests detection during receipt replay.
+   Live model resynchronization after event loss remains untested.
+
+**Same-window gate failed.** All three duplicates had different
+process-owned Win32 root windows from their originals. A separate strict
+trial stopped with `native duplicate used distinct top-level windows`.
+This result applies to this Views host and command. Same-strip membership,
+ordering and cross-window transfer remain unproven. In an exploratory run
+the copied page did not acknowledge direct D-key injection even with a focus
+request. The fixed script above proves document state only. It provides no
+keyboard-routing evidence on B.
+
+| Capability | Windows x64 | macOS arm64 |
+| --- | --- | --- |
+| Sandboxed Chrome-style CEF control | Verified in the local development package | SDK hashes and headers only |
+| Same-URL identities, canceled and accepted close, survivor state | Passed | Native run pending |
+| One top-level window for this duplicate command | Failed | Native run pending |
+| Companion enumeration, ordering, transfer and worker restart | Extension disabled in this direct control | Native run pending |
+
+Next, repeat with a normal Chrome tab strip and a dedicated local test
+origin for the first-party companion. Compare native membership, ordering
+and selection after an event gap and service-worker restart. Keep the
+direct probe independent. The hosted WKWebView checks exercise a separate
+engine. They do not qualify CEF on macOS.
+
+## ENG-01 · Original package evidence on 2026-12-14
 
 - **Windows 11 Pro x64, build 26300.** MSVC 19.44, SDK 10.0.26100.0,
   CMake 3.31.6. Windows reported valid Spotify AB signatures on the signed
