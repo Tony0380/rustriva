@@ -17,6 +17,7 @@ pub use desktop::{
     valid_color, valid_name, valid_order,
 };
 pub mod favorites;
+pub mod history;
 pub mod import;
 mod profile;
 pub use profile::{Command, ProfileCommit, ProfileIntent, ProfileReceipt, ProfileStore, Recovered};
@@ -127,7 +128,10 @@ impl Store {
         if profile == 0 {
             return Err(StoreError::InvalidId);
         }
-        if import::reserved(directory) || favorites::reserved(directory) {
+        if import::reserved(directory)
+            || favorites::reserved(directory)
+            || history::reserved(directory)
+        {
             return Err(StoreError::RecoveryRequired);
         }
         let lock = directory.join("profile.lock");

@@ -13,7 +13,7 @@
   <a href="docs/migration.md">Migration</a>
 </p>
 
-**Developer preview 0.5.0.** Rustriva brings Edge-style tabs and workspaces to a Rust browser shell with built-in MCP support. The current build renders pages with WebView2 on Windows and WKWebView on macOS. Use test data while the browser is in development.
+**Developer preview 0.6.0.** Rustriva brings Edge-style tabs and workspaces to a Rust browser shell with built-in MCP support. The current build renders pages with WebView2 on Windows and WKWebView on macOS. Use test data while the browser is in development.
 
 ## Features
 
@@ -21,6 +21,7 @@
 - Create, rename and delete workspaces. Pin and reorder tabs, organize them in colored groups and collapse groups you want to set aside.
 - Work across multiple windows in two local profiles, or open a temporary private window. Move unloaded tabs and workspaces between windows.
 - Save, rename and open local favorites independently in each regular profile.
+- Use vertical tabs, view two loaded tabs side by side, read article text and reopen pages from local history.
 - Restore window layouts, active tabs, language and compact mode automatically. Restored pages load on demand.
 - Control an isolated browser session through 14 built-in [MCP tools](docs/mcp.md) over stdio or authenticated loopback HTTP.
 - [Import Edge favorites and saved Rustriva sessions](docs/migration.md) into a separate local collection. Browse individual items, open a page in isolation or undo a batch.

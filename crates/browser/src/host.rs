@@ -6,6 +6,7 @@ mod privacy;
 mod worker;
 
 use crate::{
+    desktop_features::{DesktopFeatures, content_geometry},
     engine::{Controller, Read},
     import,
     options::{Access, Check, Options, address, origin},
@@ -49,7 +50,15 @@ enum Message {
     Shell(String),
     Agent(Action, Reply, Instant),
     Changed(u32),
-    Shortcut(u32, Arc<()>, u64, &'static str),
+    Shortcut(u32, Arc<Activation>, u64, &'static str),
+    Visited(u32, Arc<Activation>, String),
+    ReaderResult {
+        id: u32,
+        view: Arc<Activation>,
+        document: u64,
+        capture: u64,
+        payload: String,
+    },
     Title(Read, String),
     Document(Read, Option<String>, Value, Reply, Instant),
     ImportResult(Value),
@@ -131,7 +140,7 @@ fn queued_shortcuts_retire_on_reactivation_and_focus_loss() {
 
 struct Host {
     views: HashMap<u32, WebView>,
-    shortcuts: HashMap<u32, Arc<()>>,
+    shortcuts: HashMap<u32, Arc<Activation>>,
     activation: Activation,
     policy: Policy,
     favorites_dialog: bool,
@@ -152,6 +161,9 @@ struct Host {
     session: Session,
     controller: Controller,
     visible: Option<u32>,
+    secondary: Option<u32>,
+    features: DesktopFeatures,
+    desktop_dialog: bool,
     disposable: bool,
     imports: Option<worker::Worker>,
     import_path: PathBuf,
@@ -253,6 +265,8 @@ fn branding() -> Result<(Icon, String), String> {
         .map_err(|_| FAILED)?;
     let html = include_str!("shell.html")
         .replace("/*SHELL_STYLE*/", include_str!("shell.css"))
+        .replace("/*DESKTOP_STYLE*/", include_str!("desktop-surfaces.css"))
+        .replace("/*DESKTOP_CODE*/", include_str!("desktop-surfaces.js"))
         .replace("/*SHELL_LABELS*/", include_str!("labels.js"))
         .replace("/*SHELL_CODE*/", include_str!("shell.js"))
         .replace("LOGO_BASE64", &STANDARD.encode(buffer.into_inner()));
@@ -281,6 +295,7 @@ pub fn run(options: Options) -> Result<(), String> {
     match options.check {
         Some(Check::DesktopSeed(port)) => return recovery::desktop_seed(port),
         Some(Check::Desktop(port)) => return recovery::desktop(port),
+        Some(Check::Surfaces(port)) => return recovery::surfaces(port),
         Some(Check::Profiles(port)) => return privacy::run(port),
         Some(Check::Recovery(port)) => return recovery::run(port),
         Some(Check::Seed(port)) => return recovery::seed(port),
@@ -410,6 +425,9 @@ fn desktop(options: Options, dir: &std::path::Path, policy: Policy) -> Result<()
         session: Session::from_book(book),
         controller: Controller::default(),
         visible: None,
+        secondary: None,
+        features: DesktopFeatures::default(),
+        desktop_dialog: false,
         #[cfg(target_os = "macos")]
         filter,
         disposable: agent || check,
@@ -544,7 +562,7 @@ fn desktop(options: Options, dir: &std::path::Path, policy: Policy) -> Result<()
 
 impl Host {
     fn dialog(&self) -> bool {
-        self.import_dialog || self.favorites_dialog
+        self.import_dialog || self.favorites_dialog || self.desktop_dialog
     }
     fn can_move_workspace(&self) -> bool {
         self.session.spaces.len() > 1
@@ -559,13 +577,32 @@ impl Host {
         self.session.space().tabs.len() > 1 && !self.views.contains_key(&self.session.tab().id)
     }
     fn layout(&self) {
-        let _ = self.toolbar.set_bounds(bounds(
-            &self.window,
-            false,
-            self.dialog() || self.visible.is_none(),
-        ));
-        if let Some(view) = self.visible.and_then(|id| self.views.get(&id)) {
-            let _ = view.set_bounds(bounds(&self.window, true, false));
+        let visible = !self.dialog();
+        let expanded = !visible || self.visible.is_none() || self.features.vertical;
+        let _ = self
+            .toolbar
+            .set_bounds(bounds(&self.window, false, expanded));
+        let size = self
+            .window
+            .inner_size()
+            .to_logical::<u32>(self.window.scale_factor());
+        let geometry =
+            content_geometry(size.width, self.features.vertical, self.secondary.is_some());
+        let height = size.height.saturating_sub(BAR).max(1);
+        let panes = [
+            (self.visible, Some((geometry.x, geometry.primary_width))),
+            (self.secondary, geometry.secondary),
+        ];
+        for (id, placement) in panes {
+            if let Some(view) = id.and_then(|id| self.views.get(&id)) {
+                if let Some((x, width)) = placement {
+                    let _ = view.set_bounds(Rect {
+                        position: LogicalPosition::new(x, BAR).into(),
+                        size: ViewSize::new(width.max(1), height).into(),
+                    });
+                }
+                let _ = view.set_visible(visible && placement.is_some());
+            }
         }
     }
 
@@ -576,15 +613,27 @@ impl Host {
     fn send_state(&mut self) -> Result<(), String> {
         let id = self.session.tab().id;
         let next = self.views.contains_key(&id).then_some(id);
-        if self.visible != next {
+        self.features.reconcile(&self.session);
+        let peer = self
+            .features
+            .panes(&self.session)
+            .filter(|_| next.is_some())
+            .map(|pair| pair[1])
+            .filter(|peer| self.views.contains_key(peer));
+        if self.visible != next || self.secondary != peer {
             self.activation.invalidate();
-            if let Some(old) = self.visible.and_then(|id| self.views.get(&id)) {
-                let _ = old.set_visible(false);
+            for old in [self.visible, self.secondary].into_iter().flatten() {
+                if Some(old) != next
+                    && Some(old) != peer
+                    && let Some(view) = self.views.get(&old)
+                {
+                    let _ = view.set_visible(false);
+                }
             }
             self.visible = next;
+            self.secondary = peer;
             self.layout();
-            if let Some(view) = self.views.get(&id) {
-                let _ = view.set_visible(!self.dialog());
+            if next.is_some() {
                 // Refresh the page separately from the durable layout projection.
                 let _ = self.proxy.send_event(Message::Changed(id));
             } else {
@@ -592,6 +641,18 @@ impl Host {
             }
         }
         let view = self.views.get(&id);
+        let desktop = matches!(self.role, Role::Regular(_)).then(|| {
+            let candidates: Vec<_> = self
+                .session
+                .space()
+                .tabs
+                .iter()
+                .filter(|tab| next.is_some() && tab.id != id && self.views.contains_key(&tab.id))
+                .map(|tab| tab.id)
+                .collect();
+            json!({"vertical": self.features.vertical, "split": peer,
+                   "splitCandidates": candidates, "canRead": next.is_some()})
+        });
         let locale = &self.session.language;
         let messages = [
             Command::Back,
@@ -616,7 +677,7 @@ impl Host {
    "forward":view.is_some_and(|v|v.can_go_forward().unwrap_or(false)),
    "agent":self.role==Role::Agent,"language":locale,"labels":messages,
    "intent":(self.intent!=0).then(||self.intent.to_string()),"windowId":self.window_id,"windows":self.window_list,"persistence":self.persistence,
-   "profile":self.role.profile().unwrap_or(0) as u8,
+   "profile":self.role.profile().unwrap_or(0) as u8,"desktop":desktop,
    "private":self.role==Role::Private,"isolated":self.role==Role::Isolated});
         self.toolbar
             .evaluate_script(&format!("window.render?.({state})"))
@@ -692,21 +753,45 @@ impl Host {
             let load = self.proxy.clone();
             let title = self.proxy.clone();
             let access = self.access.clone();
+            let regular = matches!(self.role, Role::Regular(_));
+            let token = Arc::new(Activation::default());
+            let document = token.clone();
+            #[cfg(target_os = "macos")]
+            let history_token = token.clone();
             let builder = content_builder(&mut self.context, self.disposable, store_id(self.role))
                 .with_bounds(bounds(&self.window, true, false))
                 .with_visible(false)
-                .with_navigation_handler(move |s| access.allows(&s))
-                .with_on_page_load_handler(move |_, _| {
+                .with_navigation_handler(move |s| {
+                    if !access.allows(&s) {
+                        return false;
+                    }
+                    document.invalidate();
+                    true
+                })
+                .with_on_page_load_handler(move |event, url| {
                     let _ = load.send_event(Message::Changed(id));
+                    #[cfg(target_os = "macos")]
+                    if regular && matches!(event, wry::PageLoadEvent::Finished) {
+                        let _ = load.send_event(Message::Visited(id, history_token.clone(), url));
+                    }
+                    #[cfg(windows)]
+                    let _ = (event, url);
                 })
                 .with_document_title_changed_handler(move |_| {
                     let _ = title.send_event(Message::Changed(id));
                 });
             // Configure native permissions, accelerators and filters before the first load.
             let view = builder.build_as_child(&self.window).map_err(|_| FAILED)?;
-            let regular = matches!(self.role, Role::Regular(_));
-            let token = Arc::new(());
             if regular {
+                #[cfg(windows)]
+                {
+                    let route = self.proxy.clone();
+                    let identity = token.clone();
+                    rustriva_webview2_filter::navigation::on_success(&view, move |url| {
+                        let _ = route.send_event(Message::Visited(id, identity.clone(), url));
+                    })
+                    .map_err(|_| "Cannot attach browser history controls.")?;
+                }
                 let route = self.proxy.clone();
                 let lifetime = token.clone();
                 let activation = self.activation.clone();
@@ -872,9 +957,6 @@ impl Host {
         }
         self.activation.invalidate();
         self.import_dialog = !view.is_null();
-        if let Some(tab) = self.visible.and_then(|id| self.views.get(&id)) {
-            let _ = tab.set_visible(!self.dialog());
-        }
         self.layout();
         let _ = self.toolbar.focus();
         let _ = self
@@ -1012,7 +1094,10 @@ impl Host {
                         .evaluate_script(&format!("if (state?.intent === '{}' && state.active === {id}) window.browserShortcut?.({})", self.intent, json!(name)));
                 }
             }
-            Message::Quit(_) | Message::Routed(_, _) => {}
+            Message::ReaderResult { .. }
+            | Message::Visited(..)
+            | Message::Quit(_)
+            | Message::Routed(_, _) => {}
         }
     }
 }

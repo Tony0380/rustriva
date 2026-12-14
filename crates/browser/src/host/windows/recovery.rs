@@ -17,6 +17,12 @@ pub(super) enum Scenario {
         ready: bool,
         done: bool,
     },
+    Surfaces {
+        port: u16,
+        started: bool,
+        projected: bool,
+        done: bool,
+    },
     Restart {
         port: u16,
         seen: HashSet<u32>,
@@ -113,6 +119,61 @@ pub(in crate::host) fn open(port: u16) -> Result {
     Ok(())
 }
 
+pub(in crate::host) fn surfaces(port: u16) -> Result {
+    let dir = scratch()?;
+    let mut test = Scenario::Surfaces {
+        port,
+        started: false,
+        projected: false,
+        done: false,
+    };
+    let result = super::run(dir.path().to_owned(), 1, &mut test);
+    privacy::remove(dir.path())?;
+    result?;
+    test.finish()?;
+    println!("PASS: two native panes, vertical tabs, reader, history open and confirmed clear");
+    Ok(())
+}
+
+fn verify_panes(host: &Host) -> Result {
+    let expected = crate::desktop_features::content_geometry(
+        host.window
+            .inner_size()
+            .to_logical::<u32>(host.window.scale_factor())
+            .width,
+        true,
+        true,
+    );
+    let (x, width) = expected.secondary.ok_or(FAILED)?;
+    let primary = host
+        .visible
+        .and_then(|id| host.views.get(&id))
+        .ok_or(FAILED)?;
+    let secondary = host
+        .secondary
+        .and_then(|id| host.views.get(&id))
+        .ok_or(FAILED)?;
+    let scale = host.window.scale_factor();
+    for (view, x, width) in [
+        (primary, expected.x, expected.primary_width),
+        (secondary, x, width),
+    ] {
+        let rect = view.bounds().map_err(|_| FAILED)?;
+        let position = rect.position.to_logical::<u32>(scale);
+        let size = rect.size.to_logical::<u32>(scale);
+        if position.x.abs_diff(x) > 1
+            || position.y.abs_diff(BAR) > 1
+            || size.width.abs_diff(width) > 1
+        {
+            return Err("The native panes did not match the requested layout.".into());
+        }
+    }
+    if std::ptr::eq(primary, secondary) || primary.url().ok() != secondary.url().ok() {
+        return Err("The native panes did not preserve the duplicate address.".into());
+    }
+    Ok(())
+}
+
 impl Scenario {
     pub(super) fn policy(&self) -> Policy {
         if let Self::Regular { policy, .. } = self {
@@ -125,6 +186,9 @@ impl Scenario {
         match self {
             Self::Regular { external, .. } => external.clone(),
             Self::Desktop { port, .. } => Some(format!("http://127.0.0.1:{port}/favorite")),
+            Self::Surfaces { port, .. } => {
+                Some(format!("http://127.0.0.1:{port}/article?sample=1#heading"))
+            }
             _ => None,
         }
     }
@@ -133,6 +197,7 @@ impl Scenario {
             Self::Regular { .. } => None,
             Self::Restart { port: p, .. }
             | Self::Desktop { port: p, .. }
+            | Self::Surfaces { port: p, .. }
             | Self::Seed(p)
             | Self::Restore { port: p, .. }
             | Self::Open { port: p, .. } => Some(*p),
@@ -158,6 +223,11 @@ impl Scenario {
         match self {
             Self::Restart { seen, .. } if seen.len() == 2 => Ok(()),
             Self::Regular { .. } | Self::Desktop { done: true, .. } => Ok(()),
+            Self::Surfaces {
+                projected: true,
+                done: true,
+                ..
+            } => Ok(()),
             Self::Open {
                 approved: true,
                 opened: true,
@@ -195,6 +265,48 @@ impl Scenario {
         };
         match self {
             Self::Regular { .. } => {}
+            Self::Surfaces {
+                started,
+                projected,
+                done,
+                ..
+            } => {
+                let host = b.host_mut(key)?;
+                if text == "ready" && !*started {
+                    *started = true;
+                    host.send_state()?;
+                    host.toolbar
+                        .evaluate_script(include_str!("../../check-surfaces.js"))
+                        .map_err(|_| FAILED)?;
+                    return Ok(Some(false));
+                }
+                if text == "surfaces-project" {
+                    verify_panes(host)?;
+                    *projected = true;
+                    host.toolbar
+                        .evaluate_script("window.surfacesProjected = true")
+                        .map_err(|_| FAILED)?;
+                    return Ok(Some(false));
+                }
+                if text == "surfaces-ok" && *projected {
+                    if host.desktop_dialog || !host.features.vertical || host.secondary.is_some() {
+                        return Err(FAILED.into());
+                    }
+                    *done = true;
+                    return Ok(Some(true));
+                }
+                if let Some(stage) = text.strip_prefix("surfaces-failed:") {
+                    return Err(match stage {
+                        "start" => "The reader fixture did not load.",
+                        "split" => "The split check did not reach both panes.",
+                        "reader" => "The reader projection did not match the fixture.",
+                        "history" => "The history projection did not match the fixture.",
+                        "clear" => "The clear-history confirmation check failed.",
+                        _ => FAILED,
+                    }
+                    .into());
+                }
+            }
             Self::Restart { port, seen } => {
                 if text == "ready" {
                     verify_books(&b.profiles[&2].control, *port)?;

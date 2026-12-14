@@ -10,6 +10,7 @@ use tao::event_loop::EventLoopWindowTarget;
 use tempfile::TempDir;
 
 mod favorites;
+mod features;
 pub(super) mod recovery;
 use recovery::Scenario;
 
@@ -20,6 +21,7 @@ struct ProfileWindows {
     control: Desktop,
     favorites_identity: Option<u128>,
     favorites: Option<rustriva_store::favorites::Favorites>,
+    history: Option<rustriva_store::history::History>,
     directory: PathBuf,
     // OS close suspends a saved window. Only confirmed Forget removes it.
     suspended: HashSet<u32>,
@@ -184,6 +186,7 @@ impl Browser {
                 control,
                 favorites: None,
                 favorites_identity: None,
+                history: None,
                 directory: base,
                 suspended: HashSet::new(),
             },
@@ -249,6 +252,9 @@ impl Browser {
             session: Session::from_book(book),
             controller: Controller::default(),
             visible: None,
+            secondary: None,
+            features: DesktopFeatures::default(),
+            desktop_dialog: false,
             #[cfg(target_os = "macos")]
             filter: None,
             disposable,
@@ -331,6 +337,9 @@ impl Browser {
                     if state != "applied" && h.favorites_dialog {
                         let _ = h.favorite_result(Value::Null);
                     }
+                    if state != "applied" && h.desktop_dialog {
+                        let _ = h.close_desktop_feature();
+                    }
                     h.intent = h.intent.saturating_add(1);
                     h.persistence = state;
                     h.render()
@@ -372,6 +381,9 @@ impl Browser {
             if changed {
                 if h.favorites_dialog {
                     h.favorite_result(Value::Null)?;
+                }
+                if h.desktop_dialog {
+                    h.close_desktop_feature()?;
                 }
                 h.controller.invalidate();
                 let mut next = Session::from_book(book.clone());
@@ -541,6 +553,16 @@ impl Browser {
         let action = match event {
             Message::OpenImport(url) => self.open_import(target, key, &url),
             Message::Shell(raw) => self.received(target, key, &raw),
+            Message::Visited(id, view, url) => self.visited(key, id, &view, &url),
+            Message::ReaderResult {
+                id,
+                view,
+                document,
+                capture,
+                payload,
+            } => self
+                .host_mut(key)?
+                .reader_result(id, &view, document, capture, &payload),
             other => {
                 self.host_mut(key)?.handle(other);
                 self.save(key)
@@ -572,6 +594,9 @@ impl Browser {
             h.render();
             if h.favorites_dialog || raw.contains("favorite") {
                 h.favorite_result(Value::Null)?;
+            }
+            if h.desktop_dialog || raw.contains("\"desktop\":") {
+                h.close_desktop_feature()?;
             }
             h.notice("staleAction");
             return Ok(());
@@ -619,6 +644,12 @@ impl Browser {
         }
         if raw == "ready" {
             h.render();
+            return Ok(());
+        }
+        if let Some(command) = crate::desktop_features::Command::parse(raw).map_err(|_| FAILED)? {
+            return self.desktop_feature(target, key, p, command);
+        }
+        if h.desktop_dialog {
             return Ok(());
         }
         if h.favorites_dialog

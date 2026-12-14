@@ -3,6 +3,7 @@
 pub mod local;
 pub mod provisioning;
 pub mod synthetic;
+pub mod website;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Audience {

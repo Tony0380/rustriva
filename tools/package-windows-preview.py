@@ -58,7 +58,8 @@ def main():
                 b"folders=3 favorites=4 skipped_links=1"):
             sys.exit("Inspector failed to read the synthetic export.")
         for script in ("tools/smoke-browser.py", "tools/check-isolation.py",
-                       "tools/check-profiles.py", "tools/check-open.py", "tools/check-desktop.py"):
+                       "tools/check-profiles.py", "tools/check-open.py", "tools/check-desktop.py",
+                       "tools/check-desktop-surfaces.py"):
             print(check(sys.executable, "-I", "-B", "-S", script, browser,
                         timeout=320).decode("utf-8").strip())
         check(sys.executable, "-I", "-B", "-S", "-W", "error", "bench/import_workload.py",

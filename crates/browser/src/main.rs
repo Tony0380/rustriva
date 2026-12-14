@@ -4,6 +4,8 @@
 #[cfg(any(windows, target_os = "macos", test))]
 mod controller;
 #[cfg(any(windows, target_os = "macos", test))]
+mod desktop_features;
+#[cfg(any(windows, target_os = "macos", test))]
 mod engine;
 #[cfg(any(windows, target_os = "macos"))]
 mod host;

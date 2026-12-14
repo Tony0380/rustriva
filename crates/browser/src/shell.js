@@ -899,12 +899,15 @@ bar.onpointerdown = event => {
     const handle = event.target.closest(".choose");
     if (handle && event.button === 0 && event.isPrimary) {
         handle.setPointerCapture(event.pointerId);
-        drag = { pointer: event.pointerId, x: event.clientX, box: handle.closest(".tab") };
+        const vertical = Boolean(state.desktop?.vertical);
+        drag = { pointer: event.pointerId, vertical, position: vertical ? event.clientY : event.clientX,
+            box: handle.closest(".tab") };
     }
 };
 bar.onpointermove = event => {
     if (drag?.pointer !== event.pointerId) return;
-    if (!drag.moved && Math.abs(event.clientX - drag.x) < 6) return;
+    const position = drag.vertical ? event.clientY : event.clientX;
+    if (!drag.moved && Math.abs(position - drag.position) < 6) return;
     drag.moved = true;
     drag.box.classList.add("dragging");
     const from = Number(drag.box.dataset.index);
@@ -938,6 +941,7 @@ function visibleTabs() {
 
 function tabList(changed) {
     const x = bar.scrollLeft;
+    const y = bar.scrollTop;
     const focusKey = !changed && bar.contains(document.activeElement) && document.activeElement.id;
     bar.setAttribute("aria-label", labels.tabs);
     bar.replaceChildren();
@@ -992,6 +996,7 @@ function tabList(changed) {
         bar.append(box);
     }
     bar.scrollLeft = x;
+    bar.scrollTop = y;
     if (focusKey) (byId(focusKey) || bar.querySelector(".active .choose")).focus();
     updateOverflow();
 }
@@ -1109,6 +1114,7 @@ window.render = next => {
         updateOverflow();
         revealTab();
     }
+    window.renderDesktopFeatures?.(state);
     if (favoritesDialog.open) return;
     if (needsRepair() && prev?.persistence !== state.persistence && !importDialog.open) {
         if (panel?.row !== byId("window-actions")) windowButton.click();
@@ -1149,7 +1155,8 @@ for (const id of ["back", "forward", "reload"]) byId(id).onclick = () => send(id
 
 // The content view and the toolbar use the same commands and modal guards.
 window.browserShortcut = command => {
-    if (!state || needsRepair() || importDialog.open || importPending || favoritesDialog.open || favoritePending) return;
+    if (!state || needsRepair() || importDialog.open || importPending || favoritesDialog.open || favoritePending
+        || window.desktopFeatureActive?.()) return;
     switch (command) {
         case "address":
             hidePanel();

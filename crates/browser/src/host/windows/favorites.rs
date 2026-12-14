@@ -59,9 +59,6 @@ impl Host {
         if !self.favorites_dialog {
             self.bookmark = None;
         }
-        if let Some(view) = self.visible.and_then(|id| self.views.get(&id)) {
-            view.set_visible(!self.dialog()).map_err(|_| FAILED)?;
-        }
         self.layout();
         let _ = self.toolbar.focus();
         self.toolbar

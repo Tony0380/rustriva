@@ -2,6 +2,7 @@
 #![cfg(windows)]
 
 pub mod accelerators;
+pub mod navigation;
 
 use webview2_com::{
     CoTaskMemPWSTR,
