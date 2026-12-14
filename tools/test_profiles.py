@@ -48,8 +48,8 @@ class Profiles(unittest.TestCase):
     def test_listener_checks_order_headers_replacement_and_final_cleanup(self):
         with tempfile.TemporaryDirectory() as work:
             sandbox = isolation.Sandbox(Path(work).resolve())
-            with profiles.listener(sandbox) as site:
-                with tempfile.TemporaryDirectory(dir=sandbox.scratch, prefix="rustriva-profiles-") as tmp:
+            with tempfile.TemporaryDirectory(dir=sandbox.scratch, prefix="rustriva-profiles-") as tmp:
+                with profiles.listener(sandbox) as site:
                     root = Path(tmp)
                     make_tree(root)
                     for path, cookies in requests(site.sequence):
@@ -66,8 +66,10 @@ class Profiles(unittest.TestCase):
                                 self.assertIn(b"localStorage.getItem", response.read())
                         finally:
                             connection.close()
-                    with self.assertRaisesRegex(Rejected, "survived shutdown"):
-                        site.verify(process())
+                # The last 204 is visible to the client before the handler
+                # records its completion. Join all responders, as in main().
+                with self.assertRaisesRegex(Rejected, "survived shutdown"):
+                    site.verify(process())
             site.verify(process())
             self.assertEqual(site.sequence.summary(),
                              "documents=11 verified=11 with_cookie=15 without_cookie=7 cookie_mismatches=0")
