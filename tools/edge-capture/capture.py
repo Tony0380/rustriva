@@ -31,6 +31,10 @@ class Failure(Exception):
     """Fixed diagnostics only. Never include a path, URL, title or captured body."""
 
 
+class SignatureFailure(Failure):
+    """Signed vendor build is ineligible. Stop before creating a profile."""
+
+
 def require(condition, reason="Unexpected fixture state"):
     if not condition:
         raise Failure(reason)
@@ -49,12 +53,15 @@ def mac_preflight(app, executable):
         if result.returncode:
             category = "verification error"
             for marker in (b"code or signature have been modified", b"invalid signature",
-                           b"does not satisfy", b"not signed", b"resource envelope",
-                           b"unrecognized", b"no usable signature"):
+                           b"does not satisfy", b"failed to satisfy", b"not signed",
+                           b"resource envelope", b"sealed resource", b"unrecognized",
+                           b"no usable signature", b"not valid for use", b"ambiguous",
+                           b"internal error", b"syntax error", b"no such file"):
                 if marker in result.stderr.lower():
                     category = marker.decode("ascii")
                     break
-            raise Failure(f"Edge arm64 {kind} signature check ({result.returncode}, {category})")
+            raise SignatureFailure(
+                f"Edge arm64 {kind} signature check ({result.returncode}, {category})")
     for name in ("UserDataDir", "DiskCacheDir", "RoamingProfileLocation",
                  "CloudManagementEnrollmentToken"):
         result = subprocess.run(["/usr/bin/defaults", "read", domain, name],
@@ -119,8 +126,9 @@ def temporary_root():
             require(root.resolve() == root and root.parent == parent and
                     os.path.samestat(identity, root.lstat()) and
                     not any(item.name not in ("profile", "extension", "session.json")
-                            or item.is_symlink() or (sys.platform == "win32" and
-                            item.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+                            or item.is_symlink()
+                            or (sys.platform == "win32" and item.lstat().st_file_attributes
+                                & stat.FILE_ATTRIBUTE_REPARSE_POINT)
                             for item in root.iterdir()), "Unrecognized workspace")
             try:
                 shutil.rmtree(root)
@@ -326,10 +334,8 @@ def verify(result, root):
     inspect(root, after, False)
 
 
-def main():
-    require(sys.argv[1:] == ["--run"], "Use --run to launch a disposable Edge fixture")
+def trial(browser, version):
     require(INSPECTOR.is_file(), "Build the release inspector first")
-    browser, version = installation()
     with temporary_root() as root:
         observed = capture(browser, root)
         verify(observed, root)
@@ -340,7 +346,8 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        require(sys.argv[1:] == ["--run"], "Use --run to launch a disposable Edge fixture")
+        trial(*installation())
     except Failure as error:
         sys.exit(f"FAIL {error}")
     except (OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError, IndexError):

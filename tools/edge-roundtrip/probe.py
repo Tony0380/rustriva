@@ -9,9 +9,7 @@ sys.path.insert(0, str(HERE.parent / "edge-capture"))
 import capture
 
 
-def main():
-    capture.require(sys.argv[1:] == ["--run"], "Use --run for an isolated local trial")
-    browser, version = capture.installation()
+def trial(browser, version):
     with capture.temporary_root() as root:
         observed = capture.capture(browser, root, worker=HERE / "worker.js",
                                    permissions=("tabGroups", "bookmarks"))
@@ -26,7 +24,8 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        capture.require(sys.argv[1:] == ["--run"], "Use --run for an isolated local trial")
+        trial(*capture.installation())
     except capture.Failure as error:
         sys.exit(f"FAIL {error}")
     except (OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError, IndexError):
