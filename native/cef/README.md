@@ -21,6 +21,16 @@ python -B native/cef/probe.py mac-sdk
 of its Release framework and sandbox dylib on any build machine. It does
 not load the framework, inspect a local browser or certify a signed bundle.
 
+On Apple silicon with full Xcode and CMake, run
+`python3 -I -B -S native/cef/probe.py macos`. This builds the same control
+inside the verified SDK's sample bundle layout, replaces both entry points
+in the temporary tree, and checks ad hoc arm64 seals before launching.
+Each helper must initialize the CEF sandbox before loading the library.
+The renderer reports successful initialization. Effective OS restrictions
+still need independent verification. Neither the system browser nor any
+distribution signing identity participates. Use `--require-same-window`
+to turn a distinct Cocoa window into a failing topology check.
+
 On Windows x64, use a Visual Studio 2022 C++ toolchain, CMake 3.21+ and the
 Windows SDK. Supply installed paths if the tools are absent from PATH.
 The following PowerShell invocation uses the tested Build Tools layout.

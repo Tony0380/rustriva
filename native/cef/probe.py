@@ -1,4 +1,4 @@
-"""Reproduce the ENG-01 package checks and ENG-02 Windows lifecycle control."""
+"""Reproduce the ENG-01 package checks and ENG-02 native lifecycle control."""
 
 import argparse
 from collections import Counter
@@ -158,7 +158,78 @@ def build(root, cmake, signtool):
     return exe
 
 
+def mac_build(root, archive_path):
+    # Stage only verified SDK inputs. Keep its CMake packaging, helper names
+    # and bundle resources. Both process entry points are repository-owned.
+    with tarfile.open(archive_path, "r|bz2") as archive:
+        archive.extractall(root, filter="data")
+    sdk = root / MAC.name.removesuffix(".tar.bz2")
+    sample = sdk / "tests/cefsimple"
+    here = Path(__file__).resolve().parent
+    shutil.copyfile(here / "control.h", sample / "control.h")
+    shutil.copyfile(here / "control_mac.mm", sample / "cefsimple_mac.mm")
+    (sample / "process_helper_mac.mm").write_text(
+        '#define RUSTRIVA_HELPER\n#include "cefsimple_mac.mm"\n', encoding="ascii")
+    cmake = sample / "CMakeLists.txt"
+    source = cmake.read_text(encoding="utf-8")
+    require(source.count("process_helper_mac.cc") == 1, "unexpected helper target")
+    cmake.write_text(source.replace("process_helper_mac.cc", "process_helper_mac.mm"),
+                     encoding="utf-8")
+    target = root / "build"
+    for args in (
+        ["cmake", "-S", sdk, "-B", target, "-G", "Xcode", "-DPROJECT_ARCH=arm64",
+         "-DCMAKE_OSX_ARCHITECTURES=arm64", "-DUSE_SANDBOX=ON"],
+        ["cmake", "--build", target, "--config", "Release", "--target", "cefsimple",
+         "--parallel", "3"],
+    ):
+        result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                timeout=1200)
+        if result.returncode:
+            # Print public build diagnostics only, without local paths.
+            errors = [line.replace(str(root), "<trial>") for line in
+                      result.stdout.decode("utf-8", "replace").splitlines()
+                      if "error:" in line.lower() or "CMake Error" in line or "Undefined symbols" in line]
+            print("\n".join(errors[:12]))
+            raise ValueError(f"macOS CEF build failed ({result.returncode})")
+    app, = target.rglob("cefsimple.app")
+    frameworks = app / "Contents/Frameworks"
+    framework = frameworks / "Chromium Embedded Framework.framework"
+    helpers = sorted(frameworks.glob("cefsimple Helper*.app"))
+    require(len(helpers) >= 3, "missing bundled helper apps")
+    # Local ad hoc seals only, inside this disposable build. Never sign Edge.
+    for bundle in [framework, *helpers, app]:
+        command(["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none",
+                 bundle], f"ad hoc {bundle.name} seal")
+        command(["/usr/bin/codesign", "--verify", "--strict", "--arch", "arm64", bundle],
+                f"{bundle.name} verification")
+    command(["/usr/bin/codesign", "--verify", "--strict", "--deep", "--arch", "arm64",
+             app], "macOS nested bundle verification")
+    print("Local arm64 bundle and helper seals verified.", flush=True)
+    return app / "Contents/MacOS/cefsimple"
+
+
+def mac_roles(lines, parent):
+    roles = Counter()
+    for line in lines.splitlines():
+        fields = line.strip().split(None, 1)
+        if len(fields) != 2 or fields[0] != str(parent):
+            continue
+        if "/cefsimple Helper" not in fields[1]:
+            continue
+        words = fields[1].split()
+        require(not {"--no-sandbox", "--disable-gpu-sandbox", "--single-process"}.intersection(words),
+                "unexpected sandbox or process override")
+        for word in words:
+            if word in ("--type=gpu-process", "--type=renderer", "--type=utility"):
+                roles[word.split("=")[1]] += 1
+    return roles
+
+
 def sample_helpers(pid):
+    if sys.platform == "darwin":
+        output = command(["/bin/ps", "-axww", "-o", "ppid=,command="],
+                         "macOS helper sample", timeout=10)
+        return mac_roles(output.decode("utf-8", "replace"), pid)
     # Only emit role names for this run. Never return command lines or paths.
     script = r"""
     Get-CimInstance Win32_Process -Filter "ParentProcessId=PROBE_PID AND Name='rustriva_probe.exe'" |
@@ -200,6 +271,12 @@ def run(exe, root, *, require_same_window=False):
         try:
             time.sleep(1)
             helpers = sample_helpers(child.pid)
+            if sys.platform == "darwin":
+                for _ in range(12):
+                    if child.poll() is not None or len(helpers) == 3:
+                        break
+                    time.sleep(0.25)
+                    helpers |= sample_helpers(child.pid)
             status = child.wait(timeout=20)
         finally:
             if child.poll() is None:
@@ -207,21 +284,25 @@ def run(exe, root, *, require_same_window=False):
     passed = root / "passed"
     topology = check_run(status, passed.read_bytes() if passed.exists() else None, helpers,
                          require_same_window=require_same_window)
-    print("Chrome style, restricted renderers, duplicate URL, close veto and "
+    isolation = "CEF helper sandbox initialized" if sys.platform == "darwin" else "restricted renderers"
+    print(f"Chrome style, {isolation}, duplicate URL, close veto and "
           f"independent form state verified. Window topology: {topology}. Helpers {dict(helpers)}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("index", "mac-sdk", "windows"))
+    parser.add_argument("action", choices=("index", "mac-sdk", "macos", "windows"))
     parser.add_argument("--archives", type=Path, help="Reuse local CEF archives by exact name")
     parser.add_argument("--cmake", default="cmake.exe")
     parser.add_argument("--signtool", default="signtool.exe")
     parser.add_argument("--require-same-window", action="store_true",
                         help="Fail if the native duplicate uses another top-level window")
     args = parser.parse_args()
-    require(not args.require_same_window or args.action == "windows",
-            "same-window checks require a Windows trial")
+    require(not args.require_same_window or args.action in ("windows", "macos"),
+            "same-window checks require a native trial")
+    if args.action == "macos":
+        require(sys.platform == "darwin" and platform.machine() == "arm64",
+                "Apple silicon required")
     if args.action == "windows":
         require(sys.platform == "win32" and platform.machine().lower() == "amd64",
                 "Windows x64 required")
@@ -238,12 +319,15 @@ def main():
         root = Path(directory).resolve()
         if args.action == "mac-sdk":
             check_mac(acquire(root, args.archives, MAC))
+            return
+        if args.action == "macos":
+            exe = mac_build(root, acquire(root, args.archives, MAC))
         else:
             for package, subdirectory in [(WINDOWS, root), (SIGNED, root / "signed")]:
                 extract_windows(acquire(root, args.archives, package), subdirectory)
             exe = build(root, args.cmake, args.signtool)
-            for trial in range(3):
-                run(exe, root / f"trial-{trial}", require_same_window=args.require_same_window)
+        for trial in range(3):
+            run(exe, root / f"trial-{trial}", require_same_window=args.require_same_window)
 
 
 if __name__ == "__main__":
