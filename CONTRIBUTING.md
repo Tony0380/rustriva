@@ -16,6 +16,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 ```
 
+
 For changes to an input format, update its [contract](docs/migration.md#input-formats), a synthetic fixture, and both success and failure tests. If the CLI output changes, run the [quick start](README.md#quick-start) and update its expected output.
 
 ## Privacy and test data

@@ -6,7 +6,7 @@ Today the inspector reads exported favorites and Rustriva session files. It does
 
 ## Edge compatibility baseline
 
-The reference Windows installation reported Edge Stable 159.0.4402.55 on December 14, 2026. The [December 10 release notes](https://learn.microsoft.com/en-us/deployedge/microsoft-edge-relnote-stable-channel) confirm that Edge 159 removed Workspaces V1. Microsoft reports that users who opened Edge 150 or later had already migrated. Unmigrated V1 workspaces are no longer accessible through the feature.
+The reference Windows and macOS installations both reported Edge Stable 159.0.4402.55 on December 14, 2026. The [December 10 release notes](https://learn.microsoft.com/en-us/deployedge/microsoft-edge-relnote-stable-channel) confirm that Edge 159 removed Workspaces V1. Microsoft reports that users who opened Edge 150 or later had already migrated. Unmigrated V1 workspaces are no longer accessible through the feature.
 
 The [current Workspaces guide](https://support.microsoft.com/en-gb/edge/getting-started-with-microsoft-edge-workspaces) describes personal V2 workspaces for Microsoft and Microsoft Entra accounts. The [older administrator guide](https://learn.microsoft.com/en-us/deployedge/microsoft-edge-workspaces) describes sharing, invitations, and OneDrive. Use the Stable release notes and the V1/V2 comparison for this baseline. A OneDrive folder cannot be assumed to contain V2 workspace state.
 
@@ -28,7 +28,7 @@ A **profile** owns cookies, credentials, favorites, policies, and services. A **
 | --- | --- | --- |
 | Website sign-in | Sign in and out of Outlook, OneDrive, and Microsoft 365. Preserve sessions across restarts as directed by the user | Engine support for cookies, popups, passkeys, MFA, and tenant policies |
 | Rustriva account | Independently link and unlink a personal Microsoft account (MSA) and an organizational Microsoft Entra ID account | Dedicated desktop app registration, supported audience, and consent |
-| Enterprise single sign-on | Test conditional access and a supported Windows broker with a test tenant | An organization may require a managed browser or compliant device |
+| Enterprise single sign-on | Test conditional access and supported platform-specific account flows with a test tenant | An organization may require a managed browser or compliant device |
 | Edge Sync | Read and write authorized objects, observe propagation, and test revocation | No suitable public contract identified in the material reviewed |
 | Rustriva sync | Opt in on two Rustriva installations and test recovery and conflict resolution | Separate infrastructure and privacy review. It would leave Edge unchanged |
 

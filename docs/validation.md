@@ -23,7 +23,7 @@ Every item claimed as supported must match the reference. Count exclusions separ
 | Web and media | Targeted [Web Platform Tests](https://web-platform-tests.org/), Outlook, OneDrive, Teams via WebRTC with microphone and screen sharing, protected video, and GPU acceleration. Record technical support, permissions, and licensing separately |
 | Accounts | Test MSA and Entra identities, MFA, cancellation, denied consent, passwordless sign-in, switching, noncompliant devices, expiry, logout, and revocation. Test website login, account linking, SSO, and Edge Sync independently |
 | Extensions | One MV3 extension with a popup, service worker, and content script, a password manager, and a content blocker. Verify installation, permissions, operation, updates, and removal |
-| Accessibility | Keyboard-only use, focus after switching, a Windows screen reader, high contrast, zoom, and mixed-DPI displays |
+| Accessibility | Keyboard-only use, focus after switching, Narrator on Windows, VoiceOver on macOS, high contrast, zoom, and mixed-scale displays |
 | Localization | Switch English and Italian, change the OS language, simulate missing translations, and test plural forms, long labels, and right-to-left layouts. Preserve website preferences and imported data |
 | Security and privacy | Sandbox, site isolation, separate profiles, permission prompts, TLS, download handling, data deletion, private browsing teardown, and signed updates |
 | Microsoft services | Check SmartScreen, tracking prevention, Copilot, translation, read-aloud, wallet, enterprise policies, and IE mode separately. Disclose every unsupported feature |
@@ -46,7 +46,7 @@ For latency, alternate candidates and collect at least 30 runs per condition. Re
 
 ### Proposed performance targets
 
-Require zero data loss and all protections enabled. Aim for at least 15% lower private memory with 50 tabs after 10 minutes. Keep p95 startup and reactivation latency within 10% of Edge, with no critical functional regressions. Agree on these targets before testing. Treat differences within measurement variability as inconclusive. The targets are proposals, and no browser measurements exist yet.
+Require zero data loss and all protections enabled. Aim for at least 15% lower private memory with 50 tabs after 10 minutes. Keep p95 startup and reactivation latency within 10% of Edge, with no critical functional regressions. Agree on these targets before testing. Treat differences within measurement variability as inconclusive. The targets are proposals, and no comparative browser measurements exist yet.
 
 ### Experiments to isolate
 

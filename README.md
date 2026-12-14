@@ -4,7 +4,7 @@
 
 <h1 align="center">Rustriva</h1>
 
-<p align="center"><strong>A Rust browser project for Windows that starts with your Edge workspaces.</strong></p>
+<p align="center"><strong>A Rust browser project for Windows and macOS that starts with your Edge workspaces.</strong></p>
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·

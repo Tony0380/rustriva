@@ -1,8 +1,10 @@
 # Browser architecture
 
-**Proposed target · Windows x64.** Keep workspace behavior, migration, and persistence in Rust. Use desktop Chromium as the compatibility baseline. First test whether the Chromium Embedded Framework (CEF) exposes enough control over native tabs and windows. Maintaining a Chromium fork becomes an option only if that test fails and we can sustain engine updates.
+**Product targets · Windows and macOS.** Keep workspace behavior, migration, and persistence in Rust. Use desktop Chromium as the compatibility baseline. First test whether the Chromium Embedded Framework (CEF) exposes enough control over native tabs and windows. Maintaining a Chromium fork becomes an option only if that test fails and we can sustain engine updates.
 
 The current workspace builds with Cargo alone. No browser engine is bundled or required to run the inspector.
+
+See the host investigation, platform matrix and runtime contracts for the selection gates on both platforms.
 
 ## Engine options
 
