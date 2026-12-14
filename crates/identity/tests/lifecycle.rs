@@ -430,7 +430,7 @@ fn local_edits_survive_revocation_without_authority_over_the_originals() {
 }
 
 #[test]
-fn private_and_stale_origins_are_rejected_before_item_or_link_checks() {
+fn private_agent_and_stale_origins_are_rejected_before_item_or_link_checks() {
     for audience in [MSA, WORK] {
         let mut p = LinkController::new(1);
         let mut q = LinkController::new(2);
@@ -450,6 +450,7 @@ fn private_and_stale_origins_are_rejected_before_item_or_link_checks() {
         ] {
             for action in [Change, ReplicateToEdge(linked(&p)), ReplicateToRustriva] {
                 assert_eq!(p.decide(Private, item, action), PrivateSession);
+                assert_eq!(p.decide(Agent, item, action), AgentSession);
                 assert_eq!(q.decide(Regular(1), item, action), StaleProfile);
             }
         }

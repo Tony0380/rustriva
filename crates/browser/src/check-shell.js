@@ -32,12 +32,47 @@
     check(get("preview").textContent === "Preview import…");
     check(get("import-history").offsetWidth > 0 && name(get("import-history")) === "Import history");
     const regular = state;
+    check(get("windows").hidden);
     window.render({ ...regular, agent: true });
-    check(get("preview").disabled && get("import-history").disabled && get("save").hidden);
+    check(get("windows").hidden && get("preview").disabled && get("import-history").disabled && get("save").hidden);
     window.renderImport({ kind: "history", batches: [] });
     check(!get("import-dialog").open);
     window.render(regular);
     check(key("Escape") && focused("options"));
+    // These local snapshots never send a window action to the legacy host.
+    const desk = { ...regular, profile: 1, windowId: 7, persistence: "applied",
+        windows: [{ id: 7, active: true }, { id: 12, active: false }] };
+    for (const [mode, text] of [["private", "Private"], ["isolated", "Isolated"]]) {
+        window.render({ ...desk, [mode]: true });
+        check(get("windows").hidden && !get("session-mode").hidden && get("session-mode").textContent === text);
+        check(get("save").disabled && get("preview").disabled && get("import-history").disabled);
+        window.renderImport({ kind: "history", batches: [] });
+        check(!get("import-dialog").open);
+    }
+    window.render({ ...desk, windows: [desk.windows[0]] });
+    check(!get("windows").hidden && name(get("windows")).includes("Profile 1 · Window 7 · Active"));
+    check(get("session-mode").hidden && !get("save").disabled && !get("preview").disabled);
+    get("windows").click();
+    check(get("window-forget").disabled && get("window-focus").disabled && get("window-move").disabled);
+    check(focused("window-new") && name(get("window-profile")) === "Open profile 2");
+    check(document.querySelector("header").offsetHeight === 94);
+    window.render(desk);
+    check(!get("window-forget").disabled && !get("window-focus").disabled && get("window-move").disabled);
+    check(get("window-focus").options.length === 2 && get("window-focus").options[1].value === "12");
+    get("window-forget").click();
+    check(focused("cancel") && !get("forget-confirm").hidden && get("window-question").textContent.includes("7"));
+    check(key("Escape") && focused("windows"));
+    window.render({ ...desk, persistence: "dirty" });
+    check(focused("window-repair") && !get("window-rollback").hidden && get("save").disabled);
+    get("window-rollback").click();
+    check(focused("cancel") && !get("rollback-confirm").hidden && get("forget-confirm").hidden);
+    window.render({ ...desk, persistence: "uncertain" });
+    check(get("window-confirm").hidden && get("window-rollback").hidden && focused("window-repair"));
+    check(get("persistence").textContent === "Save unconfirmed" && !key("t", primary));
+    window.render({ ...desk, persistence: "saved" });
+    check(get("window-rollback").hidden && get("persistence").textContent === "Saved, apply pending");
+    window.render(regular);
+    check(get("windows").hidden && get("window-actions").hidden && !get("save").disabled);
     // Scripted presentation only. The separate import check crosses the native boundary.
     const errorView = (code, title, action) => {
         window.renderImport({ kind: "error", error: code });
@@ -57,6 +92,24 @@
         summary: { has_favorites: true, has_session: false, folders: 0, favorites: 0, skipped: 1 } });
     check(get("favorites-counts").textContent === "0 folders · 0 favorites · 1 link excluded");
     check(get("session-counts").textContent === "No file selected" && get("import-action").disabled);
+    window.renderImport(null);
+    const item = { token: "hidden-handle", kind: "favorite", title: "<i>sample</i>", origin: "https://example.test" };
+    window.renderImport({ kind: "items", number: 2, items: Array(100).fill(item), previous: null,
+        next: "next-handle", start: 1, total: 130, unavailable: 2 });
+    check(!get("import-pages").hidden && get("import-previous").disabled && !get("import-next").disabled);
+    check(get("import-range").textContent === "1–100 of 130" && get("import-limits").textContent.includes("2 addresses"));
+    check(get("import-items").textContent.includes(item.title) && !get("import-items").querySelector("i, a"));
+    check(!get("import-dialog").textContent.includes("handle") && get("import-body").tabIndex === 0);
+    get("import-items").lastElementChild.querySelector("button").click();
+    check(focused("import-dismiss") && !get("import-selection").querySelector("i, a"));
+    check(get("import-items").hidden && get("import-selection").textContent.includes(item.origin));
+    check(key("Tab", { shiftKey: true }) && focused("import-action"));
+    get("import-dismiss").click();
+    check(document.activeElement === get("import-items").lastElementChild.querySelector("button"));
+    window.renderImport({ kind: "items", number: 3, items: [], start: 0, total: 0, unavailable: 1 });
+    check(get("import-items").hidden && get("import-pages").hidden && get("import-limits").textContent.includes("One address"));
+    window.renderImport({ kind: "opened" });
+    check(get("import-title").textContent === "Page opened" && get("import-limits").hidden);
     window.renderImport(null);
     get("new-workspace").click();
     check(focused("name") && get("location").hidden);
@@ -107,6 +160,18 @@
 
     // Simulate a lazy restore in the toolbar only. Never submit the fixture or change the book.
     const original = state;
+    const secondWindow = { ...original, profile: 2, windowId: 12, windows: desk.windows, persistence: "applied" };
+    window.render(secondWindow);
+    get("windows").click();
+    check(focused("window-focus") && name(get("window-profile")) === "Apri profilo 1");
+    check(get("window-focus").options[1].textContent === "Finestra 7 · Attiva");
+    check(!get("window-move").disabled && get("window-move").options[1].value === "7");
+    window.render({ ...secondWindow, live: true });
+    check(get("window-move").disabled);
+    window.render({ ...secondWindow, tabs: original.tabs.map(t => ({ ...t, group: 4 })) });
+    check(get("window-move").disabled);
+    window.render(original);
+    check(get("windows").hidden && get("window-actions").hidden);
     const saved = "https://example.test/saved";
     const restored = { ...original, tabs: original.tabs.map(tab => ({ ...tab, address: saved })) };
     window.render(restored);

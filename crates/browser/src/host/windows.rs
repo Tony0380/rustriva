@@ -1,0 +1,682 @@
+//! A single UI thread serializes commits for each profile. Native callbacks
+//! carry a process-local generation, never a saved window or tab ID alone.
+use super::*;
+use crate::controller::Controller as Desktop;
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::Path,
+};
+use tao::event_loop::EventLoopWindowTarget;
+use tempfile::TempDir;
+
+pub(super) mod recovery;
+use recovery::Scenario;
+
+type Target = EventLoopWindowTarget<Message>;
+type Result<T = ()> = std::result::Result<T, String>;
+
+struct ProfileWindows {
+    control: Desktop,
+    directory: PathBuf,
+    // OS close suspends a saved window. Only confirmed Forget removes it.
+    suspended: HashSet<u32>,
+}
+
+struct Browser {
+    hosts: BTreeMap<u64, Host>,
+    profiles: BTreeMap<u8, ProfileWindows>,
+    temporary: BTreeMap<u64, TempDir>,
+    next: u64,
+    root: PathBuf,
+    events: EventLoopProxy<Message>,
+    logo: Icon,
+    html: String,
+    test_port: Option<u16>,
+    import_fixture: Option<u16>,
+}
+
+pub(super) fn regular(profile: u8) -> Result {
+    let root = if profile == 0 {
+        PathBuf::new()
+    } else {
+        regular_directory()?
+    };
+    run(root, profile, &mut Scenario::Regular)
+}
+
+fn run(root: PathBuf, profile: u8, test: &mut Scenario) -> Result {
+    let (logo, html) = branding()?;
+    let mut events = EventLoopBuilder::<Message>::with_user_event().build();
+    let mut browser = Browser {
+        hosts: BTreeMap::new(),
+        profiles: BTreeMap::new(),
+        temporary: BTreeMap::new(),
+        next: 0,
+        root,
+        events: events.create_proxy(),
+        logo,
+        html,
+        test_port: test.port(),
+        import_fixture: test.import_port(),
+    };
+    let start = Instant::now();
+    if profile == 0 {
+        browser.temporary_window(&events, Role::Private, "en", None)?;
+    } else {
+        browser.attach(profile)?;
+        test.recovered(start.elapsed());
+        browser.project(&events, profile, true)?;
+    }
+    let mut next_read = Instant::now();
+    let mut result = Ok(());
+    let deadline = Instant::now() + Duration::from_secs(40);
+    events.run_return(|event, target, flow| {
+        if matches!(flow, ControlFlow::ExitWithCode(_)) {
+            return;
+        }
+        let status = match event {
+            Event::UserEvent(Message::Routed(key, event)) if browser.hosts.contains_key(&key) => {
+                browser.route(target, key, *event, test)
+            }
+            Event::WindowEvent {
+                window_id, event, ..
+            } => {
+                let key = browser
+                    .hosts
+                    .iter()
+                    .find(|(_, h)| h.window.id() == window_id)
+                    .map(|(&k, _)| k);
+                if let Some(key) = key {
+                    browser.native(target, key, event)
+                } else {
+                    Ok(false)
+                }
+            }
+            _ => Ok(false),
+        };
+        match status {
+            Ok(true) => {
+                *flow = ControlFlow::Exit;
+                return;
+            }
+            Err(error) if test.port().is_some() => {
+                result = Err(error);
+                *flow = ControlFlow::Exit;
+                return;
+            }
+            Err(error) if browser.hosts.is_empty() => {
+                result = Err(error);
+                *flow = ControlFlow::Exit;
+                return;
+            }
+            Err(error) => {
+                eprintln!("Rustriva: {error}");
+                browser.report_states()
+            }
+            Ok(false) => {}
+        }
+        let now = Instant::now();
+        if test.port().is_some() && now >= deadline {
+            result = Err("Desktop verification timed out.".into());
+            *flow = ControlFlow::Exit;
+            return;
+        }
+        if now >= next_read {
+            next_read = now + Duration::from_millis(450);
+            browser.refresh();
+        }
+        *flow = if test.port().is_some() || browser.hosts.values().any(|h| h.visible.is_some()) {
+            ControlFlow::WaitUntil(next_read)
+        } else {
+            ControlFlow::Wait
+        };
+    });
+    browser.hosts.clear();
+    for dir in browser.temporary.values() {
+        if let Err(error) = privacy::remove(dir.path()) {
+            result = Err(error);
+        }
+    }
+    result
+}
+
+impl Browser {
+    fn attach(&mut self, profile: u8) -> Result {
+        if !matches!(profile, 1 | 2) {
+            return Err(FAILED.into());
+        }
+        let owner = Role::Regular(profile).profile()?;
+        if self.profiles.contains_key(&profile) {
+            return Ok(());
+        }
+        let base = if profile == 1 {
+            self.root.clone()
+        } else {
+            self.root.with_file_name("Preview-0.4-Profile-2")
+        };
+        let graph = base.join("Desktop-0.4");
+        // A crash between creating the schema and committing revision one
+        // must not suppress the legacy seed on the next launch.
+        std::fs::create_dir_all(&graph).map_err(|_| FAILED)?;
+        let control = Desktop::open_with_seed(&graph, owner, || {
+            if profile == 1
+                && base
+                    .join("profile.sqlite")
+                    .try_exists()
+                    .map_err(|_| FAILED)?
+            {
+                Ok(Profile::open(&base)?.1)
+            } else {
+                Ok(Book::default())
+            }
+        })?;
+        self.profiles.insert(
+            profile,
+            ProfileWindows {
+                control,
+                directory: base,
+                suspended: HashSet::new(),
+            },
+        );
+        Ok(())
+    }
+
+    fn build(
+        &mut self,
+        target: &Target,
+        dir: &Path,
+        role: Role,
+        id: u32,
+        book: Book,
+    ) -> Result<u64> {
+        let disposable = self.test_port.is_some() || matches!(role, Role::Private | Role::Isolated);
+        self.next = self.next.checked_add(1).ok_or(FAILED)?;
+        let key = self.next;
+        let route = Route {
+            events: self.events.clone(),
+            generation: Some(key),
+        };
+        let title = match (role, book.language.as_str()) {
+            (Role::Private, "it") => "Rustriva · Privata".into(),
+            (Role::Private, _) => "Rustriva · Private".into(),
+            (Role::Isolated, "it") => "Rustriva · Copia isolata".into(),
+            (Role::Isolated, _) => "Rustriva · Isolated copy".into(),
+            (Role::Regular(profile), _) => format!("Rustriva · {profile} / {id}"),
+            _ => return Err(FAILED.into()),
+        };
+        let window = WindowBuilder::new()
+            .with_title(title)
+            .with_window_icon(Some(self.logo.clone()))
+            .with_visible(false)
+            .with_inner_size(LogicalSize::new(1220, 800))
+            .with_min_inner_size(LogicalSize::new(560, 360))
+            .build(target)
+            .map_err(|_| "Cannot create desktop window.")?;
+        let mut context = WebContext::new(Some(dir.join("WebView")));
+        let toolbar = toolbar(&window, &mut context, &route, &self.html, role, disposable)?;
+        let access = match self.test_port {
+            Some(port) => Access::Agent([format!("http://127.0.0.1:{port}")].into()),
+            None => Access::Regular,
+        };
+        let host = Host {
+            views: HashMap::new(),
+            toolbar,
+            context,
+            window,
+            proxy: route,
+            profile: None,
+            role,
+            window_id: id,
+            window_list: json!([]),
+            intent: 0,
+            persistence: "saved",
+            access,
+            session: Session::from_book(book),
+            controller: Controller::default(),
+            visible: None,
+            #[cfg(target_os = "macos")]
+            filter: None,
+            disposable,
+            imports: None,
+            import_path: dir.join("Imports"),
+            import_fixture: self.import_fixture,
+            import_dialog: false,
+        };
+        if self.test_port.is_none() {
+            host.window.set_visible(true);
+        }
+        self.hosts.insert(key, host);
+        Ok(key)
+    }
+
+    fn temporary_window(
+        &mut self,
+        target: &Target,
+        role: Role,
+        language: &str,
+        url: Option<&str>,
+    ) -> Result<u64> {
+        if self.temporary.len() >= 8 || !matches!(role, Role::Private | Role::Isolated) {
+            return Err(FAILED.into());
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("rustriva-disposable-")
+            .tempdir()
+            .map_err(|_| FAILED)?;
+        let book = Book {
+            language: language.into(),
+            ..Book::default()
+        };
+        let key = match self.build(target, dir.path(), role, 0, book) {
+            Ok(k) => k,
+            Err(error) => {
+                self.discard(self.next, dir)?;
+                return Err(error);
+            }
+        };
+        if let Some(url) = url
+            && let Err(error) = self.host_mut(key)?.navigate(url)
+        {
+            self.hosts.remove(&key);
+            self.discard(key, dir)?;
+            return Err(error);
+        }
+        self.temporary.insert(key, dir);
+        self.host_mut(key)?.render();
+        Ok(key)
+    }
+
+    fn discard(&mut self, key: u64, dir: TempDir) -> Result {
+        self.temporary.insert(key, dir);
+        privacy::remove(self.temporary[&key].path())?;
+        self.temporary.remove(&key);
+        Ok(())
+    }
+
+    fn host_mut(&mut self, key: u64) -> Result<&mut Host> {
+        self.hosts.get_mut(&key).ok_or_else(|| FAILED.into())
+    }
+
+    fn key(&self, profile: u8, id: u32) -> Option<u64> {
+        self.hosts.iter().find_map(|(&k, h)| {
+            (h.role == Role::Regular(profile) && h.window_id == id).then_some(k)
+        })
+    }
+
+    fn control(&mut self, profile: u8) -> Result<&mut Desktop> {
+        Ok(&mut self.profiles.get_mut(&profile).ok_or(FAILED)?.control)
+    }
+
+    fn report_states(&mut self) {
+        for h in self.hosts.values_mut() {
+            if let Role::Regular(p) = h.role {
+                let state = self.profiles[&p].control.state();
+                if state != h.persistence {
+                    h.intent = h.intent.saturating_add(1);
+                    h.persistence = state;
+                    h.render()
+                }
+            }
+        }
+    }
+
+    fn project(&mut self, target: &Target, p: u8, focus: bool) -> Result {
+        let role = Role::Regular(p);
+        let group = self.profiles.get_mut(&p).ok_or(FAILED)?;
+        if matches!(group.control.state(), "dirty" | "uncertain") {
+            return Err(FAILED.into());
+        }
+        let active = group.control.active();
+        let revision = group.control.revision();
+        if focus {
+            group.suspended.remove(&active);
+        }
+        let books = group.control.windows().to_vec();
+        let dir = group.directory.clone();
+        let list = Value::Array(
+            books
+                .iter()
+                .map(|(id, _)| json!({"id":id,"active":*id==active}))
+                .collect(),
+        );
+
+        for (id, book) in &books {
+            if self.profiles[&p].suspended.contains(id) {
+                continue;
+            }
+            let key = match self.key(p, *id) {
+                Some(key) => key,
+                None => self.build(target, &dir, role, *id, book.clone())?,
+            };
+            let h = self.host_mut(key)?;
+            let changed = h.session.book() != *book;
+            if changed {
+                h.controller.invalidate();
+                let mut next = Session::from_book(book.clone());
+                h.views.retain(|&id, _| {
+                    let Some(old) = h.session.get_mut(id) else {
+                        return false;
+                    };
+                    let Some(tab) = next.get_mut(id) else {
+                        return false;
+                    };
+                    if old.address != tab.address {
+                        return false;
+                    }
+                    tab.title = std::mem::take(&mut old.title);
+                    true
+                });
+                h.session = next;
+            }
+            if h.window_list != list {
+                h.controller.invalidate();
+            }
+            if h.window_list != list || changed || h.persistence != "applied" {
+                h.window_list = list.clone();
+                h.intent = h.intent.checked_add(1).ok_or(FAILED)?;
+                h.persistence = "applied";
+                h.send_state()?;
+            }
+            if h.session.book() != *book {
+                return Err(FAILED.into());
+            }
+        }
+        // A failed replacement must leave a reachable repair command.
+        self.hosts
+            .retain(|_, h| h.role != role || books.iter().any(|(id, _)| *id == h.window_id));
+        self.control(p)?.applied(revision)?;
+        if focus
+            && self.test_port.is_none()
+            && let Some(key) = self.key(p, active)
+        {
+            self.hosts[&key].window.set_minimized(false);
+            self.hosts[&key].window.set_focus();
+        }
+        Ok(())
+    }
+
+    fn activate(&mut self, target: &Target, p: u8, id: u32, focus: bool) -> Result {
+        if self.control(p)?.active() != id {
+            for h in self
+                .hosts
+                .values_mut()
+                .filter(|h| h.role == Role::Regular(p))
+            {
+                h.controller.invalidate();
+            }
+            let c = self.control(p)?;
+            c.commit(c.revision(), c.windows().to_vec(), id)?;
+        }
+        self.project(target, p, focus)
+    }
+
+    fn save(&mut self, key: u64) -> Result {
+        let h = self.host_mut(key)?;
+        let Role::Regular(profile) = h.role else {
+            return Ok(());
+        };
+        let id = h.window_id;
+        let book = h.session.book();
+        let c = self.control(profile)?;
+        if c.state() != "applied" {
+            return Err(FAILED.into());
+        }
+        let mut windows = c.windows().to_vec();
+        let before = &mut windows.iter_mut().find(|(w, _)| *w == id).ok_or(FAILED)?.1;
+        if *before != book {
+            *before = book;
+            c.commit(c.revision(), windows, c.active())?;
+            c.applied(c.revision())?;
+        }
+        Ok(())
+    }
+
+    fn refresh(&mut self) {
+        let mut saves = Vec::new();
+        for (&key, h) in &mut self.hosts {
+            if let Some(id) = h.visible
+                && h.read_location(id)
+            {
+                h.render();
+                saves.push(key);
+            }
+        }
+        for key in saves {
+            if self.save(key).is_err() {
+                self.report_states()
+            }
+        }
+    }
+
+    fn native(&mut self, target: &Target, key: u64, event: WindowEvent<'_>) -> Result<bool> {
+        let h = self.host_mut(key)?;
+        let role = h.role;
+        let id = h.window_id;
+        match event {
+            WindowEvent::CloseRequested => {
+                if let Role::Regular(p) = role {
+                    if self.profiles[&p].control.state() != "applied" {
+                        self.hosts[&key].notice("saveError");
+                        return Ok(false);
+                    }
+                    self.flush(key)?;
+                    self.profiles
+                        .get_mut(&p)
+                        .ok_or(FAILED)?
+                        .suspended
+                        .insert(id);
+                }
+                self.hosts.remove(&key);
+                if let Some(dir) = self.temporary.get(&key) {
+                    privacy::remove(dir.path())?;
+                    self.temporary.remove(&key);
+                }
+                return Ok(self.hosts.is_empty());
+            }
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => h.layout(),
+            WindowEvent::Focused(false) => h.controller.invalidate(),
+            WindowEvent::Focused(true) if self.test_port.is_none() => {
+                if let Role::Regular(p) = role
+                    && self.control(p)?.state() == "applied"
+                    && self.control(p)?.active() != id
+                {
+                    self.activate(target, p, id, false)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    fn flush(&mut self, key: u64) -> Result {
+        let h = self.host_mut(key)?;
+        for tab in h.views.keys().copied().collect::<Vec<_>>() {
+            h.read_location(tab);
+        }
+        self.save(key)
+    }
+
+    fn route(
+        &mut self,
+        target: &Target,
+        key: u64,
+        event: Message,
+        test: &mut Scenario,
+    ) -> Result<bool> {
+        if let Some(done) = test.intercept(self, target, key, &event)? {
+            return Ok(done);
+        }
+        let action = match event {
+            Message::OpenImport(url) => self.open_import(target, key, &url),
+            Message::Shell(raw) => self.received(target, key, &raw),
+            other => {
+                self.host_mut(key)?.handle(other);
+                self.save(key)
+            }
+        };
+        if let Err(error) = action {
+            if let Some(h) = self.hosts.get(&key) {
+                h.notice("error");
+            }
+            self.report_states();
+            if self.test_port.is_some() {
+                return Err(error);
+            }
+        }
+        Ok(false)
+    }
+
+    fn received(&mut self, target: &Target, key: u64, raw: &str) -> Result {
+        let h = self.host_mut(key)?;
+        if !matches!(h.role, Role::Regular(_))
+            || raw == "ready"
+            || (raw.starts_with('{') && serde_json::from_str::<import::Request>(raw).is_ok())
+        {
+            return self.shell(target, key, raw);
+        }
+        let prefix = format!("{}:{}:", h.intent, h.session.tab().id);
+        let Some(command) = raw.strip_prefix(&prefix) else {
+            // The action belongs to a previous projection, never retarget it.
+            h.render();
+            return Ok(());
+        };
+        self.shell(target, key, command)
+    }
+
+    fn open_import(&mut self, target: &Target, key: u64, url: &str) -> Result {
+        let source = self.host_mut(key)?;
+        if !matches!(source.role, Role::Regular(_))
+            || !source.import_dialog
+            || !source.imports.as_ref().is_some_and(|w| w.busy)
+            || !source.access.allows(url)
+        {
+            source.import_result(json!({"kind":"error","error":"policy"}));
+            return Err(FAILED.into());
+        }
+        let lang = source.session.language.clone();
+        let launch = self.temporary_window(target, Role::Isolated, &lang, Some(url));
+        let result = if launch.is_ok() {
+            json!({"kind":"opened"})
+        } else {
+            json!({"kind":"error","error":"unavailable"})
+        };
+        self.host_mut(key)?.import_result(result);
+        let isolated = launch?;
+        if self.test_port.is_none() {
+            self.hosts[&isolated].window.set_focus();
+        }
+        Ok(())
+    }
+
+    fn shell(&mut self, target: &Target, key: u64, raw: &str) -> Result {
+        let h = self.host_mut(key)?;
+        let Role::Regular(p) = h.role else {
+            return h.shell(raw);
+        };
+        let id = h.window_id;
+        if raw == "ready"
+            || h.import_dialog
+            || raw.starts_with('{') && serde_json::from_str::<import::Request>(raw).is_ok()
+        {
+            return h.shell(raw);
+        }
+        if raw == "window-private" {
+            let language = h.session.language.clone();
+            return self
+                .temporary_window(target, Role::Private, &language, None)
+                .map(|_| ());
+        }
+        if let Some(other) = raw.strip_prefix("window-profile:") {
+            if self.test_port.is_some() {
+                return Err(FAILED.into());
+            }
+            let other = other.parse().map_err(|_| FAILED)?;
+            self.attach(other)?;
+            return self.project(target, other, true);
+        }
+        match raw {
+            "window-repair" => {
+                let resolved = self.control(p)?.repair();
+                if self.control(p)?.state() == "saved" {
+                    self.project(target, p, true)?;
+                }
+                return resolved;
+            }
+            "window-rollback" if self.control(p)?.state() == "dirty" => {
+                self.control(p)?.rollback()?;
+                return self.project(target, p, true);
+            }
+            _ if self.control(p)?.state() != "applied" => return Err(FAILED.into()),
+            "save" => {
+                let result = self.flush(key);
+                self.hosts[&key].notice(if result.is_ok() { "saved" } else { "saveError" });
+                return result;
+            }
+            "window-new" => {
+                self.control(p)?.create()?;
+                return self.project(target, p, true);
+            }
+            "window-forget" => {
+                self.control(p)?.remove(id)?;
+                return self.project(target, p, true);
+            }
+            _ => {}
+        }
+        if let Some(dest) = raw.strip_prefix("window-focus:") {
+            return self.activate(target, p, dest.parse().map_err(|_| FAILED)?, true);
+        }
+        if let Some(dest) = raw.strip_prefix("window-move:") {
+            let h = &self.hosts[&key];
+            let tab = h.session.tab().id;
+            if h.views.contains_key(&tab) {
+                return Err(FAILED.into());
+            }
+            self.control(p)?
+                .transfer(id, dest.parse().map_err(|_| FAILED)?, tab)?;
+            return self.project(target, p, true);
+        }
+        // Validate structural edits in a detached session. Never tear down
+        // live tabs for a speculative deletion that could fail to commit.
+        let control = self.control(p)?;
+        let revision = control.revision();
+        let mut candidate = control.windows().to_vec();
+        let book = &mut candidate
+            .iter_mut()
+            .find(|(w, _)| *w == id)
+            .ok_or(FAILED)?
+            .1;
+        if let Some(next) = reduce(book, raw)? {
+            if next != *book {
+                *book = next;
+                control.commit(revision, candidate, id)?;
+                self.project(target, p, false)?;
+            }
+            Ok(())
+        } else {
+            self.host_mut(key)?.shell(raw)?;
+            self.save(key)
+        }
+    }
+}
+
+fn reduce(book: &Book, raw: &str) -> Result<Option<Book>> {
+    let mut session = Session::from_book(book.clone());
+    if raw == "language" {
+        session.language = if session.language == "it" { "en" } else { "it" }.into();
+    } else if let Ok(edit) = serde_json::from_str::<Edit>(raw) {
+        edit.apply(&mut session)?;
+    } else {
+        match serde_json::from_str::<Action>(raw).map_err(|_| FAILED)? {
+            Action::CreateWorkspace { name } => session.create(name)?,
+            Action::SelectWorkspace { id } => session.switch(id)?,
+            Action::NewTab => session.add()?,
+            Action::SelectTab { id } => session.select(id)?,
+            Action::CloseTab { id } => session.close(id)?,
+            Action::Navigate { .. } | Action::Back | Action::Forward | Action::Reload => {
+                return Ok(None);
+            }
+            _ => return Err(FAILED.into()),
+        }
+    }
+    Ok(Some(session.book()))
+}

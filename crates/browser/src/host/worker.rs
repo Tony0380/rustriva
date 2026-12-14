@@ -1,12 +1,12 @@
 //! Send immutable jobs to a single worker. No browser handle crosses this boundary.
-use super::{FAILED, Message};
-use crate::import::{Flow, Job, Measurements};
+use super::{FAILED, Message, Route};
+use crate::import::{Flow, Job, Measurements, Request};
+use serde_json::json;
 use std::{
     path::PathBuf,
     sync::mpsc::{self, SyncSender},
     thread::JoinHandle,
 };
-use tao::event_loop::EventLoopProxy;
 
 pub(super) struct Worker {
     sender: Option<SyncSender<Job>>,
@@ -15,15 +15,24 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub fn start(directory: PathBuf, proxy: EventLoopProxy<Message>) -> Result<Self, String> {
+    pub fn start(directory: PathBuf, profile: u128, proxy: Route) -> Result<Self, String> {
         let (sender, receiver) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("local-import".into())
             .spawn(move || {
-                let mut flow = Flow::new(directory);
+                let mut flow = Flow::new(directory, profile);
                 for job in receiver {
-                    let view = flow.dispatch(job);
-                    if proxy.send_event(Message::ImportResult(view)).is_err() {
+                    let event = match job {
+                        Job::Request(Request::OpenImport { token }) => match flow.open_item(&token)
+                        {
+                            Ok(url) => Message::OpenImport(url),
+                            Err(code) => {
+                                Message::ImportResult(json!({"kind":"error","error":code}))
+                            }
+                        },
+                        other => Message::ImportResult(flow.dispatch(other)),
+                    };
+                    if proxy.send_event(event).is_err() {
                         break;
                     }
                 }

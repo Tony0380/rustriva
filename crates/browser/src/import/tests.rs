@@ -1,5 +1,7 @@
 use super::*;
 
+const PROFILE: u128 = 1;
+
 fn fixtures() -> Vec<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
     vec![dir.join("favorites.html"), dir.join("session-v1.json")]
@@ -8,10 +10,17 @@ fn fixtures() -> Vec<PathBuf> {
 #[test]
 fn the_toolbar_cannot_supply_file_names_or_an_incomplete_confirmation() {
     assert!(serde_json::from_str::<Request>(r#"{"preview_import":{}}"#).is_ok());
+    for action in ["browse_import", "page_import", "open_import"] {
+        assert!(serde_json::from_value::<Request>(json!({action:{"token":"any"}})).is_ok());
+    }
     for bad in [
         r#"{"preview_import":{"path":"any"}}"#,
         r#"{"apply_import":{"token":"any"}}"#,
         r#"{"undo_import":{"token":"token","batch":1}}"#,
+        r#"{"browse_import":{"token":"token","profile":1}}"#,
+        r#"{"page_import":{"token":"token","offset":100}}"#,
+        r#"{"open_import":{"token":"token","url":"https://example.org/"}}"#,
+        r#"{"open_import":{"token":"token","item":1}}"#,
     ] {
         assert!(serde_json::from_str::<Request>(bad).is_err());
     }
@@ -40,7 +49,7 @@ fn apply(handle: &Value, duplicate: bool) -> Job {
 fn preview_is_inert_and_the_approved_bytes_survive_a_file_change() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Imports");
-    let mut flow = Flow::new(path.clone());
+    let mut flow = Flow::new(path.clone(), PROFILE);
     let mut pair = fixtures();
     let html = dir.path().join("export.html");
     std::fs::copy(&pair[0], &html).unwrap();
@@ -63,7 +72,7 @@ fn preview_is_inert_and_the_approved_bytes_survive_a_file_change() {
         flow.dispatch(apply(&second["token"], false))["error"],
         "stale"
     );
-    let mut other = Flow::new(path.clone());
+    let mut other = Flow::new(path.clone(), PROFILE);
     let history = other.dispatch(Job::Request(Request::ImportHistory {}));
     let token = history["batches"][0]["token"].as_str().unwrap();
     let undo = || {
@@ -85,7 +94,7 @@ fn preview_is_inert_and_the_approved_bytes_survive_a_file_change() {
 fn cancellation_and_refresh_retire_approvals_and_edit_conflicts_keep_the_copy() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Imports");
-    let mut flow = Flow::new(path.clone());
+    let mut flow = Flow::new(path.clone(), PROFILE);
     let plan = flow.dispatch(Job::Files(fixtures()));
     assert!(
         flow.dispatch(Job::Request(Request::CancelImport {}))

@@ -13,15 +13,16 @@
   <a href="docs/migration.md">Migration</a>
 </p>
 
-**Developer preview 0.3.0.** Rustriva brings Edge-style tabs and workspaces to a Rust browser shell with built-in MCP support. The current build renders pages with WebView2 on Windows and WKWebView on macOS. Use test data while the browser is in development.
+**Developer preview 0.4.0.** Rustriva brings Edge-style tabs and workspaces to a Rust browser shell with built-in MCP support. The current build renders pages with WebView2 on Windows and WKWebView on macOS. Use test data while the browser is in development.
 
 ## Features
 
 - Navigate with an address bar, back, forward and reload. Switch between English and Italian.
 - Create, rename and delete workspaces. Pin and reorder tabs, organize them in colored groups and collapse groups you want to set aside.
-- Save layouts, active tabs, language and compact mode locally. Restored pages load on demand.
+- Work across multiple windows in two local profiles, or open a temporary private window.
+- Restore window layouts, active tabs, language and compact mode automatically. Restored pages load on demand.
 - Control an isolated browser session through 14 built-in [MCP tools](docs/mcp.md) over stdio or authenticated loopback HTTP.
-- [Import Edge favorites and saved Rustriva sessions](docs/migration.md) into a separate local collection. Review the counts, confirm a copy and undo it from import history.
+- [Import Edge favorites and saved Rustriva sessions](docs/migration.md) into a separate local collection. Browse individual items, open a page in isolation or undo a batch.
 
 ## Quick start
 
@@ -31,13 +32,13 @@ Install [Rust stable](https://rustup.rs/). On Windows, install the MSVC C++ buil
 cargo run --locked -p rustriva
 ```
 
-Use the workspace menu to create a workspace and the selected tab’s menu to pin, move or group it. Choose **Save** before quitting. Use **Browser options → Preview import** to try the sample files. Saved and imported URLs can include private query parameters.
+Use the workspace menu to create a workspace and the selected tab’s menu to pin, move or group it. Use the profile menu to create or switch windows. Closing a window keeps its layout for the next launch. Choose **Forget window** to remove it. Use **Browser options → Preview import** to try the sample files. Saved and imported URLs can include private query parameters.
 
-This preview uses a separate local profile. Edge Sync, account linking, live migration and extension installation are unavailable.
+Regular profiles are separate from Edge. Edge Sync, account linking, live migration and extension installation are unavailable.
 
 ## Architecture
 
-The [Rust desktop host](crates/browser/src/host.rs) owns the window, tabs and workspaces. Wry connects each loaded tab to WebView2 on Windows or WKWebView on macOS. The bundled toolbar runs in a separate view. [SQLite](crates/store/src/lib.rs) stores saved layouts. The [MCP server](crates/mcp/src/lib.rs) dispatches commands to the same UI thread in a disposable session.
+The [Rust desktop host](crates/browser/src/host.rs) manages windows, tabs and workspaces. A [profile controller](crates/browser/src/controller.rs) commits each layout change to SQLite. Wry connects each loaded tab to WebView2 on Windows or WKWebView on macOS. The bundled toolbar runs in a separate view. The [MCP server](crates/mcp/src/lib.rs) dispatches commands to the same UI thread in a disposable session.
 
 ## Development
 

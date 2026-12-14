@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <bcrypt.h>
 
 #include <map>
 #include <string>
@@ -19,6 +20,11 @@
 #endif
 
 namespace {
+
+bool RandomChallenge(unsigned char (&bytes)[16]) {
+  return BCryptGenRandom(nullptr, bytes, sizeof(bytes),
+                         BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+}
 
 bool RestrictedRenderer() {
   BOOL in_job = FALSE;
@@ -51,18 +57,23 @@ bool PositionTestWindow(HWND window) {
                       SWP_NOACTIVATE | SWP_NOZORDER);
 }
 
-const char* CompareWindows(HWND window, HWND other, bool hide = true) {
+uintptr_t OwnedRoot(HWND window) {
   const auto root = GetAncestor(window, GA_ROOT);
-  const auto copy_root = GetAncestor(other, GA_ROOT);
   DWORD owner = 0;
-  DWORD copy_owner = 0;
-  if (!root || !copy_root || !GetWindowThreadProcessId(root, &owner) ||
-      !GetWindowThreadProcessId(copy_root, &copy_owner) ||
-      owner != GetCurrentProcessId() || copy_owner != owner) {
+  return root && GetWindowThreadProcessId(root, &owner) &&
+                 owner == GetCurrentProcessId()
+             ? reinterpret_cast<uintptr_t>(root)
+             : 0;
+}
+
+const char* CompareWindows(HWND window, HWND other, bool hide = true) {
+  const auto root = OwnedRoot(window);
+  const auto copy_root = OwnedRoot(other);
+  if (!root || !copy_root) {
     return nullptr;
   }
-  if (hide && root != copy_root && IsWindowVisible(copy_root)) {
-    ShowWindow(copy_root, SW_HIDE);
+  if (hide && root != copy_root && IsWindowVisible(reinterpret_cast<HWND>(copy_root))) {
+    ShowWindow(reinterpret_cast<HWND>(copy_root), SW_HIDE);
   }
   return root == copy_root ? "\nsame root" : "\ndistinct roots";
 }

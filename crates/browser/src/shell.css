@@ -91,7 +91,22 @@ button span, #space-name, #target, #warning { white-space: nowrap; overflow: hid
 .toggle[aria-expanded="false"]::after { transform: rotate(-45deg) }
 .toggle:disabled::after { visibility: hidden }
 #add { margin-bottom: 3px }
-#agent { margin: 0 4px 4px auto; padding: 3px 8px; background: var(--tint); color: var(--copper); border-radius: 5px; font-size: 11px; font-weight: 700 }
+#agent, #session-mode { flex: none; margin: 0 4px 4px auto; padding: 3px 8px; background: var(--tint); color: var(--copper); border-radius: 5px; font-size: 12px; font-weight: 700 }
+#windows {
+  margin: 0 0 4px auto; flex: none; gap: 6px; padding: 0 8px; height: 32px;
+  font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums;
+}
+#windows svg { width: 15px }
+#window-name, #persistence { margin-left: 4px; padding-left: 10px; border-left: 1px solid var(--muted) }
+#windows[data-active="true"] #window-name::before {
+  content: ""; display: inline-block; vertical-align: 2px; margin-right: 6px;
+  width: 6px; height: 6px; background: var(--accent); border-radius: 50%;
+}
+#windows[data-persistence="applied"] #persistence { color: var(--muted); font-weight: 400 }
+#windows:not([data-persistence="applied"]) #persistence, #windows[aria-expanded="true"], #window-repair.required {
+  color: var(--copper); background: var(--tint); border-radius: 6px;
+}
+#windows:not([data-persistence="applied"]) #persistence { border: 0; padding: 3px 7px }
 .toolbar { padding: 7px 10px 8px; position: relative; gap: 3px; height: 50px; border-bottom: 1px solid var(--border); background: var(--paper) }
 .row { flex: 1; min-width: 0; gap: 3px }
 .tools { font-size: 13px; gap: 6px }
@@ -99,7 +114,13 @@ button span, #space-name, #target, #warning { white-space: nowrap; overflow: hid
 .tools svg { width: 16px }
 #move-left, #move-right { padding: 0 }
 #target { flex: 1; max-width: 240px; padding-left: 6px; color: var(--muted) }
-#assign { cursor: pointer; height: 34px; padding: 0 7px; border-radius: 8px; max-width: 215px; background: var(--field) }
+#assign, #window-actions select { cursor: pointer; height: 34px; padding: 0 7px; border-radius: 8px; max-width: 215px; background: var(--field) }
+#window-actions select { min-width: 115px }
+#window-actions select:disabled { opacity: .6; cursor: default }
+#window-repair { margin-left: auto }
+#window-confirm > div { flex: 1; padding-left: 6px }
+#window-help { display: block; color: var(--muted) }
+#window-question { font-weight: 600 }
 #compact::before { content: ""; width: 30px; height: 18px; border-radius: 10px; background: var(--muted); transition: background .14s }
 #compact::after { content: ""; position: absolute; left: 13px; width: 12px; height: 12px; border-radius: 50%; background: var(--paper); transition: transform .14s }
 #compact { position: relative }
@@ -108,8 +129,8 @@ button span, #space-name, #target, #warning { white-space: nowrap; overflow: hid
 #warning { padding: 0 6px; line-height: 1.3; flex: 1 }
 #delete-name { display: block; overflow: hidden; text-overflow: ellipsis; font-weight: 650 }
 #delete-help { color: var(--muted) }
-#confirm { background: #ad2727; color: white; font-weight: 600 }
-#confirm:hover { background: #922020 }
+#confirm, #window-confirm button { background: #ad2727; color: white; font-weight: 600 }
+#confirm:hover, #window-confirm button:hover { background: #922020 }
 form { border-radius: 22px; background: var(--field); padding: 0 3px 0 13px; gap: 10px; height: 36px }
 form > svg { color: var(--muted); width: 16px }
 .toolbar form { flex: 1; margin: 0 6px; min-width: 0 }
@@ -118,7 +139,7 @@ input::placeholder { opacity: 1; color: var(--muted) }
 #language { font-size: 12px; font-weight: 650 }
 #go, #cancel { border-radius: 100%; height: 30px; min-width: 30px }
 #cancel { font-size: 20px }
-#delete-workspace:not([hidden]) + #cancel { font-size: 13px; padding: 0 10px; border-radius: 8px; flex: none }
+#delete-workspace:not([hidden]) + #cancel, #window-confirm:not([hidden]) ~ #cancel { font-size: 13px; padding: 0 10px; border-radius: 8px; flex: none }
 #creator { border-radius: 10px; margin: 0 5px 0 0; gap: 12px }
 #name-label { font-size: 13px; font-weight: 600; color: var(--muted) }
 #creator:focus-within { outline: none }
@@ -134,8 +155,21 @@ input::placeholder { opacity: 1; color: var(--muted) }
 #colors input:focus-visible { outline: 2px dashed var(--accent); outline-offset: 3px }
 #create { padding: 0 12px; height: 30px; font-weight: 600; background: var(--accent); color: var(--paper) }
 #create:hover { background: var(--copper) }
-#create:focus-visible, #confirm:focus-visible, #visit:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px }
+#create:focus-visible, #confirm:focus-visible, #window-confirm button:focus-visible, #visit:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px }
+@media (max-width: 1090px) {
+  #window-actions svg { display: none }
+  #window-actions { gap: 3px }
+  #window-actions button { padding: 0 7px }
+}
+@media (max-width: 960px) {
+  #window-actions svg { display: block }
+  #window-new span, #window-private span, #window-forget span { display: none }
+}
 @media (max-width: 780px) {
+  #windows[data-persistence="applied"] #persistence { display: none }
+  #window-profile span, #window-repair:not(.required) span { display: none }
+  #window-actions select { font-size: 12px }
+  #window-confirm { font-size: 12px }
   #target, #name-label { display: none }
   .tools { gap: 3px }
   .tools button { padding: 0 7px }
@@ -144,12 +178,20 @@ input::placeholder { opacity: 1; color: var(--muted) }
   #assign { max-width: 155px }
 }
 @media (max-width: 640px) {
+  #windows { padding: 0 4px; gap: 3px }
+  #windows:not([data-persistence="applied"]) #profile-name { display: none }
   #settings svg { display: none }
   #settings { font-size: 12px }
 }
 @media (max-width: 540px) {
   #settings svg { display: block }
   #settings span { display: none }
+  #window-actions { overflow-x: auto; scrollbar-width: none }
+  #window-actions select { flex: none }
+  #windows svg:first-child { display: none }
+  #windows:not([data-persistence="applied"]) #window-name { display: none }
+  #window-question, #window-help { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+  #window-confirm > div { min-width: 0 }
 }
 
 #import-dialog {
@@ -165,7 +207,7 @@ body:has(#import-dialog[open]) .welcome { visibility: hidden }
 #import-body:focus-visible { outline: 2px solid var(--accent); outline-offset: -4px; border-radius: 12px }
 #import-title { font-size: 21px; line-height: 1.25; letter-spacing: -.025em; font-weight: 650; margin: 0; outline: none }
 #import-detail { margin: 8px 0 0; color: var(--muted) }
-#import-summary, #import-batches { padding: 0; margin: 20px 0 0; border-top: 1px solid var(--border) }
+#import-summary, #import-batches, #import-items, #import-selection { padding: 0; margin: 20px 0 0; border-top: 1px solid var(--border) }
 #import-summary > div { padding: 14px 0; border-bottom: 1px solid var(--border) }
 #import-summary dt { display: flex; align-items: center; gap: 10px; font-weight: 600 }
 #import-summary svg { color: var(--accent) }
@@ -177,12 +219,20 @@ body:has(#import-dialog[open]) .welcome { visibility: hidden }
   border-radius: 8px; padding: 12px; color: var(--copper); background: var(--tint); font-weight: 550;
 }
 #duplicate { flex: none; width: 18px; height: 18px; margin: 2px 0 0; accent-color: var(--accent); cursor: pointer }
-#import-batches li { display: grid; grid-template-columns: 1fr auto; gap: 3px 12px; padding: 14px 0 }
-#import-batches li + li { border-top: 1px solid var(--border) }
-#import-batches li:last-child { padding-bottom: 0 }
+#import-batches li, #import-items li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 12px; padding: 14px 0 }
+#import-batches li + li, #import-items li + li { border-top: 1px solid var(--border) }
+#import-batches li:last-child, #import-items li:last-child { padding-bottom: 0 }
 #import-batches strong { font-weight: 600 }
 #import-batches li > div, #import-batches li > span { font-size: 13px; color: var(--muted) }
 #import-batches li > :last-child { grid-column: 2; grid-row: 1 / span 2; align-self: center }
+#import-batches li > div:last-child { display: flex; gap: 6px; color: var(--ink) }
+#import-items li { align-items: center }
+#import-items li > div > span, #import-selection span { font-size: 12px; font-weight: 600; color: var(--copper) }
+#import-dialog bdi { display: block; overflow-wrap: anywhere; font-weight: 600 }
+#import-dialog bdi[dir="ltr"] { font-size: 13px; font-weight: 400; color: var(--muted) }
+#import-selection { padding-top: 14px }
+#import-selection bdi[dir="ltr"] { color: var(--ink); font-size: 15px; margin-top: 6px; user-select: text }
+#import-pages { display: flex; flex-basis: 100%; align-items: center; justify-content: space-between; gap: 6px; font-size: 13px; font-variant-numeric: tabular-nums }
 #import-dialog footer {
   display: flex; flex: none; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px;
   padding: 15px 24px; border-top: 1px solid var(--border); background: var(--page);
@@ -193,6 +243,7 @@ body:has(#import-dialog[open]) .welcome { visibility: hidden }
   padding: 7px 14px; min-height: 38px; height: auto; font-weight: 550; font-size: 14px;
   background: var(--paper); border: 1px solid var(--border);
 }
+#import-dialog li button, #import-pages button { padding-inline: 10px }
 #import-dialog button:hover:enabled { background: var(--field); border-color: var(--muted) }
 #import-dialog #import-action { color: var(--paper); background: var(--accent); border-color: transparent; font-weight: 600 }
 #import-dialog[data-view="undo"] #import-action { background: #ad2727; color: white }
@@ -207,12 +258,14 @@ body:has(#import-dialog[open]) .welcome { visibility: hidden }
   #import-dialog footer { padding: 12px 18px }
   #import-dialog button { min-height: 44px }
   #import-dialog footer > * { width: 100% }
+  #import-batches li > div:last-child { grid-column: 1 / -1; grid-row: 3; margin-top: 6px }
+  #import-pages button { padding-inline: 6px }
 }
 @media (max-height: 500px) {
   #import-dialog { font-size: 13px; line-height: 1.35 }
   #import-body { padding: 10px 18px }
   #import-title { font-size: 18px }
-  #import-detail, #import-limits, #import-summary, #import-batches { margin-top: 5px }
+  #import-detail, #import-limits, #import-summary, #import-batches, #import-items, #import-selection { margin-top: 5px }
   #import-summary > div { padding: 5px 0 }
   #import-summary dd { margin-top: 1px }
   #import-dialog footer { padding: 8px 18px; gap: 8px }

@@ -4,6 +4,7 @@ importScripts("config.js");
 const boot = crypto.randomUUID();
 const {tabs, windows, alarms, storage, scripting} = chrome;
 const combined = typeof cefProbe !== "undefined" && cefProbe;
+if (combined) importScripts("challenge.js");
 const page = origin + "/page";
 let phase = "startup";
 let sequence = 0;
@@ -84,10 +85,14 @@ async function reconcile(ids, expected) {
     requireCheck(sequence === baseline && JSON.stringify(first) === JSON.stringify(second));
     requireCheck(JSON.stringify(second) === JSON.stringify(expected));
     if (combined) {
-        await report("inventory", {
-            rows: second.flatMap((list, i) => list.map(([id, active, pin, group]) =>
-                [ids[i], id, Number(active), Number(pin), group])),
-        });
+        const rows = second.flatMap((list, i) => list.map(([id, active, pin, group]) =>
+            [ids[i], id, Number(active), Number(pin), group]));
+        const worker = boot.replaceAll("-", "");
+        await report("challenge", {worker});
+        const claims = await Promise.all(rows.map(row => readChallenge(row[1], page)));
+        requireCheck(JSON.stringify(await snapshot(ids)) === JSON.stringify(second));
+        requireCheck(sequence === baseline);
+        await report("inventory", {rows, claims, worker});
         requireCheck(sequence === baseline);
     }
     watermark = baseline;
@@ -114,14 +119,17 @@ async function state(id, label, initialize = false) {
     return frame.documentId;
 }
 
-async function checkNativeMove(id, documentId) {
-    const [frame] = await scripting.executeScript({
-        target: {tabId:id, documentIds:[documentId]},
-        args: [phase],
-        func: marker => { document.title = marker; },
-    });
-    requireCheck(frame?.documentId === documentId && frame.frameId === 0);
-    await until(async () => (await tabs.get(id)).title === "confirmed");
+async function rejectOldDocument(id, documentId) {
+    let rejected = false;
+    try {
+        const frames = await scripting.executeScript({
+            target:{tabId:id, documentIds:[documentId]}, func:() => true,
+        });
+        rejected = frames.length === 0;
+    } catch {
+        rejected = true;
+    }
+    requireCheck(rejected);
 }
 
 const tab = (id, active = false, pinned = false, group = -1) => [id, active, pinned, group];
@@ -160,16 +168,13 @@ async function start() {
     await tabs.update(a, {url:page});
     await ready(a);
     if (combined) {
-        // Only a test synchronization point. The separate native receipt
-        // must independently confirm the veto in this browser.
-        await until(async () => (await tabs.get(a)).title === "vetoed");
+        // The native probe only answers after canceling the close.
         await reconcile([left], [[tab(a,true)]]);
     }
     const b = (await tabs.duplicate(a)).id;
     requireCheck(a !== b);
     if (combined) {
         await tabs.update(b, {active:true});
-        await until(async () => (await tabs.get(b)).title === "Same URL");
     }
     await ready(b);
     await tabs.update(a, {active:true});
@@ -180,8 +185,11 @@ async function start() {
     requireCheck(docA !== docB);
 
     phase = "gap";
-    omit = b;
-    await tabs.move(b, {windowId:left,index:0});
+    // CEF initiates a strip edit outside the worker. The standalone control
+    // issues the equivalent move through the extension API.
+    omit = combined ? a : b;
+    if (combined) await report("reorder");
+    else await tabs.move(b, {windowId:left,index:0});
     await until(() => omit === null);
     // This independent native change delivers the event after the omitted move.
     await tabs.update(b, {active:true});
@@ -209,13 +217,13 @@ async function start() {
     await ready(c);
     requireCheck(left !== right && new Set([a,b,c]).size === 3);
     await tabs.update(c,{pinned:true});
+    if (combined) await reconcile([left,right], [[tab(b),tab(a,true)], [tab(c,true,true)]]);
     await tabs.move(b, {windowId:right, index:1});
     await until(() => seen("detach",b) && seen("attach",b));
     await tabs.update(b,{active:true});
     const expected = [[tab(a,true)], [tab(c,false,true),tab(b,true)]];
     await reconcile([left,right],expected);
     requireCheck(await state(b,"second") === docB && await state(a,"first") === docA);
-    if (combined) await checkNativeMove(b, docB);
 
     phase = "sleep";
     await storage.session.set({checkpoint:{
@@ -233,13 +241,39 @@ async function resume() {
     suspended = true;
     await reconcile([left,right], expected);
     requireCheck(await state(a,"first") === docA && await state(b,"second") === docB);
-    if (combined) await checkNativeMove(b, docB);
 
     phase = "close";
     await tabs.remove(b);
     await until(() => seen("remove",b));
     await reconcile([left,right], [[tab(a,true)], [tab(c,true,true)]]);
     requireCheck(await state(a,"first") === docA);
+    if (combined) {
+        phase = "replace";
+        const d = (await tabs.create({windowId:right, index:1, url:page, active:true})).id;
+        requireCheck(![a,b,c].includes(d));
+        await ready(d);
+        const replaced = [[tab(a,true)], [tab(c,false,true),tab(d,true)]];
+        const old = await state(d,"replacement",true);
+        await rejectOldDocument(d, docB);
+        await reconcile([left,right], replaced);
+
+        phase = "reload";
+        const loaded = new Promise(resolve => {
+            const listener = (id, info) => {
+                if (id === d && info.status === "complete") {
+                    tabs.onUpdated.removeListener(listener);
+                    resolve();
+                }
+            };
+            tabs.onUpdated.addListener(listener);
+        });
+        await tabs.reload(d);
+        await loaded;
+        await rejectOldDocument(d, old);
+        requireCheck(await state(d,"new document",true) !== old);
+        await reconcile([left,right], replaced);
+        requireCheck(await state(a,"first") === docA);
+    }
     await storage.session.remove("checkpoint");
     phase = "verified";
     await report("pass", {

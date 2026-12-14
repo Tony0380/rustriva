@@ -59,6 +59,28 @@ class CompanionTests(unittest.TestCase):
                 probe.validate_profile({**report, **change}, "recover", "0.1.2")
             self.assertNotIn("private-canary", str(failure.exception))
 
+    def test_cef_profile_receipt_requires_verified_document_challenge(self):
+        handler = object.__new__(probe.ProfileFixture)
+        server = handler.server = Mock(loaded=True, launch="seed", reports=queue.Queue())
+        handler.record({"challenge": "seed"})
+        server.binding.request.assert_called_once_with()
+        self.assertTrue(server.reports.empty())
+        record = {"launch": "seed", "version": "0.1.0", "tab": 9,
+                  "document": "A"*32, "nonce": "2"*32}
+        handler.record(record.copy())
+        server.binding.verify.assert_called_once_with([[9, "A"*32, "2"*32]], {9: 0})
+        self.assertEqual(server.reports.get_nowait(), (9, "A"*32))
+        server.binding.verify.side_effect = ValueError("private-canary")
+        with self.assertRaises(ValueError):
+            handler.record(record.copy())
+        failure = server.reports.get_nowait()
+        self.assertIsInstance(failure, probe.Failed)
+        self.assertNotIn("private-canary", str(failure))
+        server.binding = None
+        with self.assertRaises(ValueError):
+            handler.record(record.copy())
+        self.assertIsInstance(server.reports.get_nowait(), probe.Failed)
+
     def test_profile_cookie_and_one_load_per_launch(self):
         with tempfile.TemporaryDirectory(prefix="rustriva-cookie-test-") as work:
             with probe.fixture(Path(work), probe.ProfileFixture) as (server, _, _):

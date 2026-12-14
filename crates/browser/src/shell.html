@@ -22,6 +22,14 @@
     <button id="scroll-right" hidden><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
     <button id="add" type="button" aria-label="New tab"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
     <span id="agent" hidden>MCP</span>
+    <span id="session-mode" hidden></span>
+    <button id="windows" aria-controls="window-actions" aria-expanded="false" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>
+      <span id="profile-name"></span>
+      <span id="window-name"></span>
+      <span id="persistence" aria-live="polite"></span>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
   </div>
   <div class="toolbar">
     <div id="navigation" class="row">
@@ -41,6 +49,21 @@
       <button id="compact" role="switch"></button>
       <button id="preview" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H5v18h14V8l-5-5v5h5M9 13h6m-6 4h4"/></svg><span></span></button>
       <button id="import-history" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v5h5M3 9a9 9 0 1 1 1 8m8-10v5l3 2"/></svg><span></span></button>
+    </div>
+    <div id="window-actions" class="row tools" role="group" hidden>
+      <select id="window-focus"></select>
+      <select id="window-move"></select>
+      <button id="window-new"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18m-9 3v5m-2.5-2.5h5"/></svg><span></span></button>
+      <button id="window-private"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></svg><span></span></button>
+      <button id="window-profile"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="8" r="4"/><path d="M2 21a8 8 0 0 1 12-7m1 4h7m-3-3 3 3-3 3"/></svg><span></span></button>
+      <button id="window-repair"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10a8 8 0 1 1 1 6M4 4v6h6m-1 3 2 2 4-5"/></svg><span></span></button>
+      <button id="window-forget"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3m-9 0 1 15h10l1-15m-8 4v7m4-7v7"/></svg><span></span></button>
+      <button id="window-rollback" hidden><span></span></button>
+    </div>
+    <div id="window-confirm" class="row tools" role="group" aria-labelledby="window-question" aria-describedby="window-help" hidden>
+      <div><strong id="window-question"></strong><span id="window-help"></span></div>
+      <button id="forget-confirm"></button>
+      <button id="rollback-confirm"></button>
     </div>
     <div id="tab-actions" class="row tools" role="group" hidden>
       <span id="target"></span>
@@ -93,8 +116,15 @@
     </dl>
     <p id="import-limits" hidden></p>
     <ol id="import-batches" hidden></ol>
+    <ol id="import-items" hidden></ol>
+    <div id="import-selection" hidden></div>
   </div>
   <footer>
+    <div id="import-pages" role="group" hidden>
+      <button type="button" id="import-previous"></button>
+      <span id="import-range"></span>
+      <button type="button" id="import-next"></button>
+    </div>
     <label id="import-repeat" hidden><input id="duplicate" type="checkbox"><span></span></label>
     <output id="import-progress" aria-live="polite"></output>
     <button id="import-dismiss" type="button"></button>

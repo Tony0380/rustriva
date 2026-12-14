@@ -28,6 +28,11 @@
 
 namespace {
 
+bool RandomChallenge(unsigned char (&bytes)[16]) {
+  arc4random_buf(bytes, sizeof(bytes));
+  return true;
+}
+
 // This bit records successful CEF sandbox initialization in this helper.
 // It makes no claim about the effective policy of the operating system.
 bool sandbox_ready = false;
@@ -40,6 +45,15 @@ bool PositionTestWindow(void* window) {
   }
   [host setFrameOrigin:NSMakePoint(-32000, -32000)];
   return true;
+}
+
+uintptr_t OwnedRoot(void* window) {
+  NSWindow* host = [CAST_CEF_WINDOW_HANDLE_TO_NSVIEW(window) window];
+#if __has_feature(objc_arc)
+  return reinterpret_cast<uintptr_t>((__bridge void*)host);
+#else
+  return reinterpret_cast<uintptr_t>(host);
+#endif
 }
 
 const char* CompareWindows(void* window, void* other, bool hide = true) {

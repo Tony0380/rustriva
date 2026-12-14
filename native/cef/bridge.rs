@@ -9,7 +9,7 @@ type Snapshot = Vec<Row>;
 // checked native indices. Slot names here are Rust fixture identities only.
 fn validate(history: &[Snapshot]) -> Option<usize> {
     let count = history.len();
-    if !(1..=8).contains(&count) {
+    if !(1..=11).contains(&count) {
         return None;
     }
     let [left, a, ..] = *history[0].first()?;
@@ -45,15 +45,25 @@ fn validate(history: &[Snapshot]) -> Option<usize> {
     if count < 6 {
         return Some(count);
     }
-    let [right, anchor, ..] = *history[5].get(1)?;
+    let [right, anchor, ..] = *history[5].get(2)?;
     if right < 0 || right == left || anchor < 0 || [a, b].contains(&anchor) {
         return None;
     }
     let moved = [first, [right, anchor, 0, 1, -1], [right, b, 1, 0, -1]];
     let retired = [first, [right, anchor, 1, 1, -1]];
-    (history[5] == moved
-        && (count < 7 || history[6] == moved)
-        && (count < 8 || history[7] == retired))
+    if history[5] != [copy, first, [right, anchor, 1, 1, -1]]
+        || (count >= 7 && history[6] != moved)
+        || (count >= 8 && history[7] != moved)
+        || (count >= 9 && history[8] != retired)
+    {
+        return None;
+    }
+    if count < 10 {
+        return Some(count);
+    }
+    let d = history[9].get(2)?[1];
+    let replacement = [first, [right, anchor, 0, 1, -1], [right, d, 1, 0, -1]];
+    (d >= 0 && ![a, b, anchor].contains(&d) && history[9..].iter().all(|rows| *rows == replacement))
         .then_some(count)
 }
 
@@ -104,21 +114,26 @@ mod tests {
             vec![[5, 2, 1, 0, -1], [5, 1, 0, 0, -1]],
             vec![b, a],
             vec![[5, 2, 0, 0, 1], [5, 1, 1, 0, 1]],
+            vec![b, a, [7, 3, 1, 1, -1]],
             moved.clone(),
             moved,
             vec![a, [7, 3, 1, 1, -1]],
+            vec![a, [7, 3, 0, 1, -1], [7, 4, 1, 0, -1]],
+            vec![a, [7, 3, 0, 1, -1], [7, 4, 1, 0, -1]],
         ];
-        for i in 1..=8 {
+        for i in 1..=11 {
             assert_eq!(validate(&history[..i]), Some(i));
         }
         for (i, j, k, v) in [
             (1, 1, 1, 1),
             (2, 0, 2, 0),
             (4, 0, 4, 9),
-            (5, 1, 0, 5),
-            (5, 1, 3, 0),
-            (6, 2, 1, 99),
-            (7, 1, 1, 2),
+            (5, 2, 0, 5),
+            (6, 1, 3, 0),
+            (7, 2, 1, 99),
+            (8, 1, 1, 2),
+            (9, 2, 1, 2),
+            (10, 2, 1, 5),
         ] {
             let mut bad = history.clone();
             bad[i][j][k] = v;

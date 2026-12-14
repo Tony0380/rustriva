@@ -27,7 +27,8 @@ PINS = {
     "win64": (215818553, "f1557a0cee38877c606b346e08a67f8704a46c1a30fa8b05955f23dbfcf1c971"),
     "mac-arm64": (200358025, "1f0623966c72612158b19f5fa7f4949863251a0f334aa4db19b67dab3af92796"),
 }
-PHASES = {"startup", "duplicate", "gap", "group", "transfer", "sleep", "restart", "close", "verified"}
+PHASES = {"startup", "duplicate", "gap", "group", "transfer", "sleep", "restart", "close",
+          "replace", "reload", "verified"}
 CHECKS = {"sameWindow", "duplicateUrl", "order", "selection", "oneOmittedMove", "recovered",
           "grouped", "pinned", "transferred", "documentState", "restarted", "retired"}
 MAC_APP = "Google Chrome for Testing"
@@ -206,6 +207,8 @@ def fixture(directory, handler=Fixture, *, combined=False):
         origin = f"http://127.0.0.1:{server.server_port}"
         (extension / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         (extension / "worker.js").write_bytes((HERE / "worker.js").read_bytes())
+        if combined:
+            (extension / "challenge.js").write_bytes((HERE / "challenge.js").read_bytes())
         (extension / "config.js").write_text(
             f"const origin = {json.dumps(origin)}, run = {json.dumps(server.run)};\n"
             f"const cefProbe = {json.dumps(combined)};\n", encoding="utf-8")
@@ -294,8 +297,17 @@ class ProfileFixture(Fixture):
         server = self.server
         try:
             require(server.loaded, "Missing profile load")
+            if server.binding and record == {"challenge": server.launch}:
+                server.binding.request()
+                return
+            nonce = record.pop("nonce", None) if server.binding and type(record) is dict else None
             pair = validate_profile(record, server.launch, VERSIONS[server.launch])
+            if server.binding:
+                server.binding.verify([[pair[0], pair[1], nonce]], {pair[0]: 0})
             server.reports.put_nowait(pair)
+        except ValueError:
+            server.reports.put_nowait(Failed("Profile binding rejected"))
+            raise
         except Failed as error:
             server.reports.put_nowait(error)
             raise ValueError() from None
@@ -310,7 +322,8 @@ def publish_version(directory, version):
     staged.replace(path)
 
 
-def profile_launch(executable, directory, server, origin, launch, marker, reopen, stages, cef_check):
+def profile_launch(executable, directory, server, origin, launch, marker, reopen, stages,
+                   scope, cef_check):
     server.launch = launch
     server.run = stages[launch]
     server.loaded = False
@@ -319,6 +332,8 @@ def profile_launch(executable, directory, server, origin, launch, marker, reopen
     if launch == "seed":
         script.mkdir(parents=True, exist_ok=True)
         (script / "worker.js").write_bytes((HERE / "profile.js").read_bytes())
+        if cef_check:
+            (script / "challenge.js").write_bytes((HERE / "challenge.js").read_bytes())
         config = dict(origin=origin, identity=server.extension.split("//")[1],
                       marker=marker, stages={v: k for k, v in stages.items()}, cefProbe=bool(cef_check))
         (script / "config.js").write_text(
@@ -327,6 +342,7 @@ def profile_launch(executable, directory, server, origin, launch, marker, reopen
     if launch in ("seed", "update", "interrupt"):
         publish_version(directory, VERSIONS[launch])
     env = os.environ.copy()
+    server.binding = cef_check(directory, server.run, scope) if cef_check else None
     if cef_check:
         env.pop("RUSTRIVA_CONTROL_REOPEN", None)
         if launch != "seed":
@@ -334,6 +350,7 @@ def profile_launch(executable, directory, server, origin, launch, marker, reopen
             (directory / "finished").unlink(missing_ok=True)
             (directory / "passed").unlink(missing_ok=True)
         env.update(RUSTRIVA_CONTROL_ROOT=str(directory), RUSTRIVA_CONTROL_RUN=server.run,
+                   RUSTRIVA_CONTROL_SCOPE=scope,
                    RUSTRIVA_CONTROL_PORT=str(server.server_port))
         args = [executable]
     else:
@@ -357,7 +374,7 @@ def profile_launch(executable, directory, server, origin, launch, marker, reopen
                     (directory / "finished").touch(exist_ok=False)
                 close_profile(child, mac_chrome=sys.platform == "darwin" and not cef_check)
                 if cef_check:
-                    matched = cef_check((directory / "passed").read_bytes(), observed[0])
+                    matched = server.binding.check_exit((directory / "passed").read_bytes(), observed[0])
                     if launch == "seed":
                         (directory / "state" / reopen).touch(exist_ok=False)
             require(server.reports.empty(), "Unexpected profile reports")
@@ -373,7 +390,8 @@ def profile_trials(executable, root, trials, cef_check=None):
         base = root / f"profiles-{index}"
         with fixture(base / "A", ProfileFixture, combined=bool(cef_check)) as (server, origin, _):
             profiles = {key: (secrets.token_hex(16), secrets.token_hex(16),
-                              {stage: secrets.token_hex(16) for stage in VERSIONS}) for key in "AB"}
+                              {stage: secrets.token_hex(16) for stage in VERSIONS},
+                              secrets.token_hex(16)) for key in "AB"}
             documents = set()
             matched = 0
             for key, launch in (("A", "seed"), ("B", "seed"), ("A", "update"), ("A", "interrupt"),
@@ -384,7 +402,7 @@ def profile_trials(executable, root, trials, cef_check=None):
                 documents.add(document)
                 matched += equal
         total += matched
-        comparison = f", CEF/extension IDs equal {matched}/5" if cef_check else ""
+        comparison = f", CEF/extension IDs equal {matched}/5, six challenge proofs" if cef_check else ""
         print(f"PASS profile trial {index}: two roots, two unpacked version changes, "
               f"clean reopen, interrupted process recovery, six documents{comparison}", flush=True)
     return total

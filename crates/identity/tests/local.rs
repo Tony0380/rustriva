@@ -1,16 +1,32 @@
 use rustriva_identity::{
     Audience, Capability, Gate,
-    local::{Action, Denial, LocalSession},
-    synthetic::{Commit, LinkController, LinkState, Outcome, Request, SubjectRef},
+    local::{Action, Denial, LocalSession, Origin::*, Review},
+    synthetic::{Commit, Link, LinkController, LinkState, Outcome, Rejected, Request, SubjectRef},
 };
 
-const PROFILE: u128 = 17;
+const PROFILE: u128 = 1;
 const POLICY: u64 = 3;
 const APPLY: Action = Action::Apply([1; 32]);
-const UNDO: Action = Action::Undo {
-    batch: 9,
-    revision: 4,
-};
+const UNDO: Action = undo(9, 4);
+const BROWSE: Action = browse(9, 4);
+const OPEN: Action = open(9, 4, 17);
+const ACTIONS: [Action; 4] = [APPLY, UNDO, BROWSE, OPEN];
+
+const fn undo(batch: u128, revision: u64) -> Action {
+    Action::Undo { batch, revision }
+}
+
+const fn browse(batch: u128, revision: u64) -> Action {
+    Action::BrowseImport { batch, revision }
+}
+
+const fn open(batch: u128, revision: u64, item: u128) -> Action {
+    Action::OpenImport {
+        batch,
+        revision,
+        item,
+    }
+}
 
 #[test]
 fn restart_preserves_the_owner_but_requires_fresh_undo_consent() {
@@ -36,11 +52,10 @@ fn restart_preserves_the_owner_but_requires_fresh_undo_consent() {
 #[test]
 fn revocation_retires_all_pending_actions_without_removing_ownership() {
     let mut session = LocalSession::regular(PROFILE, POLICY);
-    let apply = session.review(APPLY);
-    let undo = session.review(UNDO);
+    let pending = ACTIONS.map(|action| (session.review(action), action));
     session.revoke();
     assert_eq!(session.owns(PROFILE), Ok(()));
-    for (review, action) in [(apply, APPLY), (undo, UNDO)] {
+    for (review, action) in pending {
         assert_eq!(
             session.authorize(review, PROFILE, POLICY, action),
             Err(Denial::StaleReview)
@@ -51,9 +66,9 @@ fn revocation_retires_all_pending_actions_without_removing_ownership() {
 }
 
 #[test]
-fn changed_profile_or_policy_denies_both_actions() {
+fn changed_profile_or_policy_denies_every_action() {
     let session = LocalSession::regular(PROFILE, POLICY);
-    for action in [APPLY, UNDO] {
+    for action in ACTIONS {
         assert_eq!(
             session.authorize(session.review(action), PROFILE + 1, POLICY, action),
             Err(Denial::WrongProfile)
@@ -77,28 +92,29 @@ fn changed_profile_or_policy_denies_both_actions() {
 }
 
 #[test]
-fn confirmation_cannot_be_redirected_to_a_different_plan_action_batch_or_revision() {
+fn confirmation_cannot_be_redirected_to_another_action_or_occurrence() {
     let session = LocalSession::regular(PROFILE, POLICY);
+    for reviewed in ACTIONS {
+        for requested in ACTIONS {
+            let result = session.authorize(session.review(reviewed), PROFILE, POLICY, requested);
+            if reviewed == requested {
+                assert_eq!(result, Ok(()));
+            } else {
+                assert_eq!(result, Err(Denial::ActionChanged));
+            }
+        }
+    }
     let mut changed = [1; 32];
     changed[31] ^= 1;
     for (reviewed, requested) in [
         (APPLY, Action::Apply(changed)),
-        (APPLY, UNDO),
-        (UNDO, APPLY),
-        (
-            UNDO,
-            Action::Undo {
-                batch: 8,
-                revision: 4,
-            },
-        ),
-        (
-            UNDO,
-            Action::Undo {
-                batch: 9,
-                revision: 5,
-            },
-        ),
+        (OPEN, open(8, 4, 17)),
+        (OPEN, open(9, 5, 17)),
+        (OPEN, open(9, 4, 18)),
+        (BROWSE, browse(8, 4)),
+        (BROWSE, browse(9, 5)),
+        (UNDO, undo(8, 4)),
+        (UNDO, undo(9, 5)),
     ] {
         assert_eq!(
             session.authorize(session.review(reviewed), PROFILE, POLICY, requested),
@@ -108,7 +124,7 @@ fn confirmation_cannot_be_redirected_to_a_different_plan_action_batch_or_revisio
 }
 
 #[test]
-fn unassigned_profile_and_batch_ids_never_match() {
+fn unassigned_ids_and_empty_ledger_revisions_never_match() {
     let missing = LocalSession::regular(0, POLICY);
     assert_eq!(missing.owns(0), Err(Denial::WrongProfile));
     assert_eq!(
@@ -116,35 +132,178 @@ fn unassigned_profile_and_batch_ids_never_match() {
         Err(Denial::WrongProfile)
     );
     let session = LocalSession::regular(PROFILE, POLICY);
-    let action = Action::Undo {
-        batch: 0,
-        revision: 4,
-    };
+    for (action, denial) in [
+        (undo(0, 4), Denial::InvalidBatch),
+        (browse(0, 4), Denial::InvalidBatch),
+        (open(0, 4, 17), Denial::InvalidBatch),
+        (open(9, 4, 0), Denial::InvalidItem),
+        (undo(9, 0), Denial::InvalidRevision),
+        (browse(9, 0), Denial::InvalidRevision),
+        (open(9, 0, 17), Denial::InvalidRevision),
+    ] {
+        assert_eq!(
+            session.authorize(session.review(action), PROFILE, POLICY, action),
+            Err(denial)
+        );
+    }
+}
+
+#[test]
+fn private_agent_and_other_profiles_cannot_reach_a_persistent_session() {
+    let mut profile = LinkController::new(1);
+    let session = profile.local_session(Regular(1), POLICY).unwrap();
+    let pending = session.review(OPEN);
+    for (origin, denial) in [
+        (Private, Denial::TemporarySession),
+        (Agent, Denial::TemporarySession),
+        (Regular(0), Denial::WrongProfile),
+        (Regular(2), Denial::WrongProfile),
+    ] {
+        assert_eq!(profile.local_session(origin, POLICY).err(), Some(denial));
+    }
+    let session = profile.local_session(Regular(1), POLICY).unwrap();
+    assert_eq!(session.authorize(pending, 1, POLICY, OPEN), Ok(()));
+}
+
+fn pending(controller: &mut LinkController<u128>) -> Review {
+    controller
+        .local_session(Regular(1), POLICY)
+        .unwrap()
+        .review(OPEN)
+}
+
+fn require_new_review(controller: &mut LinkController<u128>, stale: Review) {
+    let session = controller.local_session(Regular(1), POLICY).unwrap();
+    assert_eq!(session.owns(1), Ok(()));
     assert_eq!(
-        session.authorize(session.review(action), PROFILE, POLICY, action),
-        Err(Denial::InvalidBatch)
+        session.authorize(stale, 1, POLICY, OPEN),
+        Err(Denial::StaleReview)
+    );
+    assert_eq!(
+        session.authorize(session.review(OPEN), 1, POLICY, OPEN),
+        Ok(())
     );
 }
 
 #[test]
-fn simulated_account_revocation_preserves_local_control_and_grants_no_sync_access() {
+fn returning_to_the_same_policy_or_restarting_cannot_revive_a_review() {
+    let mut profile = LinkController::new(1);
+    let disabled = pending(&mut profile);
+    assert_eq!(
+        profile.local_session(Regular(1), 0).err(),
+        Some(Denial::InvalidPolicy)
+    );
+    require_new_review(&mut profile, disabled);
+    let changed = pending(&mut profile);
+    profile.local_session(Regular(1), POLICY + 1).unwrap();
+    require_new_review(&mut profile, changed);
+    let previous = pending(&mut profile);
+    let mut profile = profile.restart();
+    require_new_review(&mut profile, previous);
+}
+
+fn link(controller: &mut LinkController<u128>, audience: Audience) -> Link<u128> {
+    let attempt = controller.begin(Request::Link(audience)).unwrap();
+    controller
+        .complete(attempt, Outcome::Verified(audience, SubjectRef(7)))
+        .unwrap();
+    controller.receipt(attempt, Commit::Confirmed).unwrap();
+    let LinkState::Linked(link) = controller.state() else {
+        panic!("expected a simulated link")
+    };
+    link
+}
+
+#[test]
+fn uncertain_replacement_and_lost_link_leave_local_items_available_for_review() {
+    let mut profile = LinkController::new(1);
+    let original = link(&mut profile, Audience::PersonalMicrosoft);
+    let before = pending(&mut profile);
+    let audience = Audience::EntraWorkOrSchool;
+    let change = profile.begin(Request::Link(audience)).unwrap();
+    profile
+        .complete(change, Outcome::Verified(audience, SubjectRef(8)))
+        .unwrap();
+    profile.receipt(change, Commit::Unknown).unwrap();
+    assert!(!profile.can_use(original));
+    require_new_review(&mut profile, before);
+    let renewed = pending(&mut profile);
+    profile.receipt(change, Commit::Unknown).unwrap();
+    profile.receipt(change, Commit::Failed).unwrap();
+    assert!(profile.can_use(original));
+    let session = profile.local_session(Regular(1), POLICY).unwrap();
+    assert_eq!(session.authorize(renewed, 1, POLICY, OPEN), Ok(()));
+    let before_loss = session.review(OPEN);
+    profile.lose_entry(original).unwrap();
+    require_new_review(&mut profile, before_loss);
+}
+
+#[test]
+fn identical_accounts_and_occurrence_ids_do_not_transfer_ownership_or_consent() {
+    let mut one = LinkController::new(1);
+    let mut two = LinkController::new(2);
+    let audience = Audience::PersonalMicrosoft;
+    let first = link(&mut one, audience);
+    let second = link(&mut two, audience);
+    assert!(!two.can_use(first));
+    let p = one.local_session(Regular(1), POLICY).unwrap();
+    let q = two.local_session(Regular(2), POLICY).unwrap();
+    assert_eq!(p.owns(2), Err(Denial::WrongProfile));
+    assert_eq!(q.owns(1), Err(Denial::WrongProfile));
+    for action in ACTIONS {
+        assert_eq!(
+            q.authorize(p.review(action), 2, POLICY, action),
+            Err(Denial::StaleReview)
+        );
+        assert_eq!(
+            p.authorize(q.review(action), 1, POLICY, action),
+            Err(Denial::StaleReview)
+        );
+    }
+    let unaffected = q.review(OPEN);
+    one.unlink(first).unwrap();
+    assert!(two.can_use(second));
+    let q = two.local_session(Regular(2), POLICY).unwrap();
+    assert_eq!(q.authorize(unaffected, 2, POLICY, OPEN), Ok(()));
+}
+
+#[test]
+fn simulated_link_revocation_and_logout_require_fresh_consent_without_losing_local_control() {
     for audience in [Audience::PersonalMicrosoft, Audience::EntraWorkOrSchool] {
-        let session = LocalSession::regular(PROFILE, POLICY);
         let mut controller = LinkController::new(PROFILE);
-        let attempt = controller.begin(Request::Link(audience)).unwrap();
-        controller
-            .complete(attempt, Outcome::Verified(audience, SubjectRef(7)))
-            .unwrap();
-        controller.receipt(attempt, Commit::Confirmed).unwrap();
-        let LinkState::Linked(link) = controller.state() else {
-            panic!("expected a simulated link")
-        };
+        let before_link = pending(&mut controller);
+        let original = link(&mut controller, audience);
+        require_new_review(&mut controller, before_link);
+        let before_revocation = pending(&mut controller);
         let refresh = controller.begin(Request::Refresh).unwrap();
         controller.complete(refresh, Outcome::Revoked).unwrap();
-        assert!(!controller.can_use(link));
-        assert_eq!(session.owns(PROFILE), Ok(()));
-        let review = session.review(UNDO);
-        assert_eq!(session.authorize(review, PROFILE, POLICY, UNDO), Ok(()));
+        assert!(!controller.can_use(original));
+        require_new_review(&mut controller, before_revocation);
+
+        let current = link(&mut controller, audience);
+        let before_logout = pending(&mut controller);
+        let delayed = controller.begin(Request::Refresh).unwrap();
+        controller.unlink(current).unwrap();
+        assert!(!controller.can_use(current));
+        require_new_review(&mut controller, before_logout);
+        let renewed = pending(&mut controller);
+        assert_eq!(
+            controller.complete(delayed, Outcome::Refreshed),
+            Err(Rejected::Mismatch)
+        );
+        let cleanup = controller.begin(Request::Cleanup).unwrap();
+        controller
+            .complete(
+                cleanup,
+                Outcome::Cleanup {
+                    deleted: true,
+                    revoked: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(controller.state(), LinkState::Unlinked);
+        let session = controller.local_session(Regular(1), POLICY).unwrap();
+        assert_eq!(session.authorize(renewed, 1, POLICY, OPEN), Ok(()));
         assert_eq!(
             Capability::EdgeSync(audience).gate(),
             Gate::MissingReadWriteContract

@@ -4,21 +4,51 @@
 
 use std::sync::Arc;
 
+/// Trusted dispatch scope. A disposable context has no persistent profile ID.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Origin<P> {
+    Regular(P),
+    Private,
+    Agent,
+}
+
+impl Origin<u128> {
+    /// Resolve before selecting a directory, opening a writer or reading history.
+    pub fn persistent_profile(self) -> Result<u128, Denial> {
+        match self {
+            Self::Regular(0) => Err(Denial::WrongProfile),
+            Self::Regular(profile) => Ok(profile),
+            Self::Private | Self::Agent => Err(Denial::TemporarySession),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     /// MIG's fingerprint of the complete reviewed plan, including its revision.
     Apply([u8; 32]),
     /// The committed batch and the destination revision shown for undo.
     Undo { batch: u128, revision: u64 },
+    /// List this batch at the reviewed revision without opening any item.
+    BrowseImport { batch: u128, revision: u64 },
+    /// One reviewed occurrence, even when multiple items share an address.
+    OpenImport {
+        batch: u128,
+        revision: u64,
+        item: u128,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Denial {
     WrongProfile,
+    TemporarySession,
     StaleReview,
     InvalidPolicy,
     ActionChanged,
     InvalidBatch,
+    InvalidItem,
+    InvalidRevision,
 }
 
 /// Keep in the trusted controller while the user reviews the action.
@@ -52,6 +82,13 @@ impl LocalSession {
     pub fn owns(&self, receipt_profile: u128) -> Result<(), Denial> {
         if self.profile == 0 || self.profile != receipt_profile {
             return Err(Denial::WrongProfile);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_policy(&self, current_policy: u64) -> Result<(), Denial> {
+        if self.policy == 0 || self.policy != current_policy {
+            return Err(Denial::InvalidPolicy);
         }
         Ok(())
     }
@@ -94,15 +131,23 @@ impl LocalSession {
         if !Arc::ptr_eq(&self.generation, &review.generation) {
             return Err(Denial::StaleReview);
         }
-        if self.policy == 0 || self.policy != current_policy {
-            return Err(Denial::InvalidPolicy);
-        }
+        self.check_policy(current_policy)?;
         if review.action != current_action {
             return Err(Denial::ActionChanged);
         }
-        if matches!(current_action, Action::Undo { batch: 0, .. }) {
-            return Err(Denial::InvalidBatch);
+        match current_action {
+            Action::Undo { batch: 0, .. }
+            | Action::BrowseImport { batch: 0, .. }
+            | Action::OpenImport { batch: 0, .. } => Err(Denial::InvalidBatch),
+            Action::OpenImport { item: 0, .. } => Err(Denial::InvalidItem),
+            // Revision zero is an empty destination before the first commit.
+            Action::Undo { revision: 0, .. }
+            | Action::BrowseImport { revision: 0, .. }
+            | Action::OpenImport { revision: 0, .. } => Err(Denial::InvalidRevision),
+            Action::Apply(_)
+            | Action::Undo { .. }
+            | Action::BrowseImport { .. }
+            | Action::OpenImport { .. } => Ok(()),
         }
-        Ok(())
     }
 }

@@ -8,9 +8,14 @@ pub enum Check {
     Toolbar,
     Engine(u16),
     Import(u16),
+    Open(u16),
+    Profiles(u16),
+    Recovery(u16),
+    Seed(u16),
 }
 
 pub struct Options {
+    pub profile: Option<u8>,
     pub check: Option<Check>,
     pub transport: Option<Transport>,
     pub hidden: bool,
@@ -51,8 +56,47 @@ impl Access {
 
 impl Options {
     pub fn parse(args: Vec<String>) -> Result<Self, String> {
+        let profile = match args.as_slice() {
+            [] => Some(1),
+            [flag] if flag == "--private" => Some(0),
+            [flag, id] if flag == "--profile" && matches!(id.as_str(), "1" | "2") => {
+                Some(if id == "1" { 1 } else { 2 })
+            }
+            _ => None,
+        };
+        if profile.is_some() {
+            return Ok(Self {
+                profile,
+                check: None,
+                transport: None,
+                hidden: false,
+                exit_on_stdin_close: false,
+                access: Access::Regular,
+            });
+        }
         let check = match args.as_slice() {
             [flag] if flag == "--check-shell" => Some(Check::Toolbar),
+            [flag, port]
+                if matches!(
+                    flag.as_str(),
+                    "--check-recovery"
+                        | "--check-profiles"
+                        | "--check-open"
+                        | "--check-recovery-seed"
+                ) =>
+            {
+                let port = port
+                    .parse()
+                    .ok()
+                    .filter(|n: &u16| *n != 0)
+                    .ok_or("Expected a nonzero fixture port.")?;
+                Some(match flag.as_str() {
+                    "--check-open" => Check::Open(port),
+                    "--check-profiles" => Check::Profiles(port),
+                    "--check-recovery" => Check::Recovery(port),
+                    _ => Check::Seed(port),
+                })
+            }
             [flag, port] if flag == "--check-import" => Some(Check::Import(
                 port.parse()
                     .ok()
@@ -73,6 +117,7 @@ impl Options {
                 sites.insert(format!("http://127.0.0.1:{port}"));
             }
             return Ok(Self {
+                profile,
                 check: Some(check),
                 transport: None,
                 hidden: true,
@@ -122,6 +167,7 @@ impl Options {
             Access::Regular
         };
         Ok(Self {
+            profile,
             check: None,
             transport,
             hidden,
@@ -136,6 +182,33 @@ mod tests {
     use super::*;
     fn parse(args: &str) -> Result<Options, String> {
         Options::parse(args.split_whitespace().map(str::to_owned).collect())
+    }
+
+    #[test]
+    fn regular_and_private_modes_are_exclusive_with_automation_and_tests() {
+        for (args, profile) in [
+            ("", 1),
+            ("--profile 1", 1),
+            ("--profile 2", 2),
+            ("--private", 0),
+        ] {
+            assert_eq!(parse(args).unwrap().profile, Some(profile));
+        }
+        for invalid in [
+            "--private --mcp",
+            "--mcp --profile 1",
+            "--profile 0",
+            "--profile 3",
+            "--profile ../other",
+            "--check-open 0",
+            "--check-profiles 0",
+            "--check-recovery 0",
+            "--private --check-open 20",
+            "--check-recovery 20 --mcp",
+            "--mcp --check-profiles 20",
+        ] {
+            assert!(parse(invalid).is_err());
+        }
     }
 
     #[test]

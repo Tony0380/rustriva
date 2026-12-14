@@ -1,7 +1,7 @@
 //! In-memory C08 event ordering for one synthetic regular profile.
 //! The harness supplies distinct profile keys. No private sessions or live account data.
 
-use crate::Audience;
+use crate::{Audience, local::LocalSession};
 
 pub mod ownership;
 
@@ -92,6 +92,8 @@ pub struct Cleanup {
 
 pub struct LinkController<P> {
     profile: P,
+    // Drop outstanding reviews at a binding boundary. The profile keeps its data.
+    local: Option<LocalSession>,
     epoch: u64,
     last_attempt: u64,
     state: LinkState<P>,
@@ -108,6 +110,7 @@ impl<P: Copy + Eq> LinkController<P> {
     pub fn new(profile: P) -> Self {
         Self {
             profile,
+            local: None,
             epoch: 0,
             last_attempt: 0,
             state: LinkState::Unlinked,
@@ -158,6 +161,11 @@ impl<P: Copy + Eq> LinkController<P> {
         Ok(())
     }
 
+    fn require_reauth(&mut self, link: Link<P>) {
+        self.state = LinkState::NeedsReauth(link);
+        self.local = None;
+    }
+
     fn reconcile_vault(&mut self) {
         if self.locked || matches!(self.phase, Phase::CheckingCommit(_)) {
             return;
@@ -165,7 +173,7 @@ impl<P: Copy + Eq> LinkController<P> {
         if let LinkState::Linked(link) = self.state
             && !self.vault.contains(&link)
         {
-            self.state = LinkState::NeedsReauth(link);
+            self.require_reauth(link);
             if matches!(
                 self.pending,
                 Some(Attempt {
@@ -259,7 +267,7 @@ impl<P: Copy + Eq> LinkController<P> {
                 let LinkState::Linked(link) = self.state else {
                     return Err(Rejected::InvalidState);
                 };
-                self.state = LinkState::NeedsReauth(link);
+                self.require_reauth(link);
             }
             (Request::Cleanup, _, Outcome::Cleanup { deleted, revoked }) => {
                 let cleanup = self.cleanup.as_mut().ok_or(Rejected::InvalidState)?;
@@ -307,10 +315,14 @@ impl<P: Copy + Eq> LinkController<P> {
         };
         match result {
             Commit::Unknown => {
+                if matches!(self.phase, Phase::Staged(_)) {
+                    self.local = None;
+                }
                 self.phase = Phase::CheckingCommit(link);
                 return Ok(());
             }
             Commit::Confirmed => {
+                self.local = None;
                 self.epoch = link.epoch;
                 self.state = if !self.locked && self.vault.contains(&link) {
                     LinkState::Linked(link)
@@ -335,6 +347,7 @@ impl<P: Copy + Eq> LinkController<P> {
         match self.state() {
             LinkState::Linked(link) | LinkState::NeedsReauth(link) if link == expected => {
                 self.epoch = self.epoch.checked_add(1).ok_or(Rejected::Exhausted)?;
+                self.local = None;
                 self.state = LinkState::CleanupPending(link);
                 self.cleanup = Some(Cleanup {
                     deletion_pending: true,
@@ -349,6 +362,7 @@ impl<P: Copy + Eq> LinkController<P> {
 
     /// Drop broker callbacks. Keep the unresolved writer receipt and cleanup work.
     pub fn restart(mut self) -> Self {
+        self.local = None;
         if !matches!(self.phase, Phase::CheckingCommit(_)) {
             self.retire();
         }

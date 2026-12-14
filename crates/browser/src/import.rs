@@ -1,4 +1,5 @@
-//! The native toolbar receives only counts, coarse errors and one-use handles.
+//! Previews and history expose counts. Explicitly browsing an active batch
+//! also reveals bounded titles and origins with one-use handles.
 //! Parsing, approval state and SQLite live on a serialized background worker.
 use rustriva_edge_import::{ImportError, MAX_BYTES, Preview};
 use rustriva_identity::local::{Action, LocalSession, Review};
@@ -14,11 +15,9 @@ use std::{
 };
 
 mod check;
+mod items;
 pub use check::Measurements;
 
-// This preview exposes exactly one regular profile. No agent or private
-// context can construct the native bridge.
-const PROFILE: u128 = 1;
 type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Deserialize)]
@@ -28,6 +27,9 @@ pub enum Request {
     ImportHistory {},
     ApplyImport { token: String, duplicate: bool },
     UndoImport { token: String },
+    BrowseImport { token: String },
+    PageImport { token: String },
+    OpenImport { token: String },
     CancelImport {},
 }
 
@@ -124,39 +126,96 @@ struct Approval {
     plan: Plan,
     review: Review,
 }
-struct Undo {
+
+#[derive(Clone, Copy)]
+struct Batch {
     receipt: Receipt,
     revision: u64,
-    review: Review,
     created: Instant,
     issued: SystemTime,
 }
+
+impl Batch {
+    fn new(receipt: Receipt, revision: u64) -> Self {
+        Self {
+            receipt,
+            revision,
+            created: Instant::now(),
+            issued: SystemTime::now(),
+        }
+    }
+
+    fn fresh(&self) -> Result<()> {
+        if self.created.elapsed().as_secs() >= 300
+            || !self.issued.elapsed().is_ok_and(|age| age.as_secs() < 300)
+        {
+            return Err("stale");
+        }
+        Ok(())
+    }
+
+    // Keep the writer guard until the selected action has been checked.
+    // Receipt equality includes the persistent destination identity and owner.
+    fn reopen(&self, flow: &Flow) -> Result<(Destination, usize)> {
+        self.fresh()?;
+        flow.owner
+            .owns(self.receipt.profile)
+            .map_err(|_| "recovery")?;
+        let destination = flow.destination()?;
+        if self.receipt.undone_at.is_some()
+            || destination.status().map_err(error)?.revision != self.revision
+        {
+            return Err("stale");
+        }
+        let history = destination.history().map_err(error)?;
+        let index = history
+            .iter()
+            .position(|row| *row == self.receipt)
+            .ok_or("stale")?;
+        Ok((destination, history.len() - index))
+    }
+}
+
+struct HistoryGrant {
+    batch: Batch,
+    undo: Review,
+    browse: Review,
+}
+
 pub struct Flow {
     directory: PathBuf,
+    profile: u128,
     owner: LocalSession,
     pending: Option<Approval>,
-    reversals: HashMap<String, Undo>,
+    batches: HashMap<String, HistoryGrant>,
+    pages: HashMap<String, items::Page>,
+    items: HashMap<String, items::Grant>,
     pub measurements: Measurements,
 }
 
 impl Flow {
-    pub fn new(directory: PathBuf) -> Self {
+    pub fn new(directory: PathBuf, profile: u128) -> Self {
         Self {
             directory,
-            owner: LocalSession::regular(PROFILE, Policy::default().epoch),
+            profile,
+            owner: LocalSession::regular(profile, Policy::default().epoch),
             pending: None,
-            reversals: HashMap::new(),
+            batches: HashMap::new(),
+            pages: HashMap::new(),
+            items: HashMap::new(),
             measurements: Measurements::default(),
         }
     }
 
     fn destination(&self) -> Result<Destination> {
-        Destination::open(&self.directory, PROFILE).map_err(error)
+        Destination::open(&self.directory, self.profile).map_err(error)
     }
 
     fn reset(&mut self) {
         self.pending = None;
-        self.reversals.clear();
+        self.batches.clear();
+        self.pages.clear();
+        self.items.clear();
         self.owner.revoke();
     }
 
@@ -176,6 +235,10 @@ impl Flow {
                 self.apply(&token, duplicate)
             }
             Job::Request(Request::UndoImport { token }) => self.undo(&token),
+            Job::Request(Request::BrowseImport { token }) => self.browse(&token),
+            Job::Request(Request::PageImport { token }) => self.page(&token),
+            // Only the trusted host worker may consume an opening request.
+            Job::Request(Request::OpenImport { .. }) => Err("stale"),
             Job::Request(Request::CancelImport {}) => {
                 if self.pending.is_some() {
                     self.measurements.cancellations += 1;
@@ -194,7 +257,7 @@ impl Flow {
         self.reset();
         let plan = Destination::preview_at(
             &self.directory,
-            PROFILE,
+            self.profile,
             inputs.html.as_deref(),
             inputs.json.as_deref(),
             Policy::default(),
@@ -223,7 +286,12 @@ impl Flow {
         let policy = Policy::default();
         let fingerprint = plan.fingerprint();
         self.owner
-            .authorize(review, PROFILE, policy.epoch, Action::Apply(fingerprint))
+            .authorize(
+                review,
+                self.profile,
+                policy.epoch,
+                Action::Apply(fingerprint),
+            )
             .map_err(|_| "policy")?;
         self.reset();
         let start = Instant::now();
@@ -261,20 +329,15 @@ impl Flow {
                 None
             } else {
                 let handle = token()?;
-                let review = self.owner.review(Action::Undo {
-                    batch: receipt.batch,
-                    revision,
-                });
-                self.reversals.insert(
-                    handle.clone(),
-                    Undo {
-                        receipt,
-                        revision,
-                        review,
-                        created: Instant::now(),
-                        issued: SystemTime::now(),
-                    },
-                );
+                let batch = receipt.batch;
+                let grant = HistoryGrant {
+                    batch: Batch::new(receipt, revision),
+                    undo: self.owner.review(Action::Undo { batch, revision }),
+                    browse: self.owner.review(Action::BrowseImport { batch, revision }),
+                };
+                if self.batches.insert(handle.clone(), grant).is_some() {
+                    return Err("busy");
+                }
                 Some(handle)
             };
             batches.push(json!({"token":id,"number":receipts.len()-index,"summary":summary(receipt.counts),"undone":undone}));
@@ -283,33 +346,16 @@ impl Flow {
     }
 
     fn undo(&mut self, handle: &str) -> Result<Value> {
-        let Undo {
-            receipt,
-            revision,
-            review,
-            created,
-            issued,
-        } = self.reversals.remove(handle).ok_or("stale")?;
-        if created.elapsed().as_secs() >= 300
-            || !issued.elapsed().is_ok_and(|age| age.as_secs() < 300)
-        {
-            return Err("stale");
-        }
+        let grant = self.batches.remove(handle).ok_or("stale")?;
+        let (mut destination, number) = grant.batch.reopen(self)?;
+        let receipt = grant.batch.receipt;
         let batch = receipt.batch;
-        let mut destination = self.destination()?;
-        if destination.status().map_err(error)?.revision != revision {
-            return Err("stale");
-        }
-        let history = destination.history().map_err(error)?;
-        let index = history
-            .iter()
-            .position(|row| *row == receipt)
-            .ok_or("stale")?;
-        self.owner.owns(receipt.profile).map_err(|_| "recovery")?;
+        let revision = grant.batch.revision;
+        grant.batch.fresh()?;
         self.owner
             .authorize(
-                review,
-                PROFILE,
+                grant.undo,
+                self.profile,
                 Policy::default().epoch,
                 Action::Undo { batch, revision },
             )
@@ -330,7 +376,7 @@ impl Flow {
             return Err("uncertain");
         }
         self.measurements.undone(elapsed);
-        Ok(json!({"kind":"undone","number":history.len()-index,"summary":summary(receipt.counts)}))
+        Ok(json!({"kind":"undone","number":number,"summary":summary(receipt.counts)}))
     }
 }
 

@@ -9,6 +9,8 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -300,31 +302,158 @@ def run(exe, root, *, require_same_window=False):
           f"independent form state verified. Window topology: {topology}. Helpers {dict(helpers)}")
 
 
+@dataclass(frozen=True, repr=False)
+class Binding:
+    profile: str
+    launch: str
+    native: int
+    tab: int
+    generation: int
+    document: str
+
+
+class Challenges:
+    """One harness-owned profile root and random launch scope. No page supplies native IDs."""
+
+    def __init__(self, directory, launch, profile):
+        require(all(re.fullmatch("[0-9a-f]{32}", item) for item in (profile, launch)),
+                "invalid profile or launch")
+        self.directory = directory
+        self.launch = launch
+        self.profile = profile
+        self.round = 0
+        self.pending = None
+        self.live = {}
+        self.windows = {}
+        self.retired = set()
+        self.used = set()
+        self.documents = set()
+
+    def request(self):
+        require(self.pending is None and self.round < len(PHASES), "duplicate challenge")
+        sample = f"{self.launch}-{self.round + 1}"
+        require(not (self.directory / (sample + ".native")).exists(), "old native sample")
+        (self.directory / (sample + ".request")).touch(exist_ok=False)
+        self.pending = sample
+
+    def admit_close(self, target):
+        require(self.live.get(target.tab) == target, "stale close")
+        return {key: value for key, value in self.live.items() if key != target.tab}
+
+    def verify(self, claims, windows, *, close=None, reload=None):
+        # Consume the request even on rejection. No retry with partial answers.
+        sample, self.pending = self.pending, None
+        require(sample is not None, "unsolicited proof")
+        path = self.directory / (sample + ".native")
+        require(path.is_file() and path.stat().st_size <= 512, "missing native sample")
+        with path.open("rb") as stream:
+            lines = stream.read(513).split(b"\n")
+        path.unlink()
+        require(1 <= len(windows) <= 3 and type(claims) is list and
+                len(lines) - 1 == len(claims) == len(windows) and
+                lines[0] == f"{self.profile} {sample}".encode(), "wrong scope or incomplete proof")
+        answers = {}
+        for line in lines[1:]:
+            match = re.fullmatch(rb"([1-9]\d{0,9}) ([1-9]\d{0,2}) ([1-9]\d{0,9}) ([a-f0-9]{32})", line)
+            require(match, "invalid native sample")
+            native, generation, root = map(int, match.groups()[:3])
+            nonce = match[4].decode()
+            require(max(native, root) <= 2147483647 and nonce not in self.used and
+                    nonce not in answers, "ambiguous or replayed native challenge")
+            answers[nonce] = (native, generation, root)
+        self.used.update(answers)
+        current, roots = {}, {}
+        for claim in claims:
+            require(type(claim) is list and len(claim) == 3, "invalid challenge response")
+            tab, doc, nonce = claim
+            require(type(tab) is int and 0 <= tab <= 2147483647 and tab in windows and tab not in current and
+                    isinstance(doc, str) and re.fullmatch("[0-9A-F]{32}", doc) and
+                    isinstance(nonce, str) and nonce in answers, "unmatched challenge")
+            native, generation, root = answers.pop(nonce)
+            current[tab] = Binding(self.profile, self.launch, native, tab, generation, doc)
+            require(roots.setdefault(windows[tab], root) == root, "split native root")
+        natives = {item.native for item in current.values()}
+        docs = {item.document for item in current.values()}
+        require(len(natives) == len(docs) == len(current) and
+                len(set(roots.values())) == len(roots) and self.windows.items() <= roots.items(),
+                "ambiguous or replaced native root or object")
+        expected = self.admit_close(close) if close else self.live
+        require(expected.keys() <= current.keys() and
+                (reload is None or reload in expected), "missing live binding")
+        retired = self.retired | ({close} if close else set())
+        for tab, value in current.items():
+            before = expected.get(tab)
+            if before is None:
+                require(value.document not in self.documents and all(
+                    old.native != value.native and old.tab != tab for old in retired),
+                    "retired native, tab or document")
+            elif tab == reload:
+                require(value.native == before.native and value.generation == before.generation + 1
+                        and value.document not in self.documents, "stale replacement document")
+            else:
+                require(before == value, "rebound live tab")
+        self.live, self.retired = current, retired
+        self.windows = roots
+        self.documents.update(docs)
+        self.round += 1
+
+    def check_exit(self, receipt, tab):
+        require(self.round == 1 and set(self.live) == {tab}, "missing profile association")
+        return check_profile(receipt, tab, self.live[tab].native)
+
+
+PHASES = ("duplicate", "duplicate", "gap", "gap", "group", "transfer", "transfer",
+          "restart", "close", "replace", "reload")
+
+
 class Bridge:
     """Keep ordered, bounded IDs inside one trial. Never forward a page or URL."""
 
-    def __init__(self, verifier):
+    def __init__(self, verifier, challenges):
         self.verifier = verifier
+        self.challenges = challenges
         self.history = b""
         self.count = 0
-        self.bindings = []
+        self.original = self.copy = self.replacement = None
+        self.reordered = False
+        self.worker = None
+        self.sleeping = False
         self.lock = threading.Lock()
 
     def observe(self, record):
         require(type(record) is dict and set(record) == {"status", "phase", "proof"},
                 "invalid observation")
         with self.lock:
-            if record["status"] != "inventory":
+            if record["status"] == "reorder":
+                require(self.count == 2 and not self.reordered and record["phase"] == "gap"
+                        and record["proof"] == {}, "unexpected reorder")
+                (self.challenges.directory / "reorder").touch(exist_ok=False)
+                self.reordered = True
+                return True
+            if record["status"] not in ("challenge", "inventory"):
                 if record["status"] == "waiting":
-                    require(self.count == 6, "incomplete transfer")
+                    require(self.count == 7 and not self.sleeping, "incomplete transfer")
+                    self.sleeping = True
                 if record["status"] == "pass":
-                    require(self.count == 8, "incomplete recovery")
+                    require(self.count == len(PHASES) and self.reordered, "incomplete recovery")
                 return False
-            phases = ("duplicate", "duplicate", "gap", "gap", "group", "transfer", "restart", "close")
-            require(self.count < len(phases) and record["phase"] == phases[self.count],
+            require(self.count < len(PHASES) and record["phase"] == PHASES[self.count],
                     "unexpected inventory phase")
             proof = record["proof"]
-            require(type(proof) is dict and set(proof) == {"rows"}, "invalid inventory")
+            require(type(proof) is dict and isinstance(proof.get("worker"), str)
+                    and re.fullmatch("[0-9a-f]{32}", proof["worker"]), "invalid worker epoch")
+            if record["status"] == "challenge":
+                require(set(proof) == {"worker"}, "unexpected challenge input")
+                if record["phase"] == "restart":
+                    require(self.sleeping and proof["worker"] != self.worker, "worker did not restart")
+                else:
+                    require(self.worker in (None, proof["worker"]), "wrong worker")
+                self.challenges.request()
+                self.worker = proof["worker"]
+                self.sleeping = False
+                return True
+            require(set(proof) == {"rows", "claims", "worker"} and self.worker == proof["worker"]
+                    and self.challenges.pending is not None, "invalid inventory")
             rows = proof["rows"]
             require(type(rows) is list and 1 <= len(rows) <= 3 and all(
                 type(row) is list and len(row) == 5 and all(
@@ -336,9 +465,30 @@ class Bridge:
                                     stderr=subprocess.DEVNULL, timeout=5)
             require(result.returncode == 0 and result.stdout.strip() == str(self.count + 1).encode(),
                     "Rust rejected tab identity or placement")
-            for _, tab, *_ in rows:
-                if tab not in self.bindings:
-                    self.bindings.append(tab)
+            windows = {tab: window for window, tab, *_ in rows}
+            require(len(windows) == len(rows), "duplicate tab")
+            previous = set(self.challenges.live)
+            self.challenges.verify(proof["claims"], windows,
+                                   close=self.copy if record["phase"] == "close" else None,
+                                   reload=self.replacement.tab if record["phase"] == "reload" else None)
+            live = self.challenges.live
+            if self.count in (0, 1, 9):
+                # The bijection already exists here. Identify the subject of
+                # each fixture action by set difference, independent of order.
+                new, = set(live) - previous
+                if self.count == 0:
+                    self.original = live[new]
+                elif self.count == 1:
+                    self.copy = live[new]
+                else:
+                    self.replacement = live[new]
+                    # Replay B's close after D has occupied the same strip position.
+                    try:
+                        self.challenges.admit_close(self.copy)
+                    except ValueError:
+                        pass
+                    else:
+                        raise ValueError("late close still routable")
             self.count += 1
             self.history = prefix
             return True
@@ -352,37 +502,46 @@ def created_ids(events, count):
     return ids
 
 
-def check_combined(status, receipt, helpers, bindings):
+def check_combined(status, receipt, helpers, bridge):
     require(status == 0, f"combined control exited with code {status}")
     require(all(helpers[role] > 0 for role in ("renderer", "gpu-process", "utility")),
             "incomplete combined helper sample")
     events = (receipt or b"").split(b"\n")
-    require(len(bindings) == len(set(bindings)) == 3, "missing tab identities")
-    popup, a, b, c = created_ids(events, 4)
+    session = bridge.challenges
+    require(session.round == len(PHASES) and len(session.live) == 3 and session.retired == {bridge.copy},
+            "incomplete challenge history")
+    bindings = set(session.live.values()) | session.retired
+    native_ids = {str(binding.native).encode() for binding in bindings}
+    created = set(created_ids(events, 5))
+    require(len(native_ids) == 4 and native_ids < created, "unknown native lifetime")
+    popup, = created - native_ids
+    a = str(bridge.original.native).encode()
+    b = str(bridge.copy.native).encode()
     # Renderer context callbacks can arrive on either side of the load callback.
     # Distinguish those from the browser's ordered lifecycle.
-    require(events.count(b"restricted") == 4, "incomplete renderer observations")
-    require([e for e in events if e != b"restricted" and not e.startswith(b"closed ")] == [
-        VERSION.encode(), b"created " + popup, b"entry", b"created " + a, b"entry", b"positioned",
-        b"page", b"installed", b"armed", b"veto A", b"retained A", b"created " + b,
-        b"page", b"same root", b"created " + c, b"page", b"distinct roots",
-        b"transfer " + b, b"restart " + b,
+    require(events.count(b"restricted") == 5, "incomplete renderer observations")
+    require([e for e in events if e != b"restricted" and not e.startswith((b"closed ", b"created "))] == [
+        VERSION.encode(), b"entry", b"entry", b"page", b"installed", b"armed",
+        b"veto " + a, b"retained A", b"sample 1", b"page", b"sample 2", b"reorder " + a,
+        b"sample 3", b"sample 4", b"sample 5", b"page", b"sample 6", b"sample 7",
+        b"sample 8", b"sample 9", b"page", b"sample 10", b"page", b"sample 11",
     ], "unexpected combined CEF lifecycle")
     closed = [e[7:] for e in events if e.startswith(b"closed ")]
-    require(closed[:2] == [popup, b] and sorted(closed[2:]) == sorted([a, c])
-            and events.index(b"closed " + b) > events.index(b"restart " + b),
+    require(len(closed) == 5 and set(closed) == created and closed[:2] == [popup, b]
+            and events.index(b"closed " + popup) < events.index(b"sample 1")
+            and events.index(b"sample 8") < events.index(b"closed " + b) < events.index(b"sample 9")
+            and all(events.index(b"closed " + ident) > events.index(b"sample 11")
+                    for ident in closed[2:]),
             "unexpected combined retirement")
-    # Compare the documented ID equality independently of the physical move.
-    # Never use the fixture order as a command routing table.
-    return sum(int(native) == tab for native, tab in zip((a, b, c), bindings))
+    return sum(item.native == item.tab for item in bindings)
 
 
-def check_profile(receipt, tab):
+def check_profile(receipt, tab, native):
     events = receipt.split(b"\n")
     identity, = created_ids(events, 1)
-    require(events.count(b"restricted") == 1 and
+    require(int(identity) == native and events.count(b"restricted") == 1 and
             [e for e in events if e != b"restricted"] == [
-                VERSION.encode(), b"created " + identity, b"entry", b"closed " + identity,
+                VERSION.encode(), b"created " + identity, b"entry", b"sample 1", b"closed " + identity,
             ], "unexpected CEF profile lifecycle")
     return int(identity) == tab
 
@@ -406,8 +565,10 @@ def combined_trials(exe, root, trials=3, *, require_matching_ids=False):
     for index in range(1, trials + 1):
         directory = root / f"combined-{index}"
         with companion.fixture(directory, CombinedFixture, combined=True) as (server, _, _):
-            server.bridge = Bridge(verifier)
+            session = Challenges(directory, server.run, secrets.token_hex(16))
+            server.bridge = Bridge(verifier, session)
             env = dict(os.environ, RUSTRIVA_CONTROL_ROOT=str(directory),
+                       RUSTRIVA_CONTROL_SCOPE=session.profile,
                        RUSTRIVA_CONTROL_RUN=server.run, RUSTRIVA_CONTROL_PORT=str(server.server_port))
             with subprocess.Popen([exe], cwd=directory, env=env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
@@ -425,17 +586,17 @@ def combined_trials(exe, root, trials=3, *, require_matching_ids=False):
                     if child.poll() is None:
                         child.kill()
             equal = check_combined(status, (directory / "passed").read_bytes() if status == 0 else None,
-                                   helpers, server.bridge.bindings)
+                                   helpers, server.bridge)
             matched += equal
-            print(f"Combined trial {index}: CEF/extension IDs equal {equal}/3, same native root, veto, "
-                  f"native transfer, gap, restart, "
+            print(f"Combined trial {index}: CEF/extension IDs equal {equal}/4, same native root, veto, "
+                  f"native reorder, transfer, gap, restart, replacement, reload, four verified bindings, "
                   f"{server.bridge.count} Rust inventories, {proof['before']} + {proof['after']} events, "
                   f"helpers {dict(helpers)}", flush=True)
     try:
-        matched += companion.profile_trials(exe, root, trials, check_profile)
+        matched += companion.profile_trials(exe, root, trials, Challenges)
     except companion.Failed as error:
         raise ValueError(f"CEF profile trial: {error}") from None
-    total = trials * 8
+    total = trials * 9
     print(f"CEF/extension tab ID equality: {matched}/{total}", flush=True)
     if matched != total:
         print("BLOCKED: CEF identifiers cannot directly address extension tabs.", flush=True)

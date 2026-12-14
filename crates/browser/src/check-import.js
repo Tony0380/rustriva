@@ -24,8 +24,16 @@
         await wait(() => dialog.open && dialog.dataset.view === view && !dismiss.disabled);
         check(dialog.getAttribute("aria-labelledby") === "import-title");
         check(dialog.getAttribute("aria-describedby") === "import-detail");
-        check(focused(view === "undo" ? "import-dismiss" : "import-title"));
-        check(!/Portal|University|Research|example\.|127\.0\.0\.1|https?:|\.html|\.json/.test(dialog.textContent));
+        check(focused(["undo", "confirm"].includes(view) ? "import-dismiss" : "import-title"));
+        if (view === "items" || view === "confirm") {
+            check(!/\/lectures|\/exercises|\?x=|\.html|\.json|University|Research/.test(dialog.textContent));
+            check(!dialog.querySelector("a, img, iframe"));
+            for (const site of dialog.querySelectorAll('bdi[dir="ltr"]')) {
+                check(/^http:\/\/127\.0\.0\.1:\d+$/.test(site.textContent));
+            }
+        } else {
+            check(!/Portal|University|Research|example\.|127\.0\.0\.1|https?:|\.html|\.json/.test(dialog.textContent));
+        }
         check(dialog.scrollWidth <= dialog.clientWidth + 1);
     };
     const open = async view => {
@@ -51,19 +59,39 @@
         await expect("history");
     };
     const undo = async (index, title, result) => {
-        const button = batches.children[index].querySelector("button");
+        const button = batches.children[index].querySelector(".undo");
         check(button.getAttribute("aria-label").includes(batches.children[index].querySelector("strong").textContent));
         button.click();
         await expect("undo");
         check(get("import-title").textContent === title && !get("import-summary").hidden);
         check(dismiss.getAttribute("aria-describedby") === "import-title import-detail");
         dismiss.click();
-        check(document.activeElement === batches.children[index].querySelector("button"));
+        check(document.activeElement === batches.children[index].querySelector(".undo"));
         document.activeElement.click();
         await expect("undo");
         action.click();
         await expect("undone");
         check(get("import-title").textContent === result);
+        action.click();
+        await expect("history");
+    };
+    const browseAndCancel = async (title, cancel) => {
+        const browse = batches.firstElementChild.querySelector(".browse");
+        check(browse.getAttribute("aria-label").includes(title));
+        browse.click();
+        await expect("items");
+        const items = get("import-items");
+        check(get("import-title").textContent === title && items.children.length === 8);
+        check(get("import-pages").hidden && items.querySelectorAll('bdi[dir="ltr"]').length === 8);
+        check(items.children[1].textContent.includes("Cafés & museums"));
+        check(items.children[4].textContent.includes("Portal") && items.children[7].textContent.includes("Portal"));
+        items.children[5].querySelector("button").click();
+        await expect("confirm");
+        check(dismiss.textContent === cancel && get("import-selection").textContent.includes("Lectures"));
+        check(!dialog.textContent.includes("Portal") && !items.childElementCount);
+        dismiss.click();
+        check(document.activeElement === items.children[5].querySelector("button"));
+        check(get("import-selection").hidden && !get("import-selection").textContent);
         action.click();
         await expect("history");
     };
@@ -87,6 +115,7 @@
     await apply("Import 1 complete");
     check(batches.children.length === 1 && batches.querySelector("strong").textContent === "Import 1");
     check(batches.querySelector("button") && batches.textContent.includes("3 folders · 4 favorites · 2 windows · 4 tabs"));
+    await browseAndCancel("Import 1", "Cancel");
     await close();
     get("language").click();
     await wait(() => document.documentElement.lang === "it");
@@ -102,8 +131,10 @@
     check(action.disabled);
     get("duplicate").click();
     await apply("Importazione 2 completata");
-    check(batches.children.length === 2 && batches.querySelectorAll("button").length === 2);
+    check(batches.children.length === 2 && batches.querySelectorAll(".undo").length === 2
+        && batches.querySelectorAll(".browse").length === 2);
     check(batches.querySelector("strong").textContent === "Importazione 2");
+    await browseAndCancel("Importazione 2", "Annulla");
     await undo(0, "Annullare l’importazione 2?", "Importazione 2 annullata");
     check(batches.firstElementChild.textContent.includes("Annullata") && !batches.firstElementChild.querySelector("button"));
     check(batches.lastElementChild.querySelector("button"));

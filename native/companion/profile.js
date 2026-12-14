@@ -2,6 +2,7 @@
 // between launches. Each allowed startup page has a distinct one-use path.
 "use strict";
 importScripts("config.js");
+if (cefProbe) importScripts("challenge.js");
 const {extension, runtime, scripting, storage, tabs, windows} = chrome;
 const version = runtime.getManifest().version;
 let started = false;
@@ -67,7 +68,14 @@ async function verify() {
     });
     expect(frame?.frameId === 0 && frame.result === true);
     check = "receipt";
-    await post({launch, version, tab:tab.id, document:frame.documentId});
+    const report = {launch, version, tab:tab.id, document:frame.documentId};
+    if (cefProbe) {
+        await post({challenge:launch});
+        const [id, doc, nonce] = await readChallenge(tab.id, tab.url);
+        expect(id === tab.id && doc === frame.documentId);
+        report.nonce = nonce;
+    }
+    await post(report);
     if (launch !== "interrupt" && !cefProbe) {
         await windows.remove(tab.windowId);
     }

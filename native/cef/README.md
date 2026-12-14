@@ -52,6 +52,12 @@ folders only. The runner removes its work directory at exit. Either archive
 check accepts `--archives DIR` to reuse files under their original names.
 There is no installer, certificate import, shared runtime or update step.
 
+Append `--combined` to either native command for the [phase five binding
+`rustc`. It loads the owned unpacked companion in disposable CEF profiles
+and requires an independent challenge for every tab at each checkpoint.
+`--require-matching-ids` separately requires numeric equality. It is
+expected to fail on the Windows study pin even when every challenge passes.
+
 ## Trust boundary
 
 The [pins](probe.py) select Stable `158.0.7+g8900448+chromium-158.0.8127.108`

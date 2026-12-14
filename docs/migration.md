@@ -2,14 +2,15 @@
 
 **The test case.** A user has separate personal and work profiles. The personal profile has an open workspace and a closed one. The open workspace contains a pinned tab, a collapsed group, and two copies of the same page used for different tasks. The user needs to select what to move, review exclusions, and reopen the same arrangement after restarting. Work data must stay in the work profile. Edge must remain usable throughout.
 
-In a regular 0.3 window choose **Browser options → Preview import**. Select an Edge favorites HTML export, a Rustriva v1 session JSON file, or one of each. Use synthetic data. Each file is limited to 16 MiB. The preview reads the selected files once and shows counts and exclusions. Cancel to discard the review. The inspector remains read-only.
+In a regular 0.4 window choose **Browser options → Preview import**. Select an Edge favorites HTML export, a Rustriva v1 session JSON file, or one of each. Use synthetic data. Each file is limited to 16 MiB. The preview reads the selected files once and shows counts and exclusions. Cancel to discard the review. The inspector remains read-only.
 
 1. Select both [favorites.html](../fixtures/favorites.html) and [session-v1.json](../fixtures/session-v1.json). Expect three folders, four favorites, one skipped link, two window layouts and four tabs. The JSON file is a Rustriva interchange format.
 2. Choose **Import to collection** within five minutes to store the reviewed copy locally. The browser verifies the saved items after reopening the collection. Source files, tabs and workspaces stay unchanged. Imported URLs never open during import.
 3. Open **Browser options → Import history** after a restart or an interrupted operation. Check the newest entry before retrying. Selecting the same pair while the first copy is active requires a separate checkbox and **Import another copy**.
-4. Choose **Undo…** on the desired entry and confirm **Undo import**. A changed item prevents the entire undo. An undone entry keeps a receipt. See recovery and conflicts.
+4. Choose **Browse** on an active batch. Review the title and site of one occurrence, then choose **Open page** to load it in a fresh temporary window. Closing the confirmation leaves the page unloaded. The access contract explains pagination and unavailable addresses.
+5. Choose **Undo…** on the desired entry and confirm **Undo import**. A changed item prevents the entire undo. An undone entry keeps a receipt. See recovery and conflicts.
 
-This preview stores titles and addresses without application-level encryption. The collection exposes counts, history and undo. Opening its items as live tabs, identifying closed Edge workspaces and reading synced tabs remain future work. Agent sessions have no access to the picker or import commands.
+This preview stores titles and addresses without application-level encryption. Identifying closed Edge workspaces and reading synced tabs remain future work. Private windows and agent sessions have no access to the picker or import commands.
 
 ## Edge compatibility baseline
 

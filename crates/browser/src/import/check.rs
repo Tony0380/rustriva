@@ -1,4 +1,4 @@
-use super::{Counts, Destination, Inputs, PROFILE, Receipt};
+use super::{Counts, Destination, Inputs, Receipt};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 
@@ -45,7 +45,8 @@ impl Measurements {
 
     pub fn verify(&self, path: &Path) -> Result<Value, String> {
         let failure = "The import check could not verify recovery.";
-        let db = Destination::open(path, PROFILE).map_err(|_| failure)?;
+        let profile = self.first.ok_or(failure)?.profile;
+        let db = Destination::open(path, profile).map_err(|_| failure)?;
         let state = db.status().map_err(|_| failure)?;
         let history = db.history().map_err(|_| failure)?;
         let [second, first] = history.as_slice() else {

@@ -51,7 +51,7 @@ Read `structuredContent` on success and check `isError` before using a result. F
 - Import preview, confirmation, history, undo and cancellation are regular desktop commands. Agents have no access to the collection or its approval handles.
 - Scripts inspect native controls in the main document. The adapter omits field values and excludes common sensitive inputs using type and metadata checks. Pages can still expose private information or change their behavior. Never supply credentials or secrets. No general JavaScript execution, profile access or file tools are exposed.
 - Requests are limited to 64 KiB. One browser operation can run at a time. If the UI times out after ten seconds, inspect the current state before retrying. An action may already have taken effect.
-- Normal shutdown removes the temporary profile. Forced termination can leave temporary files. Agent mode has no save command or connection to the regular layout database.
+- Normal shutdown removes the temporary profile. Forced termination can leave temporary files. Agent mode has no save command or connection to the regular layout database. Creating or activating regular windows, switching profiles, reviewing imports and opening collection items require the desktop toolbar. The profile checks exercise these denials.
 
 Run the [native smoke test](validation.md#native-browser-checks) to exercise all 14 tools on a local fixture. The [transport tests](../crates/mcp/tests/protocol.rs) use a simulated browser to test protocol and authorization independently.
 

@@ -1,5 +1,5 @@
-//! One regular profile per directory. The desktop's opaque [`Store`] and
-//! normalized [`ProfileStore`] share writer exclusion but use distinct schemas.
+//! One regular profile per directory. [`Store`], [`ProfileStore`] and
+//! [`DesktopStore`] share writer exclusion but use distinct schemas.
 //! Keep the database and writer lock together in a dedicated local directory.
 
 use std::{
@@ -11,6 +11,11 @@ use std::{
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
+mod desktop;
+pub use desktop::{
+    Book, Desktop, DesktopStore, Group, Layout, MAX_TABS, MAX_WINDOWS, MAX_WORKSPACES, SavedTab,
+    valid_color, valid_name, valid_order,
+};
 pub mod import;
 mod profile;
 pub use profile::{Command, ProfileCommit, ProfileIntent, ProfileReceipt, ProfileStore, Recovered};
@@ -19,6 +24,7 @@ pub use profile::{Command, ProfileCommit, ProfileIntent, ProfileReceipt, Profile
 enum Schema {
     Opaque = 1,
     Profile = 2,
+    Desktop = 3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +114,15 @@ impl Store {
     }
 
     fn open_schema(directory: &Path, profile: u128, schema: Schema) -> Result<Self, StoreError> {
+        Self::open_bound(directory, profile, schema, None)
+    }
+
+    fn open_bound(
+        directory: &Path,
+        profile: u128,
+        schema: Schema,
+        expected_identity: Option<u128>,
+    ) -> Result<Self, StoreError> {
         if profile == 0 {
             return Err(StoreError::InvalidId);
         }
@@ -115,9 +130,20 @@ impl Store {
             return Err(StoreError::RecoveryRequired);
         }
         let lock = directory.join("profile.lock");
-        let (writer, first_use) = match File::create_new(&lock) {
-            Ok(file) => (file, true),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => (
+        // An uncertain save must never initialize a new destination, even
+        // if the previous lock vanished after the directory was inspected.
+        let fresh = if expected_identity.is_some() {
+            None
+        } else {
+            match File::create_new(&lock) {
+                Ok(file) => Some(file),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => None,
+                Err(_) => return Err(StoreError::Unavailable),
+            }
+        };
+        let (writer, first_use) = match fresh {
+            Some(file) => (file, true),
+            None => (
                 File::options()
                     .read(true)
                     .write(true)
@@ -125,13 +151,18 @@ impl Store {
                     .map_err(|_| StoreError::Unavailable)?,
                 false,
             ),
-            Err(_) => return Err(StoreError::Unavailable),
         };
         writer.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => StoreError::ProfileInUse,
             TryLockError::Error(_) => StoreError::Unavailable,
         })?;
         let writer = WriterLock(writer);
+        let desktop_id = (schema == Schema::Desktop)
+            .then(|| desktop::check_lock(&writer.0, first_use, profile))
+            .transpose()?;
+        if expected_identity.is_some() && desktop_id != expected_identity {
+            return Err(StoreError::ProfileMismatch);
+        }
 
         let path = directory.join("profile.sqlite");
         let initialize = match path.symlink_metadata() {
@@ -147,6 +178,11 @@ impl Store {
             Err(_) => return Err(StoreError::Unavailable),
         };
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let flags = if schema == Schema::Desktop {
+            flags | OpenFlags::SQLITE_OPEN_NOFOLLOW
+        } else {
+            flags
+        };
         let mut db = Connection::open_with_flags(path, flags)?;
         db.busy_timeout(Duration::ZERO)?;
         // Also hold SQLite's own database lock. A second directory can
@@ -159,8 +195,13 @@ impl Store {
              PRAGMA journal_size_limit = 0;
              PRAGMA locking_mode = EXCLUSIVE;",
         )?;
+        if schema == Schema::Desktop {
+            db.execute_batch("PRAGMA secure_delete = ON;")?;
+        }
         let tx = db.transaction_with_behavior(TransactionBehavior::Exclusive)?;
-        if initialize {
+        if initialize && let Some(identity) = desktop_id {
+            desktop::initialize(&tx, profile, identity)?;
+        } else if initialize {
             tx.execute_batch(
                 "CREATE TABLE profile (
                     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -186,6 +227,11 @@ impl Store {
             }
         }
         verify(&tx, profile, schema).map_err(recovery_error)?;
+        if let Some(identity) = desktop_id
+            && desktop::identity(&tx)? != identity
+        {
+            return Err(StoreError::ProfileMismatch);
+        }
         tx.commit()?;
         Ok(Self {
             profile,
@@ -347,6 +393,7 @@ fn verify(db: &Connection, profile: u128, schema: Schema) -> Result<(), StoreErr
         Schema::Profile => {
             profile::recover(db, profile)?;
         }
+        Schema::Desktop => desktop::verify(db, profile)?,
     }
     Ok(())
 }

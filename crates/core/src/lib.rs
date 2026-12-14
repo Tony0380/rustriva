@@ -67,6 +67,7 @@ pub struct Window {
 }
 
 pub mod bindings;
+pub mod correlation;
 pub mod identity;
 pub mod intents;
 pub mod reducer;

@@ -1,5 +1,85 @@
 # Performance probes
 
+## Two-window recovery
+
+[restore_workload.py](restore_workload.py) runs the hidden desktop
+`--check-recovery` check with CPython 3.11+ on Windows or macOS. Use a
+trusted executable that implements the check. Run once for a native smoke
+test. Run three times against each extracted package and compare its
+SHA-256 with the package report. Choose a new output file or omit
+`--output` to print JSON. The last command needs no browser.
+
+```sh
+python -I -B -S -W error bench/restore_workload.py target/debug/rustriva.exe --runs 1
+python -I -B -S -W error bench/restore_workload.py target/release/rustriva.exe --runs 3 --output restore-windows.json
+python3 -I -B -S -W error bench/restore_workload.py target/release/rustriva --runs 3 --output restore-macos.json
+python -I -B -S -W error -m unittest discover -s bench -p "test_restore*.py" -v
+```
+
+Each launch gets a fresh working directory, temporary home and fixture
+port. The [desktop check](../crates/browser/src/host/windows/recovery.rs)
+starts a separate writer that exits at a committed checkpoint without
+running destructors. The launcher restores two windows with five placeholder
+tabs sharing the same address. It must report zero loaded tabs, rejection
+of a delayed title read and successful cleanup in a single result line. The
+driver checks those fields, a successful exit, absence of the test profile
+and regular Rustriva directory in the temporary environment, and removal
+of its own scratch directory.
+
+The [import listener](import_workload.py) must answer a control request
+before launch and another 250 ms after exit. Every other connection fails
+the trial, even a preconnect or a request for the control path. Any bytes
+count as one request per connection. Only this loopback port and observation
+window are covered. The listener cannot identify senders or detect traffic
+to other destinations.
+
+The native `restore_us` timer covers profile attachment and saved graph
+readback. `project_us` starts immediately afterwards and includes building
+both hidden windows, toolbar readback and the first state verification.
+It ends before switching windows and testing the delayed title. Both timers
+must be positive and fit together within the driver's monotonic launch-to-exit
+interval. That interval includes process creation, the seed, the hidden
+desktop check, stdout closure and shutdown. It excludes the
+listener controls and post-exit grace period. The 90-second deadline includes
+launch time. OS process creation can block. On timeout, the driver stops
+the Windows job or the new macOS process group and allows five seconds to
+reap the launcher.
+
+### Helper coverage
+
+The observer requests a 10 ms pause between polls. OS scheduling can
+delay the next sample. It uses PID and creation time in memory only.
+`distinct_descendants` includes the seed when observed. The sampled peak
+and engine count are lower bounds. Read failures include exit races.
+
+- **Windows.** The driver assigns the suspended launcher to a fresh
+  [job](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
+  before resuming it. Each sampled process must still belong to that job.
+  At least one `msedgewebview2.exe` must be observed. Job accounting
+  supplies total descendants, the difference from the sampled count,
+  aggregate user and kernel CPU time and peak committed bytes through
+  launcher exit. CPU and memory include the launcher. Peak commit differs
+  from resident memory. The report records active processes at exit and
+  after the grace period. Closing the job terminates any remaining members.
+- **macOS.** The observer follows
+  [child links](https://github.com/apple-oss-distributions/xnu/blob/main/libsyscall/wrappers/libproc/libproc.c)
+  within the launcher's new process group. It counts matching
+  `com.apple.WebKit.*` names. Services started by launchd or outside that
+  group can escape attribution. An `unobserved` result leaves WKWebView
+  coverage open and permits the recovery test to pass. No comparable job
+  resource totals are available here.
+
+Reports omit paths, ports, identifiers, raw requests, child output and
+exception text. All launches count. The default is three runs, with 1 to 30
+allowed. Exit 0 requires a complete series and matching executable hashes
+before and after. Only complete reports include medians in milliseconds.
+Exit 1 retains the first failed trial or a binary change. Exit 2 indicates
+invalid usage or failure to prepare, verify or write the report. Keep build,
+engine and machine details with the results. Sampling can miss short-lived
+helpers. Engine roles, process coverage against an OS trace, visible input
+and tab wake costs remain unverified. These runs support no browser speed
+comparison.
+
 ## Reversible import
 
 [import_workload.py](import_workload.py) runs the desktop `--check-import`

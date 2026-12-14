@@ -1,5 +1,8 @@
 //! The UI thread owns every WebView. Only the local toolbar has an IPC handler.
 mod check;
+mod windows;
+use windows::recovery;
+mod privacy;
 mod worker;
 
 use crate::{
@@ -39,6 +42,8 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const FAILED: &str = "The native browser operation failed.";
 type Reply = Sender<Result<Value, String>>;
 enum Message {
+    Routed(u64, Box<Message>),
+    OpenImport(String),
     Shell(String),
     Agent(Action, Reply, Instant),
     Changed(u32),
@@ -48,6 +53,47 @@ enum Message {
     Quit(Result<(), String>),
 }
 
+// A routing key belongs to a particular native window lifetime. A restored
+// layout or an OS handle may be reused, but this generation is never reused.
+#[derive(Clone)]
+struct Route {
+    events: EventLoopProxy<Message>,
+    generation: Option<u64>,
+}
+
+impl Route {
+    fn send_event(&self, event: Message) -> Result<(), ()> {
+        let event = match self.generation {
+            Some(id) => Message::Routed(id, Box::new(event)),
+            None => event,
+        };
+        self.events.send_event(event).map_err(|_| ())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Agent,
+    Check,
+    Regular(u8),
+    Private,
+    Isolated,
+}
+
+impl Role {
+    fn profile(self) -> Result<u128, String> {
+        use rustriva_identity::local::Origin;
+        match self {
+            Self::Regular(id) => Origin::Regular(u128::from(id)),
+            Self::Check => Origin::Regular(1),
+            Self::Agent => Origin::Agent,
+            Self::Private | Self::Isolated => Origin::Private,
+        }
+        .persistent_profile()
+        .map_err(|_| FAILED.into())
+    }
+}
+
 struct Host {
     views: HashMap<u32, WebView>,
     #[cfg(target_os = "macos")]
@@ -55,7 +101,12 @@ struct Host {
     toolbar: WebView,
     context: WebContext,
     window: Window,
-    proxy: EventLoopProxy<Message>,
+    proxy: Route,
+    role: Role,
+    window_id: u32,
+    window_list: Value,
+    intent: u64,
+    persistence: &'static str,
     profile: Option<Profile>,
     access: Access,
     session: Session,
@@ -95,14 +146,6 @@ fn regular_directory() -> Result<PathBuf, String> {
 }
 
 fn configure(builder: WebViewBuilder<'_>) -> WebViewBuilder<'_> {
-    #[cfg(target_os = "macos")]
-    let builder = {
-        use wry::WebViewBuilderExtDarwin;
-        // This identifier belongs to the single 0.2 preview profile. Incognito
-        // views always use WKWebsiteDataStore's nonpersistent store instead.
-        builder
-            .with_data_store_identifier(0x19057dc1_2242_47b5_a4b2_9c5551b4c405_u128.to_be_bytes())
-    };
     #[cfg(windows)]
     let builder = {
         use wry::WebViewBuilderExtWindows;
@@ -117,6 +160,32 @@ fn configure(builder: WebViewBuilder<'_>) -> WebViewBuilder<'_> {
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_general_autofill_enabled(false)
         .with_devtools(false)
+}
+
+fn content_builder(
+    context: &mut WebContext,
+    private: bool,
+    store: Option<[u8; 16]>,
+) -> WebViewBuilder<'_> {
+    let builder = configure(WebViewBuilder::new_with_web_context(context)).with_incognito(private);
+    #[cfg(target_os = "macos")]
+    if let Some(id) = store
+        && !private
+    {
+        use wry::WebViewBuilderExtDarwin;
+        return builder.with_data_store_identifier(id);
+    }
+    #[cfg(windows)]
+    let _ = store;
+    builder
+}
+
+fn store_id(role: Role) -> Option<[u8; 16]> {
+    match role {
+        Role::Regular(1) => Some(0x19057dc1_2242_47b5_a4b2_9c5551b4c405_u128.to_be_bytes()),
+        Role::Regular(2) => Some(0xc0a1f412_7562_462f_bbed_626a47f67fc3_u128.to_be_bytes()),
+        _ => None,
+    }
 }
 
 fn bounds(window: &Window, content: bool, expanded: bool) -> Rect {
@@ -151,6 +220,24 @@ fn branding() -> Result<(Icon, String), String> {
 }
 
 pub fn run(options: Options) -> Result<(), String> {
+    #[cfg(windows)]
+    if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_some()
+        || std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_some()
+    {
+        return Err(
+            "WebView2 environment overrides are incompatible with profile isolation.".into(),
+        );
+    }
+    if let Some(profile) = options.profile {
+        return windows::regular(profile);
+    }
+    match options.check {
+        Some(Check::Profiles(port)) => return privacy::run(port),
+        Some(Check::Recovery(port)) => return recovery::run(port),
+        Some(Check::Seed(port)) => return recovery::seed(port),
+        Some(Check::Open(port)) => return recovery::open(port),
+        _ => {}
+    }
     let check = options.check;
     let scratch = (check.is_some() || options.transport.is_some())
         .then(|| tempfile::Builder::new().prefix("rustriva-agent-").tempdir())
@@ -181,6 +268,35 @@ pub fn run(options: Options) -> Result<(), String> {
         return Err("The agent data directory is still in use.".into());
     }
     result
+}
+
+fn toolbar(
+    window: &Window,
+    context: &mut WebContext,
+    route: &Route,
+    html: &str,
+    role: Role,
+    temporary: bool,
+) -> Result<WebView, String> {
+    let shell_proxy = route.clone();
+    // Only the initial bundled document may load in the privileged view.
+    // WebView2 reports NavigateToString as a data URL, WebKit uses about:blank.
+    let initial = std::cell::Cell::new(true);
+    content_builder(context, temporary, store_id(role))
+        .with_hotkeys_zoom(false)
+        .with_bounds(bounds(window, false, true))
+        .with_html(html)
+        .with_navigation_handler(move |s| {
+            initial.replace(false)
+                && (s == "about:blank" || (cfg!(windows) && s.starts_with("data:text/html")))
+        })
+        .with_ipc_handler(move |request| {
+            if request.body().len() <= 16384 {
+                let _ = shell_proxy.send_event(Message::Shell(request.into_body()));
+            }
+        })
+        .build_as_child(window)
+        .map_err(|_| "Cannot start the platform WebView.".into())
 }
 
 fn desktop(options: Options, dir: &std::path::Path) -> Result<(), String> {
@@ -224,32 +340,23 @@ fn desktop(options: Options, dir: &std::path::Path) -> Result<(), String> {
         .build(&events)
         .map_err(|_| "Cannot create desktop window.")?;
     let mut context = WebContext::new(Some(dir.join("WebView")));
-    let shell_proxy = events.create_proxy();
-    // Only the initial bundled document may load in the privileged view.
-    // WebView2 reports NavigateToString as a data URL, WebKit uses about:blank.
-    let initial = std::cell::Cell::new(true);
-    let toolbar = configure(WebViewBuilder::new_with_web_context(&mut context))
-        .with_incognito(agent || check)
-        .with_hotkeys_zoom(false)
-        .with_bounds(bounds(&window, false, true))
-        .with_html(html)
-        .with_navigation_handler(move |s| {
-            initial.replace(false)
-                && (s == "about:blank" || (cfg!(windows) && s.starts_with("data:text/html")))
-        })
-        .with_ipc_handler(move |request| {
-            if request.body().len() <= 16384 {
-                let _ = shell_proxy.send_event(Message::Shell(request.into_body()));
-            }
-        })
-        .build_as_child(&window)
-        .map_err(|_| "Cannot start the platform WebView.")?;
+    let route = Route {
+        events: events.create_proxy(),
+        generation: None,
+    };
+    let role = if agent { Role::Agent } else { Role::Check };
+    let toolbar = toolbar(&window, &mut context, &route, &html, role, true)?;
     let mut host = Host {
         views: HashMap::new(),
         toolbar,
         context,
         window,
-        proxy: events.create_proxy(),
+        proxy: route,
+        role,
+        window_id: 0,
+        window_list: json!([]),
+        intent: 0,
+        persistence: "applied",
         profile,
         access: options.access,
         session: Session::from_book(book),
@@ -400,6 +507,10 @@ impl Host {
     }
 
     fn render(&mut self) {
+        let _ = self.send_state();
+    }
+
+    fn send_state(&mut self) -> Result<(), String> {
         let id = self.session.tab().id;
         let next = self.views.contains_key(&id).then_some(id);
         if self.visible != next {
@@ -410,8 +521,8 @@ impl Host {
             self.layout();
             if let Some(view) = self.views.get(&id) {
                 let _ = view.set_visible(!self.import_dialog);
-                self.read_location(id);
-                self.refresh_title(id);
+                // Refresh the page separately from the durable layout projection.
+                let _ = self.proxy.send_event(Message::Changed(id));
             } else {
                 let _ = self.toolbar.focus();
             }
@@ -434,10 +545,13 @@ impl Host {
    "groups":self.session.space().groups,"compact":self.session.compact,
    "back":view.is_some_and(|v|v.can_go_back().unwrap_or(false)),
    "forward":view.is_some_and(|v|v.can_go_forward().unwrap_or(false)),
-   "agent":self.profile.is_none(),"language":locale,"labels":messages});
-        let _ = self
-            .toolbar
-            .evaluate_script(&format!("window.render?.({state})"));
+   "agent":self.role==Role::Agent,"language":locale,"labels":messages,
+   "intent":(self.intent!=0).then(||self.intent.to_string()),"windowId":self.window_id,"windows":self.window_list,"persistence":self.persistence,
+   "profile":self.role.profile().unwrap_or(0) as u8,
+   "private":self.role==Role::Private,"isolated":self.role==Role::Isolated});
+        self.toolbar
+            .evaluate_script(&format!("window.render?.({state})"))
+            .map_err(|_| FAILED.into())
     }
 
     fn notice(&self, code: &str) {
@@ -509,8 +623,7 @@ impl Host {
             let load = self.proxy.clone();
             let title = self.proxy.clone();
             let access = self.access.clone();
-            let builder = configure(WebViewBuilder::new_with_web_context(&mut self.context))
-                .with_incognito(self.disposable)
+            let builder = content_builder(&mut self.context, self.disposable, store_id(self.role))
                 .with_bounds(bounds(&self.window, true, false))
                 .with_visible(false)
                 .with_navigation_handler(move |s| access.allows(&s))
@@ -521,7 +634,7 @@ impl Host {
                     let _ = title.send_event(Message::Changed(id));
                 });
             // Defer the first MCP load until the native filter is attached.
-            let filter = self.profile.is_none();
+            let filter = self.role == Role::Agent;
             let builder = if filter {
                 builder
             } else {
@@ -637,7 +750,8 @@ impl Host {
     }
 
     fn import(&mut self, request: import::Request) -> Result<(), String> {
-        if self.profile.is_none() || (self.disposable && self.import_fixture.is_none()) {
+        let profile = self.role.profile()?;
+        if self.disposable && self.import_fixture.is_none() {
             return Err(FAILED.into());
         }
         let job = match request {
@@ -653,6 +767,7 @@ impl Host {
         if self.imports.is_none() {
             self.imports = Some(worker::Worker::start(
                 self.import_path.clone(),
+                profile,
                 self.proxy.clone(),
             )?);
         }
@@ -682,7 +797,7 @@ impl Host {
                 return Ok(());
             }
             let cancel = matches!(request, import::Request::CancelImport {});
-            if self.import(request).is_err() && self.profile.is_some() {
+            if self.import(request).is_err() && self.role.profile().is_ok() {
                 self.imports = None;
                 self.import_result(if cancel {
                     Value::Null
@@ -742,8 +857,8 @@ impl Host {
                 }
             }
             Message::Changed(id) => {
+                self.read_location(id);
                 if self.visible == Some(id) {
-                    self.read_location(id);
                     self.refresh_title(id);
                     self.render();
                 }
@@ -776,7 +891,8 @@ impl Host {
                 };
                 let _ = reply.send(result);
             }
-            Message::Quit(_) => {}
+            Message::OpenImport(_) => self.import_result(json!({"kind":"error","error":"policy"})),
+            Message::Quit(_) | Message::Routed(_, _) => {}
         }
     }
 }

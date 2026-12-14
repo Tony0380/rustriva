@@ -229,8 +229,10 @@ class Sandbox:
                 "Unexpected number of disposable profiles")
         for directory in dirs:
             require(not any(os.path.lexists(directory / name)
-                            for name in ("Imports", "profile.lock", "profile.sqlite")),
+                            for name in ("Imports", "Desktop-0.4", "profile.lock", "profile.sqlite")),
                     "Desktop profile or import destination opened in agent mode")
+        require(not any(self.scratch.glob("rustriva-disposable-*")),
+                "Disposable desktop window opened during the check")
         return dirs
 
     @asynccontextmanager
@@ -318,6 +320,21 @@ async def control(executable, sandbox, site):
         await probe_network(client, site, permitted=True)
 
 
+async def deny_desktop(client):
+    # Test the raw toolbar spelling as well as the snake_case convention
+    # used by MCP. A rejected one-use handle must not appear in the reply.
+    for tool in ("preview_import", "import_history", "cancel_import"):
+        await client.denied(tool)
+    await client.denied("apply_import", token=B, duplicate=False)
+    for tool in ("undo_import", "browse_import", "page_import", "open_import"):
+        await client.denied(tool, token=B)
+    for command in ("window-new", "window-private", "window-profile:2", "window-move:2",
+                    "window-focus:2", "window-forget", "window-repair", "window-rollback"):
+        await client.denied(command)
+        name, _, number = command.partition(":")
+        await client.denied(name.replace("-", "_"), **({"id": int(number)} if number else {}))
+
+
 async def exercise(executable, sandbox, site):
     origin = site.origin
     async with sandbox.browser(executable, origin) as first:
@@ -334,13 +351,7 @@ async def exercise(executable, sandbox, site):
             await second.denied("select_workspace", id=workspace)
             await second.denied("select_tab", id=tab)
             await second.denied("close_tab", id=tab)
-            # Toolbar messages must never become MCP tools. A rejected
-            # synthetic confirmation must not echo its marker in the reply.
-            await second.denied("preview_import")
-            await second.denied("import_history")
-            await second.denied("apply_import", token=B, duplicate=False)
-            await second.denied("undo_import", token=B)
-            await second.denied("cancel_import")
+            await deny_desktop(second)
             require(await clean_start(second) == (spaces, tabs), "Denied action changed state")
             sandbox.check(2)
             await visit(second, origin, "/seed-b")

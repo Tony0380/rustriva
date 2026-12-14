@@ -1,8 +1,11 @@
 "use strict";
 
 const byId = id => document.getElementById(id);
-const send = (kind, args) => window.ipc.postMessage(JSON.stringify(args ? { [kind]: args } : kind));
-const raw = action => window.ipc.postMessage(action);
+// Structural actions belong to the displayed selection, even if delivery
+// is delayed until the focused window changes twice.
+const raw = action => window.ipc.postMessage(state?.intent
+    ? state.intent + ":" + state.active + ":" + action : action);
+const send = (kind, args) => raw(JSON.stringify(args ? { [kind]: args } : kind));
 const address = byId("url");
 const start = byId("address");
 const workspace = byId("workspaces");
@@ -43,6 +46,7 @@ function hidePanel(restore = false) {
     byId("cancel").textContent = "×";
     byId("cancel").removeAttribute("aria-describedby");
     byId("options").setAttribute("aria-expanded", "false");
+    byId("windows").setAttribute("aria-expanded", "false");
     bar.querySelector(".target")?.classList.remove("target");
     bar.querySelector(".actions")?.setAttribute("aria-expanded", "false");
     itemName.value = "";
@@ -169,18 +173,142 @@ byId("options").onclick = () => {
 };
 byId("compact").onclick = () => send("compact", { enabled: !state.compact });
 
-// The native chooser and store live in Rust. Only counts, status codes and
-// opaque operation tokens cross this boundary. Never derive consent from counts.
+// The toolbar belongs to windowId even when another window has focus.
+const windowButton = byId("windows");
+const focusWindow = byId("window-focus");
+const moveWindow = byId("window-move");
+const temporary = (snapshot = state) => snapshot.agent || snapshot.private || snapshot.isolated;
+const otherProfile = () => state.profile === 1 ? 2 : 1;
+const needsRepair = () => !windowButton.hidden && state.persistence !== "applied";
+const canMoveWindow = () => !state.live && state.tabs.length > 1
+    && state.tabs.some(tab => tab.id === state.active && tab.group == null);
+
+function windowControls(prev) {
+    const here = !temporary() && state.windows?.find(w => w.id === state.windowId);
+    const mode = byId("session-mode");
+    mode.hidden = state.agent || !(state.private || state.isolated);
+    mode.textContent = state.isolated ? labels.isolatedMode : labels.privateMode;
+    mode.title = labels.temporaryMode;
+    windowButton.hidden = !here;
+    const blocked = needsRepair();
+    for (const id of ["tabs", "workspaces", "add", "navigation", "start", "spaces"]) byId(id).inert = blocked;
+    const save = byId("save");
+    save.hidden = state.agent;
+    save.disabled = Boolean(temporary() || blocked);
+    label(save, temporary() ? labels.temporaryMode : blocked ? labels.repair : here ? labels.saveNow : labels.save);
+    if (panel?.origin === "windows") {
+        if (!here || prev.windowId !== state.windowId || prev.profile !== state.profile ||
+            (panel.row === byId("window-confirm") && (state.persistence !== prev.persistence
+                || (panel.command === "window-forget" && state.windows.length < 2)))) hidePanel(Boolean(here));
+    } else if (blocked) {
+        hidePanel();
+    }
+    if (!here) return;
+    const status = labels.persistence[state.persistence];
+    const name = w => labels.windowName(w.id) + (w.active ? " · " + labels.activeWindow : "");
+    const profile = labels.profile(state.profile);
+    windowButton.dataset.active = String(here.active);
+    windowButton.dataset.profile = state.profile;
+    windowButton.dataset.windowId = here.id;
+    windowButton.dataset.persistence = state.persistence;
+    byId("profile-name").textContent = profile;
+    byId("window-name").textContent = labels.windowName(here.id);
+    byId("window-repair").classList.toggle("required", blocked);
+    if (byId("persistence").textContent !== status) byId("persistence").textContent = status;
+    label(windowButton, [labels.windows, profile, name(here), status].join(" · "));
+    byId("window-actions").setAttribute("aria-label", windowButton.title);
+    const only = state.windows.length === 1;
+    for (const control of [focusWindow, moveWindow, byId("window-new"), byId("window-forget")]) {
+        control.hidden = control.disabled = blocked;
+    }
+    if (only) focusWindow.disabled = byId("window-forget").disabled = true;
+    moveWindow.disabled = blocked || only || !canMoveWindow();
+    byId("window-rollback").hidden = state.persistence !== "dirty";
+    label(focusWindow, labels.switchWindow);
+    label(moveWindow, moveWindow.disabled && !only ? labels.moveUnavailable : labels.moveWindow);
+    if (!prev || temporary(prev) || prev.language !== state.language || prev.windowId !== here.id
+        || JSON.stringify(prev.windows) !== JSON.stringify(state.windows)) {
+        focusWindow.replaceChildren(new Option(labels.switchWindow, ""));
+        moveWindow.replaceChildren(new Option(labels.moveWindow, ""));
+        focusWindow.options[0].disabled = moveWindow.options[0].disabled = true;
+        for (const w of state.windows) {
+            if (w.id === here.id) continue;
+            focusWindow.add(new Option(name(w), String(w.id)));
+            moveWindow.add(new Option(labels.windowName(w.id), String(w.id)));
+        }
+    }
+    for (const [id, text] of [
+        ["window-new", labels.newWindow], ["window-private", labels.newPrivate],
+        ["window-profile", labels.openProfile(otherProfile())],
+        ["window-repair", state.persistence === "applied" ? labels.reloadLayout : labels.repair],
+        ["window-forget", labels.forget], ["window-rollback", labels.rollback],
+    ]) {
+        label(byId(id), text);
+        byId(id).querySelector("span").textContent = text;
+    }
+}
+
+windowButton.onclick = () => {
+    if (windowButton.hidden) return;
+    if (panel?.row === byId("window-actions")) return hidePanel(true);
+    showPanel(byId("window-actions"), "windows");
+    windowButton.setAttribute("aria-expanded", "true");
+    (needsRepair() ? byId("window-repair")
+        : focusWindow.disabled ? byId("window-new") : focusWindow).focus();
+};
+function windowAction(command) {
+    if (windowButton.hidden || panel?.origin !== "windows") return;
+    hidePanel(true);
+    raw(command);
+}
+for (const select of [focusWindow, moveWindow]) {
+    select.onchange = () => {
+        const id = Number(select.value);
+        select.selectedIndex = 0;
+        if (select.disabled || id === state.windowId || !state.windows?.some(w => w.id === id)) return;
+        windowAction(select.id + ":" + id);
+    };
+}
+for (const id of ["window-new", "window-private", "window-repair"]) byId(id).onclick = () => windowAction(id);
+byId("window-profile").onclick = () => windowAction("window-profile:" + otherProfile());
+for (const action of ["forget", "rollback"]) {
+    const command = "window-" + action;
+    const rollback = action === "rollback";
+    const allowed = () => !windowButton.hidden && (rollback ? state.persistence === "dirty"
+        : !needsRepair() && state.windows.length > 1);
+    byId(command).onclick = () => {
+        if (panel?.row !== byId("window-actions") || !allowed()) return;
+        showPanel(byId("window-confirm"), "windows", state.windowId);
+        panel.command = command;
+        byId("window-question").textContent = rollback ? labels.rollbackTitle : labels.forgetTitle(state.windowId);
+        byId("window-help").textContent = rollback ? labels.rollbackHelp : labels.forgetHelp;
+        byId("forget-confirm").hidden = rollback;
+        byId("rollback-confirm").hidden = !rollback;
+        byId(action + "-confirm").textContent = rollback ? labels.rollbackAction : labels.forgetAction;
+        byId("cancel").setAttribute("aria-describedby", "window-question window-help");
+        byId("cancel").textContent = labels.cancel;
+        byId("cancel").focus();
+    };
+    byId(action + "-confirm").onclick = () => {
+        if (panel?.command === command && panel.id === state.windowId && allowed()) windowAction(command);
+    };
+}
+
+// The native chooser, store and full destinations stay in Rust. A reviewed
+// item is identified only by its opaque token, never by title or origin.
 const importDialog = byId("import-dialog");
 const importBody = byId("import-body");
 const importAction = byId("import-action");
 const importDismiss = byId("import-dismiss");
 const importBatches = byId("import-batches");
+const importItems = byId("import-items");
+const importSelection = byId("import-selection");
+const importPages = byId("import-pages");
 const duplicate = byId("duplicate");
 let importPending;
 
 function importControls() {
-    byId("preview").disabled = byId("import-history").disabled = state.agent || Boolean(importPending);
+    byId("preview").disabled = byId("import-history").disabled = Boolean(temporary() || importPending);
 }
 
 function importScroll() {
@@ -188,7 +316,7 @@ function importScroll() {
 }
 
 function requestImport(kind, args = {}) {
-    if (state.agent || importPending) return;
+    if (temporary() || importPending) return;
     importPending = kind;
     importControls();
     if (importDialog.open) {
@@ -198,7 +326,8 @@ function requestImport(kind, args = {}) {
         hidePanel(true);
         window.notice("working");
     }
-    send(kind, args);
+    // Import jobs have their own one-use, revision-bound approvals.
+    window.ipc.postMessage(JSON.stringify({ [kind]: args }));
 }
 
 const openPreview = () => requestImport("preview_import");
@@ -282,18 +411,80 @@ function showHistory(view) {
             status.textContent = labels.undone;
             row.append(status);
         } else {
+            const actions = document.createElement("div");
+            const browse = button(labels.browse, () => requestImport("browse_import", { token: batch.token }), "browse");
             const undo = button(labels.undo, () => {
                 if (!importPending) showImport({ kind: "undo", batch, history: view });
-            });
+            }, "undo");
+            label(browse, labels.browse + " · " + title.textContent);
             label(undo, labels.undo + " · " + title.textContent);
-            row.append(undo);
+            actions.append(browse, undo);
+            row.append(actions);
         }
         importBatches.append(row);
     }
 }
 
+function itemDetails(item) {
+    // Keep untrusted copy isolated from the operation label and the site origin.
+    const detail = document.createElement("div");
+    const kind = document.createElement("span");
+    const title = document.createElement("bdi");
+    const site = document.createElement("bdi");
+    kind.textContent = item.kind === "favorite" ? labels.favoriteItem : labels.tabItem;
+    title.textContent = item.title || labels.untitled;
+    site.dir = "ltr";
+    site.textContent = item.origin;
+    detail.append(kind, title, site);
+    return detail;
+}
+
+function showItems(view) {
+    const { items, previous, next, start, total, unavailable } = view;
+    importPage(labels.batch(view.number), items.length ? labels.itemsDetail : labels.emptyCollection, labels.history, openHistory);
+    if (unavailable) {
+        byId("import-limits").hidden = false;
+        byId("import-limits").textContent = labels.unavailableItems(unavailable);
+    }
+    importItems.hidden = !items.length;
+    importItems.start = start || 1;
+    importItems.setAttribute("aria-label", labels.itemPages);
+    for (const [index, item] of items.entries()) {
+        const row = document.createElement("li");
+        const detail = itemDetails(item);
+        detail.id = "item-" + index;
+        const review = button(labels.reviewItem, () => {
+            if (!importPending) showImport({ kind: "confirm", page: view, index });
+        });
+        review.setAttribute("aria-describedby", detail.id);
+        row.append(detail, review);
+        importItems.append(row);
+    }
+    if (!previous && !next) return;
+    importPages.hidden = false;
+    importPages.setAttribute("aria-label", labels.itemPages);
+    byId("import-range").textContent = labels.range(start, start + items.length - 1, total);
+    for (const [id, token] of [["previous", previous], ["next", next]]) {
+        const control = byId("import-" + id);
+        control.textContent = labels[id];
+        control.disabled = !token;
+        if (token) control.onclick = () => requestImport("page_import", { token });
+    }
+}
+
+function confirmItem({ page, index }) {
+    const item = page.items[index];
+    importSelection.hidden = false;
+    importSelection.append(itemDetails(item));
+    importDismiss.textContent = labels.cancel;
+    importDismiss.setAttribute("aria-describedby", "import-title import-detail import-selection");
+    importDismiss.onclick = () => showImport(page, index);
+    importPage(labels.openTitle, labels.openDetail, labels.openAction,
+        () => requestImport("open_import", { token: item.token }));
+}
+
 function showImportError(code) {
-    const title = ["conflict", "stale", "staleUndo", "uncertain"].includes(code) ? labels[code] : labels.importError;
+    const title = ["conflict", "stale", "staleItem", "staleUndo", "uncertain"].includes(code) ? labels[code] : labels.importError;
     const retry = ["stale", "read", "selection", "format", "large", "limit", "favorites", "session", "private", "unsafe"];
     const detail = Object.hasOwn(copy.en.importErrors, code)
         ? labels.importErrors[code] || copy.en.importErrors[code] : labels.importErrors.uncertain;
@@ -305,8 +496,12 @@ function showImport(view, returnTo) {
     // Drop old callbacks, including their tokens, on every transition.
     byId("import-progress").textContent = "";
     byId("import-summary").hidden = byId("import-limits").hidden = byId("import-repeat").hidden = true;
-    importBatches.replaceChildren();
-    importBatches.hidden = true;
+    for (const node of [importBatches, importItems, importSelection]) {
+        node.replaceChildren();
+        node.hidden = true;
+    }
+    importPages.hidden = true;
+    byId("import-previous").onclick = byId("import-next").onclick = null;
     duplicate.checked = duplicate.disabled = importAction.disabled = importDismiss.disabled = false;
     duplicate.onchange = importAction.onclick = null;
     importDismiss.textContent = labels.close;
@@ -321,6 +516,9 @@ function showImport(view, returnTo) {
     switch (view.kind) {
         case "preview": reviewImport(view); break;
         case "history": showHistory(view); break;
+        case "items": showItems(view); break;
+        case "confirm": confirmItem(view); break;
+        case "opened": importPage(labels.opened, labels.openedDetail, labels.history, openHistory); break;
         case "undo": {
             const { batch, history } = view;
             showCounts(batch.summary, false);
@@ -344,8 +542,11 @@ function showImport(view, returnTo) {
     importBody.scrollTop = 0;
     if (!importDialog.open) importDialog.showModal();
     importScroll();
-    if (returnTo !== undefined) importBatches.children[returnTo].querySelector("button").focus();
-    else if (view.kind === "undo") importDismiss.focus();
+    if (returnTo !== undefined) {
+        const control = view.kind === "items" ? importItems.children[returnTo].querySelector("button")
+            : importBatches.children[returnTo].querySelector(".undo");
+        control.focus();
+    } else if (view.kind === "undo" || view.kind === "confirm") importDismiss.focus();
     else byId("import-title").focus();
 }
 
@@ -353,12 +554,14 @@ window.renderImport = view => {
     if (byId("message").dataset.code === "working") byId("message").hidden = true;
     if (importPending === "undo_import" && view?.error === "stale") {
         view = { kind: "error", error: "staleUndo" };
+    } else if (["browse_import", "page_import", "open_import"].includes(importPending) && view?.error === "stale") {
+        view = { kind: "error", error: "staleItem" };
     } else if (importPending === "apply_import" && view?.error === "conflict") {
         view = { kind: "error", error: "uncertain" };
     }
     importPending = undefined;
     importControls();
-    if (!state.agent) showImport(view);
+    if (!temporary()) showImport(view);
 };
 
 function tabTitle(tab) {
@@ -619,9 +822,10 @@ window.render = next => {
         || (tabsChanged && prev?.tabs.some((tab, i) => tab.id !== state.tabs[i]?.id))) hidePanel();
     if (changed || languageChanged || spacesChanged) workspaceList();
     byId("agent").hidden = !state.agent;
-    byId("save").hidden = state.agent;
+    const oldWidth = windowButton.offsetWidth;
+    windowControls(prev);
     importControls();
-    if (state.agent && importDialog.open) showImport(null);
+    if (temporary() && importDialog.open) showImport(null);
     byId("compact").setAttribute("aria-checked", String(state.compact));
     bar.classList.toggle("compact", state.compact);
     if (changed || languageChanged || tabsChanged || groupsChanged) tabList(changed);
@@ -640,7 +844,7 @@ window.render = next => {
         addressLabels(field);
     }
     if (languageChanged) {
-        for (const id of ["language", "save", "name", "cancel", "options", "assign"]) label(byId(id), labels[id]);
+        for (const id of ["language", "name", "cancel", "options", "assign"]) label(byId(id), labels[id]);
         for (const [i, id] of ["back", "forward", "reload"].entries()) label(byId(id), state.labels[i]);
         label(byId("add"), state.labels[4]);
         label(workspace, state.labels[7]);
@@ -658,11 +862,14 @@ window.render = next => {
         byId("ungroup").textContent = labels.ungroup;
         byId("confirm").textContent = labels.confirm;
     }
-    if (changed || groupsChanged || prev?.compact !== state.compact) {
+    if (changed || groupsChanged || prev?.compact !== state.compact || oldWidth !== windowButton.offsetWidth) {
         updateOverflow();
         revealTab();
     }
-    if (changed) {
+    if (needsRepair() && prev?.persistence !== state.persistence && !importDialog.open) {
+        if (panel?.row !== byId("window-actions")) windowButton.click();
+        byId("window-repair").focus();
+    } else if (changed) {
         if (switchingTabs) bar.querySelector(".active .choose").focus();
         else if (!state.live) start.focus();
     }
@@ -692,7 +899,7 @@ function navigate(event) {
 byId("location").onsubmit = byId("start").onsubmit = navigate;
 for (const field of [address, start]) field.oninput = () => addressLabels(field);
 byId("language").onclick = () => raw("language");
-byId("save").onclick = () => raw("save");
+byId("save").onclick = () => { if (!temporary()) raw("save"); };
 byId("add").onclick = () => send("new_tab");
 for (const id of ["back", "forward", "reload"]) byId(id).onclick = () => send(id);
 document.addEventListener("keydown", event => {
@@ -702,7 +909,7 @@ document.addEventListener("keydown", event => {
             if (!event.repeat) closeImport();
         } else if (event.key === "Tab" && !event.ctrlKey && !event.altKey && !event.metaKey) {
             // Wrap before the WebView can pass focus to another native child.
-            const first = importBody.tabIndex === 0 ? importBody : importBatches.querySelector("button")
+            const first = importBody.tabIndex === 0 ? importBody : importBody.querySelector("button")
                 || (byId("import-repeat").hidden ? importDismiss : duplicate);
             const last = importAction.disabled ? importDismiss : importAction;
             if (importPending || document.activeElement === byId("import-title")
@@ -725,6 +932,7 @@ document.addEventListener("keydown", event => {
         event.preventDefault();
         return;
     }
+    if (needsRepair()) return;
     if ((event.key === "ContextMenu" || (event.shiftKey && event.key === "F10"))
         && event.target.matches?.("#tabs .choose")) {
         event.preventDefault();

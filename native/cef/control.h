@@ -3,6 +3,8 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <set>
 
 namespace {
 
@@ -79,14 +81,20 @@ class Control final : public CefApp,
     }
     const auto* port = std::getenv("RUSTRIVA_CONTROL_PORT");
     const auto* token = std::getenv("RUSTRIVA_CONTROL_RUN");
+    const auto* profile = std::getenv("RUSTRIVA_CONTROL_SCOPE");
     if (!port || !token || !*port || std::string(port).size() > 5 ||
         std::string(port).find_first_not_of("0123456789") != std::string::npos ||
+        !profile || std::string(profile).size() != 32 ||
+        std::string(profile).find_first_not_of("0123456789abcdef") !=
+            std::string::npos ||
         std::string(token).size() != 32 ||
         std::string(token).find_first_not_of("0123456789abcdef") !=
             std::string::npos) {
       return false;
     }
     directory_ = root;
+    profile_ = profile;
+    run_ = token;
     const auto origin = std::string("http://127.0.0.1:") + port;
     entry_ = origin + "/start/" + token;
     page_ = origin + "/page";
@@ -164,16 +172,14 @@ class Control final : public CefApp,
     if (!tabs_.try_emplace(id).second) {
       Fail(30);
     } else if (!entry_.empty()) {
+      if (!created_.insert(id).second) {
+        Fail(43);
+        return;
+      }
+      tabs_.at(id).browser = browser;
       trace_ += "\ncreated " + std::to_string(id);
-      if (tabs_.size() == 1) {
-        first_ = id;
-        CefPostDelayedTask(TID_UI, base::BindOnce(&Control::FinishProbe, this), 2000);
-      } else if (second_ == -1) {
-        second_ = id;
-      } else if (copy_ == -1) {
-        copy_ = id;
-      } else {
-        anchor_ = id;
+      if (created_.size() == 1) {
+        CefPostDelayedTask(TID_UI, base::BindOnce(&Control::FinishProbe, this), 50);
       }
     } else if (stage_ == Start) {
       first_ = id;
@@ -221,32 +227,26 @@ class Control final : public CefApp,
           Fail(23);
           return;
         }
+        const int id = browser->GetIdentifier();
+        const auto tab = tabs_.find(id);
+        if (tab == tabs_.end() || !tab->second.browser->IsSame(browser) ||
+            !PositionTestWindow(browser->GetHost()->GetWindowHandle())) {
+          Fail(40);
+          return;
+        }
+        ++tab->second.document;
         trace_ += frame->GetURL() == entry_ ? "\nentry" : "\npage";
-        if (frame->GetURL() == entry_ && browser->GetIdentifier() == second_) {
-          if (!PositionTestWindow(browser->GetHost()->GetWindowHandle())) {
-            Fail(40);
-            return;
-          }
-          trace_ += "\npositioned";
-        } else if (frame->GetURL() == page_ &&
-                   browser->GetIdentifier() == second_ && stage_ == Start) {
+        if (frame->GetURL() == page_ && stage_ == Start) {
+          // Only A exists in the normal strip during the close-veto test.
+          // The challenge must independently identify this same object.
+          second_ = id;
           stage_ = EditingFirst;
           frame->ExecuteJavaScript(
               "onkeydown=e=>{if(!e.isTrusted)return;"
               "if(e.key==='r'){onbeforeunload=event=>{event.preventDefault();"
-              "event.returnValue=true}; document.title='armed'}"
+              "event.returnValue=true};console.info('armed')}"
               "if(e.key==='v'){onbeforeunload=null;onkeydown=null;"
-              "document.title='vetoed'}};document.title='installed'", page_, 0);
-        } else if (frame->GetURL() == page_ && browser->GetIdentifier() != second_) {
-          const auto original = CefBrowserHost::GetBrowserByIdentifier(second_);
-          const auto other = browser->GetHost()->GetWindowHandle();
-          const auto roots = original ? CompareWindows(
-              original->GetHost()->GetWindowHandle(), other, false) : nullptr;
-          if (!roots || !PositionTestWindow(other)) {
-            Fail(40);
-            return;
-          }
-          trace_ += roots;
+              "console.info('vetoed')}};console.info('installed')", page_, 0);
         }
       }
     } else if (frame->IsMain() && frame->GetURL() == Fixture()) {
@@ -259,49 +259,37 @@ class Control final : public CefApp,
       }
     }
   }
+  bool OnConsoleMessage(CefRefPtr<CefBrowser> browser,
+                        cef_log_severity_t,
+                        const CefString& message,
+                        const CefString&,
+                        int) override {
+    // Test synchronization in the script-free fixture only. No console
+    // message supplies an identity, command target or challenge answer.
+    if (entry_.empty() || browser->GetIdentifier() != second_ ||
+        !browser->GetMainFrame() || browser->GetMainFrame()->GetURL() != page_) {
+      return false;
+    }
+    if (stage_ == EditingFirst && message == "installed") {
+      trace_ += "\ninstalled";
+      SendTestKey();
+    } else if (stage_ == EditingFirst && message == "armed") {
+      trace_ += "\narmed";
+      stage_ = AwaitVeto;
+      CefPostTask(TID_UI, base::BindOnce(&CefBrowserHost::CloseBrowser,
+                                         browser->GetHost(), false));
+    } else if (stage_ == CheckingVeto && message == "vetoed") {
+      trace_ += "\nretained A";
+      stage_ = Duplicating;
+    }
+    return true;
+  }
   void OnTitleChange(CefRefPtr<CefBrowser> browser,
                      const CefString& title) override {
-    const int id = browser->GetIdentifier();
     if (!entry_.empty()) {
-      if (id == second_ && stage_ == EditingFirst && title == "installed") {
-        trace_ += "\ninstalled";
-        SendTestKey();
-      } else if (id == second_ && stage_ == EditingFirst && title == "armed") {
-        trace_ += "\narmed";
-        stage_ = AwaitVeto;
-        CefPostTask(TID_UI, base::BindOnce(&CefBrowserHost::CloseBrowser,
-                                           browser->GetHost(), false));
-      } else if (id == second_ && stage_ == CheckingVeto && title == "vetoed") {
-        trace_ += "\nretained A";
-        stage_ = Duplicating;
-      } else if (id == copy_ && (title == "transfer" || title == "restart")) {
-        // The title only synchronizes the synthetic test. Check the actual
-        // native hosts after detach and again after the MV3 worker restarts.
-        const auto original = CefBrowserHost::GetBrowserByIdentifier(second_);
-        const auto anchor = CefBrowserHost::GetBrowserByIdentifier(anchor_);
-        const auto copy = CefBrowserHost::GetBrowserByIdentifier(copy_);
-        if (!original || !anchor || !copy || !copy->IsSame(browser)) {
-          Fail(43);
-          return;
-        }
-        const auto handle = copy->GetHost()->GetWindowHandle();
-        const auto left = CompareWindows(
-            original->GetHost()->GetWindowHandle(), handle, false);
-        const auto right = CompareWindows(
-            anchor->GetHost()->GetWindowHandle(), handle, false);
-        if (!left || !right || std::string(left) != "\ndistinct roots" ||
-            std::string(right) != "\nsame root" ||
-            !copy->GetHost()->GetRequestContext()->IsSharingWith(
-                anchor->GetHost()->GetRequestContext())) {
-          Fail(44);
-          return;
-        }
-        trace_ += "\n" + title.ToString() + " " + std::to_string(id);
-        browser->GetMainFrame()->ExecuteJavaScript(
-            "document.title='confirmed'", page_, 0);
-      }
       return;
     }
+    const int id = browser->GetIdentifier();
     if (stage_ == EditingFirst && id == first_ && title == "ready") {
       trace_ += "\nready A";
       Queue(Duplicate);
@@ -323,7 +311,7 @@ class Control final : public CefApp,
                             CefRefPtr<CefJSDialogCallback> callback) override {
     if (!entry_.empty() && !reload && browser->GetIdentifier() == second_ &&
         stage_ == AwaitVeto) {
-      trace_ += "\nveto A";
+      trace_ += "\nveto " + std::to_string(second_);
       stage_ = CheckingVeto;
       callback->Continue(false, CefString());
       SendTestKey();
@@ -351,13 +339,15 @@ class Control final : public CefApp,
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
     const int id = browser->GetIdentifier();
     const auto tab = tabs_.find(id);
-    if (!entry_.empty() && tab != tabs_.end() && !tab->second.restricted) {
+    if (!entry_.empty() && tab != tabs_.end() &&
+        (!tab->second.restricted || !tab->second.browser->IsSame(browser))) {
       Fail(21);
     }
     if (!tabs_.erase(id)) {
       Fail(34);
     } else if (!entry_.empty()) {
       trace_ += "\nclosed " + std::to_string(id);
+      retired_.insert(id);
       if (tabs_.empty() && stage_ != Failed) {
         result_ = 0;
       }
@@ -398,9 +388,109 @@ class Control final : public CefApp,
   bool AllowedPage(const CefString& url) const {
     return entry_.empty() ? url == Fixture() : url == entry_ || url == page_;
   }
+
+  // The harness can request a complete sample, never a caller-selected tab.
+  // Publish the expected answers outside the page, under this launch's root.
+  // No native IDs, request handles or inventory order go into the DOM.
+  bool Challenge(const std::string& sample) {
+    if (tabs_.empty() || tabs_.size() > 3 || round_ >= 11) {
+      return false;
+    }
+    for (int id : retired_) {
+      const auto browser = CefBrowserHost::GetBrowserByIdentifier(id);
+      if (browser && browser->IsValid()) {
+        return false;
+      }
+    }
+    std::string receipt = profile_ + " " + sample;
+    std::map<int, std::string> challenges;
+    for (const auto& [id, tab] : tabs_) {
+      const auto browser = CefBrowserHost::GetBrowserByIdentifier(id);
+      if (!browser || !browser->IsValid() || !browser->IsSame(tab.browser) ||
+          !tab.restricted || !tab.document || !browser->GetMainFrame() ||
+          !AllowedPage(browser->GetMainFrame()->GetURL()) ||
+          !browser->GetHost()->GetRequestContext()->IsSharingWith(
+              CefRequestContext::GetGlobalContext())) {
+        return false;
+      }
+      // Both regular windows stay open across transfer and replacement.
+      // Keep OS handles private, with stable local labels for this launch.
+      const auto root = OwnedRoot(browser->GetHost()->GetWindowHandle());
+      if (!root) {
+        return false;
+      }
+      roots_.try_emplace(root, roots_.size() + 1);
+      unsigned char bytes[16];
+      if (!RandomChallenge(bytes)) {
+        return false;
+      }
+      constexpr char hex[] = "0123456789abcdef";
+      auto& nonce = challenges[id];
+      for (const auto byte : bytes) {
+        nonce += hex[byte >> 4];
+        nonce += hex[byte & 15];
+      }
+      receipt += "\n" + std::to_string(id) + " " + std::to_string(tab.document) +
+                 " " + std::to_string(roots_.at(root)) + " " + nonce;
+    }
+    const auto path = directory_ / (sample + ".native");
+    if (std::filesystem::exists(path)) {
+      return false;
+    }
+    std::ofstream out(path, std::ios::binary);
+    out << receipt;
+    out.close();
+    if (!out) {
+      return false;
+    }
+    ++round_;
+    trace_ += "\nsample " + std::to_string(round_);
+    for (const auto& [id, nonce] : challenges) {
+      const auto frame = tabs_.at(id).browser->GetMainFrame();
+      frame->ExecuteJavaScript(
+          "if(!document.documentElement.hasAttribute('data-challenge'))"
+          "document.documentElement.setAttribute('data-challenge','" + nonce +
+              "')", frame->GetURL(), 0);
+    }
+    return true;
+  }
+
+  bool Reorder() {
+    const auto target = tabs_.find(second_);
+    if (round_ != 2 || target == tabs_.end() || tabs_.size() != 2) {
+      return false;
+    }
+    const auto host = target->second.browser->GetHost();
+    const int command = cef_id_for_command_id_name("IDC_MOVE_TAB_NEXT");
+    if (command < 0 || !host->CanExecuteChromeCommand(command)) {
+      return false;
+    }
+    reordered_ = true;
+    trace_ += "\nreorder " + std::to_string(second_);
+    host->ExecuteChromeCommand(command, CEF_WOD_CURRENT_TAB);
+    return true;
+  }
+
   void FinishProbe() {
+    if (tabs_.empty() || stage_ == Failed) {
+      return;
+    }
     if (!std::filesystem::exists(directory_ / "finished")) {
-      CefPostDelayedTask(TID_UI, base::BindOnce(&Control::FinishProbe, this), 250);
+      const auto sample = run_ + "-" + std::to_string(round_ + 1);
+      // In the combined trial the first proof includes the veto survivor.
+      // The independent profile trial only loads the bootstrap document.
+      if ((stage_ == Duplicating || stage_ == Start) &&
+          std::filesystem::exists(directory_ / (sample + ".request")) &&
+          !Challenge(sample)) {
+        Fail(44);
+        return;
+      }
+      if (!reordered_ && std::filesystem::exists(directory_ / "reorder") &&
+          !Reorder()) {
+        Fail(45);
+        return;
+      }
+      CefPostDelayedTask(TID_UI, base::BindOnce(&Control::FinishProbe, this), 50);
       return;
     }
     for (const auto& entry : tabs_) {
@@ -442,6 +532,8 @@ class Control final : public CefApp,
   struct Tab {
     bool loaded = false;
     bool restricted = false;
+    CefRefPtr<CefBrowser> browser;
+    int document = 0;
   };
 
   void Ready(CefRefPtr<CefBrowser> browser, const Tab& tab) {
@@ -571,8 +663,13 @@ class Control final : public CefApp,
   std::string trace_ = CEF_VERSION;
   int first_ = -1;
   int second_ = -1;
-  int copy_ = -1;
-  int anchor_ = -1;
+  std::string profile_;
+  std::string run_;
+  std::set<int> created_;
+  std::set<int> retired_;
+  std::map<uintptr_t, size_t> roots_;
+  int round_ = 0;
+  bool reordered_ = false;
   std::map<int, Tab> tabs_;
   Stage stage_ = Start;
   int result_ = 24;

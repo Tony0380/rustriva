@@ -9,6 +9,9 @@ cargo build --locked -p rustriva -p rustriva-inspect
 target/debug/rustriva.exe --check-shell
 python -I -B -S tools/smoke-browser.py target/debug/rustriva.exe
 python -I -B -S tools/check-isolation.py target/debug/rustriva.exe
+python -I -B -S tools/check-profiles.py target/debug/rustriva.exe
+python -I -B -S tools/check-open.py target/debug/rustriva.exe
+python -I -B -S -W error bench/restore_workload.py target/debug/rustriva.exe --runs 1
 python -I -B -S -W error bench/import_workload.py target/debug/rustriva.exe --runs 1
 ```
 
@@ -17,6 +20,8 @@ The first check opens the bundled toolbar in a temporary window, tests workspace
 The harness then drives all 14 [MCP tools](mcp.md) over both stdio and authenticated loopback HTTP and checks actual DOM changes, redirect destinations, same-document URL readback, a controlled HTTP 410 document, history, stale controls after a new snapshot or workspace switch, disallowed addresses and fresh-session isolation. The isolation check opens simultaneous disposable sessions and a fresh successor. It reports page-initiated network side effects separately from the result of navigation controls. Neither check uses an Edge profile. These checks do not cover the OS accessibility tree, signed packages or public website compatibility.
 
 The [import workload](../bench/import_workload.py) uses the bundled English and Italian toolbar, two positive listener checks and a temporary collection. It cancels one review, imports two batches, undoes both and requires zero browser connections to the fixture. The test substitutes synthetic input for the native file chooser. It does not measure unrelated network traffic. Separate transaction tests exercise writer exits, replay and conflicting edits.
+
+The profile checks verify synthetic cookies and storage across simultaneous views. The [open probe](../tools/check-open.py) withholds confirmation until its listener reports zero connections, then expects one isolated document request. The [restore workload](../bench/restore_workload.py) interrupts a separate writer after commit, checks the two native toolbars, rejects a stale move and a delayed title read and counts fixture contacts. For failures during a transaction, run `cargo test --locked -p rustriva-store desktop`.
 
 The latest handoff separates local results, independent [CEF checks](../native/cef/README.md), hosted [workflow runs](https://github.com/Tony0380/rustriva/actions) and outstanding device tests.
 

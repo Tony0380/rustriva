@@ -2,7 +2,7 @@
 
 **Product targets · Windows and macOS.** Keep workspace behavior, migration, and persistence in Rust. Use desktop Chromium as the compatibility baseline. First test whether the Chromium Embedded Framework (CEF) exposes enough control over native tabs and windows. Maintaining a Chromium fork becomes an option only if that test fails and we can sustain engine updates.
 
-The [development browser](../crates/browser/src/host.rs) uses Tao for its desktop window and Wry for WebView2 on Windows and WKWebView on macOS. This lets interface and agent work proceed while [CEF qualification](../native/cef/README.md) runs separately. The inspector remains usable without a browser runtime.
+The [development browser](../crates/browser/src/host.rs) uses Tao for desktop windows and Wry for WebView2 on Windows and WKWebView on macOS. This lets interface and agent work proceed while [CEF qualification](../native/cef/README.md) runs separately. The inspector remains usable without a browser runtime.
 
 See the host investigation, platform matrix and runtime contracts for the selection gates on both platforms.
 
@@ -50,18 +50,20 @@ Favorites HTML or session JSON ── read-only inspector ── coverage and co
 
 | Component | Role in the development build |
 | --- | --- |
-| [Browser](../crates/browser/src/host.rs) | Owns one desktop window, one local toolbar with IPC and a separate view per loaded tab. Remote pages have no toolbar command handler. |
+| [Browser](../crates/browser/src/host.rs) | Owns [regular and temporary windows](../crates/browser/src/host/windows.rs), one local toolbar per window and a separate view per loaded tab. Remote pages have no toolbar command handler. |
 | [Desktop](../crates/desktop/src/lib.rs) | Provides command names, keyboard mappings and locale resources. The toolbar exposes a subset of the catalog. |
 | [Core](../crates/core/src/lib.rs) | Defines web addresses, workspace models, identities and validation for delayed operations. |
-| [Store](../crates/store/src/lib.rs) | Commits explicit saves with one profile writer, a revision and a replay receipt. |
+| [Store](../crates/store/src/lib.rs) | Commits ordered window graphs through one writer per profile with a revision and replay receipt. |
 | [MCP](mcp.md) | Dispatches opt-in agent commands over stdio or authenticated loopback HTTP. Agent mode uses a temporary context with no layout database. |
 | [Import](../crates/edge-import/src/lib.rs) and [inspector](../crates/inspect/src/main.rs) | Read specified inputs offline. The library tracks original occurrences and unavailable categories. The CLI reports counts. |
-| Transfer | Maps explicit inputs to ordered items. A [desktop worker](../crates/browser/src/host/worker.rs) serializes reviews and commits to an independent SQLite ledger. The toolbar receives counts, opaque handles and status codes. |
+| Transfer | Maps explicit inputs to ordered items. A [desktop worker](../crates/browser/src/host/worker.rs) serializes reviews and commits to an independent SQLite ledger. The toolbar receives counts, opaque handles and status codes. Item review also exposes bounded titles and origins. |
 | Identity and trust | Test capability, cancellation, diagnostics and build routing contracts with synthetic inputs. Live account and policy services remain future integrations. |
 
-Regular mode keeps one development profile under `%LOCALAPPDATA%\Rustriva\Preview-0.2` or `~/Library/Application Support/Rustriva/Preview-0.2`. The engine manages website data independently of layout saves. **Save** records full addresses, including query strings, without application-level encryption. Reopening restores placeholders until the user submits an address. The preview supports 16 workspaces and 128 logical tabs with up to 48 loaded views. Page history and form contents stay out of the layout. Windows uses a dedicated WebView2 directory. On macOS 14 and later the regular preview uses a separate WebKit data store identifier. Disposable checks and agent views use incognito storage.
+Version 0.4 keeps profile 1 under `%LOCALAPPDATA%\Rustriva\Preview-0.2` or `~/Library/Application Support/Rustriva/Preview-0.2`. Profile 2 uses the sibling `Preview-0.4-Profile-2`. Each has a separate `Desktop-0.4` graph, `Imports` collection and engine storage. Windows uses separate WebView2 directories. macOS 14 and later uses two WebKit identifiers. Disposable checks, private windows and agents use temporary storage.
 
-Version 0.3 reuses this 0.2 profile. Only confirmed imports write item data under its separate `Imports` directory. History can initialize an empty ledger. A local review binds consent to this regular profile and policy. Imported layouts have no live views. Application-level encryption is absent. Agent sessions cannot request these operations.
+The window controller restores up to eight windows per profile. Each supports 16 workspaces, 128 logical tabs and 48 loaded views. Layouts are saved automatically, including full addresses and query strings without application-level encryption. Reopening restores placeholders until the user submits an address. Page history and form contents stay out of the layout. **Save** requests a fresh read of loaded addresses in that window.
+
+Imported layouts have no live views. A local review binds consent to the regular profile and policy. Only a separate confirmed open can launch a single item in a disposable window. Agent sessions cannot request these operations.
 
 ### State ownership
 

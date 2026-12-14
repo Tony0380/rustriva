@@ -23,6 +23,8 @@ jobs:
           python3 -I -B -S -W error -m unittest discover -s tools/edge-capture -v
       - name: Test native artifact checks offline
         run: python3 -I -B -S -W error -m unittest discover -s tools -p 'test_native_*.py' -v
+      - name: Check native profile evidence and failure cases
+        run: python3 -I -B -S -W error -m unittest discover -s tools -p 'test_profiles*.py' -v
 
   desktop:
     name: Browser on ${{ matrix.os }}
@@ -62,3 +64,9 @@ jobs:
         run: ${{ matrix.python }} -I -B -S tools/check-isolation.py ${{ matrix.binary }}
       - name: Confirm, reopen and undo imports without loading documents
         run: ${{ matrix.python }} -I -B -S -W error bench/import_workload.py ${{ matrix.binary }} --runs 1
+      - name: Check independent profiles and disposable sessions
+        run: ${{ matrix.python }} -I -B -S tools/check-profiles.py ${{ matrix.binary }}
+      - name: Open one imported occurrence only after explicit confirmation
+        run: ${{ matrix.python }} -I -B -S tools/check-open.py ${{ matrix.binary }}
+      - name: Interrupt the writer and recover both windows without requests
+        run: ${{ matrix.python }} -I -B -S -W error bench/restore_workload.py ${{ matrix.binary }} --runs 1
