@@ -1,4 +1,4 @@
-// Disposable Windows Edge fixture. The launcher injects a unique loopback base.
+// Disposable Edge fixture. The launcher injects a unique loopback base.
 // Only the two fixture windows contribute metadata to the result.
 "use strict";
 const base = "__FIXTURE__";

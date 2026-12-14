@@ -1,4 +1,4 @@
-"""Check local Edge interoperability on a fresh synthetic Windows profile."""
+"""Check local Edge interoperability on a fresh synthetic desktop profile."""
 
 from pathlib import Path
 import subprocess

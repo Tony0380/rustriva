@@ -39,6 +39,32 @@ def sample():
             "collapsed": {"generation": 9, "windows": collapsed}}
 
 
+class MacEligibility(unittest.TestCase):
+    @patch.object(capture.subprocess, "run")
+    def test_require_both_signatures(self, run):
+        for statuses in ([1], [0, 1]):
+            run.reset_mock()
+            run.side_effect = [SimpleNamespace(returncode=code) for code in statuses]
+            with self.assertRaises(capture.Failure):
+                capture.mac_preflight("bundle", "executable")
+            self.assertEqual(len(statuses), run.call_count)
+            for args, _ in run.call_args_list:
+                self.assertIn("--strict", args[0])
+                self.assertIn("arm64", args[0])
+                self.assertIn("-R", args[0])
+
+    @patch.object(capture.subprocess, "run")
+    def test_reject_redirection_and_ambiguous_preferences(self, run):
+        ok = SimpleNamespace(returncode=0)
+        absent = SimpleNamespace(returncode=1, stderr=b"does not exist")
+        for blocked in (ok, SimpleNamespace(returncode=1, stderr=b"read failed")):
+            run.side_effect = [ok, ok, absent, blocked]
+            with self.assertRaises(capture.Failure):
+                capture.mac_preflight("bundle", "executable")
+        run.side_effect = [ok, ok] + [absent] * 4
+        capture.mac_preflight("bundle", "executable")
+
+
 class CaptureTest(unittest.TestCase):
     def test_exact_projection_and_manual_label_only(self):
         seen = []

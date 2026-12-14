@@ -1,10 +1,12 @@
-"""MIG-02. Run only on Windows with a fresh, synthetic Edge Stable profile."""
+"""MIG-02. Use a fresh, synthetic Edge Stable profile on Windows or macOS."""
 
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import platform
+import plistlib
 import queue
 import re
 import secrets
@@ -18,7 +20,8 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-INSPECTOR = ROOT / "target/release/rustriva-inspect.exe"
+INSPECTOR = ROOT / "target/release" / ("rustriva-inspect.exe" if sys.platform == "win32"
+                                     else "rustriva-inspect")
 PAGES = ("Setup", "Portal", "Lectures", "Exercises", "Archive")
 STAGES = ("start", "startup", "create", "group", "load", "first", "reversal",
           "replacement", "collapse", "result")
@@ -33,7 +36,37 @@ def require(condition, reason="Unexpected fixture state"):
         raise Failure(reason)
 
 
+def mac_preflight(app, executable):
+    domain = "com.microsoft.edgemac"
+    requirement = (f'anchor apple generic and identifier "{domain}" and '
+                   'certificate leaf[subject.OU] = "UBF8T346G9"')
+    for path in (app, executable):
+        result = subprocess.run(
+            ["/usr/bin/codesign", "--verify", "--strict", "--arch", "arm64",
+             "-R", requirement, path], capture_output=True, timeout=60, check=False,
+        )
+        require(result.returncode == 0, "Microsoft Edge arm64 signature verification failed")
+    for name in ("UserDataDir", "DiskCacheDir", "RoamingProfileLocation",
+                 "CloudManagementEnrollmentToken"):
+        result = subprocess.run(["/usr/bin/defaults", "read", domain, name],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                timeout=10, check=False)
+        require(result.returncode == 1 and b"does not exist" in result.stderr,
+                "Managed Edge settings or unavailable preference check")
+
+
 def installation():
+    if sys.platform == "darwin":
+        require(platform.machine() == "arm64", "Apple silicon required")
+        app = Path("/Applications/Microsoft Edge.app")
+        executable = app / "Contents/MacOS/Microsoft Edge"
+        require(executable.is_file() and executable.resolve() == executable,
+                "Missing standalone Microsoft Edge Stable installation")
+        mac_preflight(app, executable)
+        with (app / "Contents/Info.plist").open("rb") as stream:
+            version = plistlib.load(stream)["CFBundleShortVersionString"]
+        require(re.fullmatch(r"\d+\.\d+\.\d+\.\d+", version))
+        return executable, version
     require(sys.platform == "win32", "Windows Edge Stable required")
     import winreg
     for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
@@ -77,7 +110,8 @@ def temporary_root():
             require(root.resolve() == root and root.parent == parent and
                     os.path.samestat(identity, root.lstat()) and
                     not any(item.name not in ("profile", "extension", "session.json")
-                            or item.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                            or item.is_symlink() or (sys.platform == "win32" and
+                            item.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
                             for item in root.iterdir()), "Unrecognized workspace")
             try:
                 shutil.rmtree(root)
