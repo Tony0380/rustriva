@@ -1,0 +1,99 @@
+# Browser architecture
+
+**Proposed target · Windows x64.** Keep workspace behavior, migration, and persistence in Rust. Use desktop Chromium as the compatibility baseline. First test whether the Chromium Embedded Framework (CEF) exposes enough control over native tabs and windows. Maintaining a Chromium fork becomes an option only if that test fails and we can sustain engine updates.
+
+The current workspace builds with Cargo alone. No browser engine is bundled or required to run the inspector.
+
+## Engine options
+
+| Candidate | Advantage | Deciding constraint |
+| --- | --- | --- |
+| [CEF](https://chromiumembedded.github.io/cef/architecture) with [cef-rs](https://github.com/tauri-apps/cef-rs/tree/6c4b3df07387a600a2dc77e0a8cf2f4c87cdcb46) | Rust can host packaged Chromium binaries. Chrome style retains many native browser features. | A Chrome-style window can host at most one Chrome-style BrowserView. Windowless rendering requires Alloy. Test native tab control first. |
+| Desktop Chromium, `//chrome` | Direct access to tab models, profiles, extensions, developer tools, and process management | Substantial C++ integration, build costs, and continuous maintenance of local changes |
+| [WebView2](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/browser-features) | A Windows integration experiment with an Evergreen runtime maintained by Microsoft | Edge profile sync is disabled. Embedded web sign-in restrictions and extension distribution affect compatibility. |
+| [Servo](https://book.servo.org/embedding/lts-release.html) | A largely Rust engine and an opportunity to contribute upstream | Evolving APIs, best-effort LTS, and documented risks for arbitrary web content. Evaluate on a separate research branch. |
+
+The Chromium path retains Blink and V8. A full engine rewrite would also need the DOM, CSS, layout, JavaScript, WebAssembly, networking, media, accessibility, site isolation, developer tools, and extensions. Evaluating a Rust engine separately makes it possible to distinguish browser behavior changes from engine regressions.
+
+### First experiment with CEF
+
+The [CEF runtime definitions](https://github.com/chromiumembedded/cef/blob/master/include/internal/cef_types_runtime.h) constrain how native Chrome-style views can be combined. Verify that Rustriva can observe and control the hosted browser's own tabs. Creating a separate Chrome-style view for each tab in one window would conflict with that limit.
+
+Use native windows with the sandbox enabled. Open, select, reorder, transfer, and close tabs across two profiles and three workspaces. Exercise a Manifest V3 extension with a popup and test recovery after a crash. Check installation, permissions, updates, and store terms separately from loading an unpacked extension.
+
+Evaluate a desktop Chromium fork if controlling native tabs depends on private interfaces, required window behavior is unavailable, or essential extensions require weaker protections. Reject a design that needs the sandbox disabled.
+
+### Chromium integration
+
+Keep `WebContents`, `TabStripModel`, Views, native profiles, renderers, networking, GPU processes, and site permission handling in Chromium. Give browser code a narrow interface to Rust. The [Chromium Rust guide](https://chromium.googlesource.com/chromium/src/+/main/docs/rust/README.md) describes GN's `rust_static_library`, `cxx` for interoperability, and Mojo for separate services. Keep Cargo as the fast path for domain tests. Verify each dependency in the Chromium build before integrating it.
+
+The [Windows build instructions](https://chromium.googlesource.com/chromium/src/+/main/docs/windows_build_instructions.md) call for at least 100 GB of free NTFS storage and 8 GB of RAM, with more than 16 GB recommended. Before choosing a fork, measure clean builds, incremental builds, testing, signing, and emergency releases on a dedicated runner. Track a small patch set against a pinned upstream revision.
+
+### WebView2 and Servo experiments
+
+Microsoft's [WebView2Browser sample](https://github.com/MicrosoftEdge/WebView2Browser) provides a useful window management reference. [AddBrowserExtension](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2profile7) accepts local unpacked extensions when the capability is enabled. [Runtime distribution](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution) assigns update responsibility to Microsoft for Evergreen and the distributor for Fixed Version. Review the [applicable runtime terms](https://developer.microsoft.com/en-us/microsoft-edge/webview2/), including the application's added functionality and end-user obligations, before distribution.
+
+Start Servo testing with a controlled web corpus. Require evidence for isolation, accessibility, authentication, media, and extensions in priority workflows. Use synthetic profiles and test identities only.
+
+## Component boundaries
+
+```text
+Favorites HTML or session JSON
+              |
+              v
+         edge-import ----> core ----> inspect
+                            |
+                  confirmed migration
+                       (planned)
+                            |
+                 +----------+----------+
+                 |                     |
+           profile store         browser bridge
+                 |                     |
+          identity and sync       CEF or Chromium
+```
+
+| Component | Status | Responsibility |
+| --- | --- | --- |
+| [rustriva-core](../crates/core/src/lib.rs) | Implemented | Web addresses, layouts, and an in-memory workspace catalog with recent ordering, selection, editing, closing, and deletion |
+| [rustriva-edge-import](../crates/edge-import/src/lib.rs) | Implemented | Turn explicit inputs into in-memory objects without navigating to a page |
+| [rustriva-inspect](../crates/inspect/src/main.rs) | Implemented | Bound input size and return counts or errors that omit source values |
+| `store` | Proposed | A SQLite database per profile, versioned schema, transactions, and a tested recovery copy before migration |
+| `bridge` | Proposed | Isolate native SDK calls, object lifetimes, engine events, and foreign function interfaces |
+| `identity` | Proposed | Manage account linking, consent, and tokens using operating system facilities |
+| `sync` | Proposed | Optional replication between Rustriva installations, subject to a separate design and review |
+| `desktop` | Proposed | Windows, commands, shortcuts, accessibility, localized interface text, and workspaces |
+
+### State ownership
+
+**The engine** owns live pages, HTTP sessions, cookies, site storage, processes, isolation, certificates, and permission prompts. Give each profile its own browser context. Never open Edge's live profile directory.
+
+**Rustriva** owns workspace identity and the desired tab arrangement. The prototype uses process-local IDs. Persistent IDs must survive restarts and remain independent of names, URLs, and temporary Chromium IDs.
+
+**The bridge** carries profile, window, workspace, tab, generation, and operation IDs with commands and events. Discard delayed responses after a switch. Checking only the current workspace ID misses a switch from A to B and back to A. The existing catalog rejects writes addressed to a different active workspace. Generation tracking is still needed.
+
+**Recovery** keeps a reference to the native session and a verifiable layout. Assign a single owner for reopening tabs so native session recovery and Rustriva cannot both open the same page.
+
+### Persistence and conflicts
+
+Store workspaces, windows, groups, ordered tabs, the active selection, and import batches per profile. Use foreign keys. Move tabs across workspaces in one transaction. Restoring an older session must respect subsequent deletions. Private windows never enter persistent storage.
+
+For optional Rustriva sync, version each object and make each operation safe to repeat. Resolve concurrent moves, deletions, and offline edits explicitly. Preserve both versions when a conflict requires a user decision. Design encryption, key distribution, device revocation, data export, and deletion before enabling replication.
+
+## Localization
+
+The browser must support multiple interface languages. Keep English as the source language for development and the fallback language for the desktop interface. The first acceptance tests should exercise English and Italian. Both are proposed test locales, and no desktop language packs ship with the CLI.
+
+- Store complete messages under stable English keys in locale-specific resources. Support plural rules, date and number formatting, keyboard access, and translated accessibility labels. Avoid concatenating translated fragments.
+- Let users override the operating system language. Resolve the preferred locale, its base language, then English for missing strings. Test long labels and right-to-left layouts.
+- Keep interface language separate from the website language list, spell checking, and translation preferences. A display language change must leave imported names, addresses, page titles, workspace IDs, and session files unchanged.
+- Keep the developer CLI, logs, serialized field names, and source documentation in English. A localized interface maps structured errors to translated copy without parsing developer messages.
+
+## Security and operations
+
+1. Preserve sandboxing, site isolation, engine updates, and TLS validation. Keep privileged browser commands unavailable to arbitrary pages. Isolate internal pages from remote content.
+2. Treat import files as untrusted. Never navigate during inspection. Add generative tests for malformed inputs and limits on memory, entry count, and field length before accepting unrestricted real-world exports.
+3. Produce signed packages, a dependency inventory, and build provenance. Verify versions and signatures, test schema-compatible rollback, and rehearse emergency patches. [Chrome Stable](https://developer.chrome.com/blog/chrome-two-week-start) has used a two-week release cycle since version 153.
+4. Review the [Chromium license](https://github.com/chromium/chromium/blob/main/LICENSE), [CEF license](https://github.com/chromiumembedded/cef/blob/master/LICENSE.txt), third-party notices, and [Servo licensing](https://github.com/servo/servo) as applicable. Evaluate codecs, DRM, reputation services, [Google APIs](https://www.chromium.org/developers/how-tos/api-keys/), and extension distribution independently. Access to source code does not grant access to vendor services.
+
+[Migration and identity](migration.md) · [Validation](validation.md) · [Overview](../README.md)

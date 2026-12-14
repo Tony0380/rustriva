@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "windows": [
+    {
+      "incognito": false,
+      "workspace": { "name": "University", "color": "teal" },
+      "groups": [
+        { "id": 7, "title": "Databases", "color": "blue", "collapsed": false }
+      ],
+      "tabs": [
+        { "title": "Portal", "url": "https://example.org/", "pinned": true, "active": false, "group": null },
+        { "title": "Lectures", "url": "https://example.org/lectures", "pinned": false, "active": true, "group": 7 },
+        { "title": "Exercises", "url": "https://example.org/exercises", "pinned": false, "active": false, "group": 7 }
+      ]
+    },
+    {
+      "incognito": false,
+      "workspace": null,
+      "groups": [],
+      "tabs": [
+        { "title": "Portal", "url": "https://example.org/", "pinned": false, "active": true, "group": null }
+      ]
+    }
+  ]
+}

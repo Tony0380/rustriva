@@ -1,0 +1,17 @@
+/target/
+# Run personal experiments outside the repository. Never version exports or profiles.
+/local/
+/exports/
+/profiles/
+*.csv
+*.sqlite*
+*.db
+.env
+.env.*
+*.pem
+*.pfx
+*.key
+bookmarks*.html
+favorites*.html
+!/fixtures/favorites.html
+rustriva-session*.json
