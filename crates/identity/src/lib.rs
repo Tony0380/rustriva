@@ -1,5 +1,6 @@
-//! ID-01 evidence boundaries. No provider, network or credential access.
+//! Offline Microsoft identity checks. No provider, network or credential access.
 
+pub mod provisioning;
 pub mod synthetic;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

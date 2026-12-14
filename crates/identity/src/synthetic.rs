@@ -15,10 +15,11 @@ pub struct Link<P> {
     pub subject: SubjectRef,
 }
 
-/// The original binding stays visible while a replacement is pending.
+/// A pending replacement hides the original binding only while its write is in doubt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkState<P> {
     Unlinked,
+    CheckingCommit,
     Linked(Link<P>),
     NeedsReauth(Link<P>),
     CleanupPending(Link<P>),
@@ -43,11 +44,14 @@ pub struct Attempt<P> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// Simulates verification of both the staged vault entry and committed reference.
-    LinkCommitted(Audience, SubjectRef),
+    MfaRequired,
+    Verified(Audience, SubjectRef),
+    VerifiedAfterMfa(Audience, SubjectRef),
+    BrokerUnavailable,
+    InvalidResponse,
     Refreshed,
     Revoked,
-    CleanupComplete,
+    Cleanup { deleted: bool, revoked: bool },
     Denied,
     Cancelled,
     Unavailable,
@@ -59,6 +63,29 @@ pub enum Rejected {
     InvalidState,
     Mismatch,
     Exhausted,
+    VaultUnavailable,
+}
+
+/// Receipt from the simulated profile writer, independent of broker success.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Commit {
+    Confirmed,
+    Failed,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase<P> {
+    Waiting,
+    Mfa,
+    Staged(Link<P>),
+    CheckingCommit(Link<P>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cleanup {
+    pub deletion_pending: bool,
+    pub revocation_pending: bool,
 }
 
 pub struct LinkController<P> {
@@ -67,6 +94,11 @@ pub struct LinkController<P> {
     last_attempt: u64,
     state: LinkState<P>,
     pending: Option<Attempt<P>>,
+    phase: Phase<P>,
+    // Opaque markers only. A replacement has a separate slot until C05 settles.
+    vault: Vec<Link<P>>,
+    locked: bool,
+    cleanup: Option<Cleanup>,
 }
 
 impl<P: Copy + Eq> LinkController<P> {
@@ -78,15 +110,76 @@ impl<P: Copy + Eq> LinkController<P> {
             last_attempt: 0,
             state: LinkState::Unlinked,
             pending: None,
+            phase: Phase::Waiting,
+            vault: Vec::new(),
+            locked: false,
+            cleanup: None,
         }
     }
 
     pub fn state(&self) -> LinkState<P> {
-        self.state
+        match self.phase {
+            Phase::CheckingCommit(_) => LinkState::CheckingCommit,
+            _ => self.state,
+        }
     }
 
     pub fn pending(&self) -> Option<Attempt<P>> {
         self.pending
+    }
+
+    pub fn cleanup(&self) -> Option<Cleanup> {
+        self.cleanup
+    }
+
+    pub fn can_use(&self, expected: Link<P>) -> bool {
+        expected.profile == self.profile
+            && self.state() == LinkState::Linked(expected)
+            && !self.locked
+            && self.vault.contains(&expected)
+    }
+
+    /// Fixture controls for a locked vault or externally deleted entry.
+    pub fn set_locked(&mut self, locked: bool) {
+        self.locked = locked;
+        if !locked {
+            self.reconcile_vault();
+        }
+    }
+
+    pub fn lose_entry(&mut self, expected: Link<P>) -> Result<(), Rejected> {
+        if expected.profile != self.profile || !self.vault.contains(&expected) {
+            return Err(Rejected::Mismatch);
+        }
+        self.vault.retain(|entry| *entry != expected);
+        self.reconcile_vault();
+        Ok(())
+    }
+
+    fn reconcile_vault(&mut self) {
+        if self.locked || matches!(self.phase, Phase::CheckingCommit(_)) {
+            return;
+        }
+        if let LinkState::Linked(link) = self.state
+            && !self.vault.contains(&link)
+        {
+            self.state = LinkState::NeedsReauth(link);
+            if matches!(
+                self.pending,
+                Some(Attempt {
+                    request: Request::Refresh,
+                    ..
+                })
+            ) {
+                self.pending = None;
+            }
+        }
+        self.vault.retain(|entry| {
+            matches!(self.phase, Phase::Staged(staged) if staged == *entry)
+                || matches!(self.state,
+                    LinkState::Linked(link) | LinkState::NeedsReauth(link)
+                    | LinkState::CleanupPending(link) if link == *entry)
+        });
     }
 
     pub fn begin(&mut self, request: Request) -> Result<Attempt<P>, Rejected> {
@@ -99,8 +192,11 @@ impl<P: Copy + Eq> LinkController<P> {
                 return Err(Rejected::Busy);
             }
         }
-        let expected_link = match (self.state, request) {
+        let expected_link = match (self.state(), request) {
             (LinkState::Unlinked, Request::Link(_)) => None,
+            (LinkState::Linked(link), Request::Refresh) if !self.can_use(link) => {
+                return Err(Rejected::VaultUnavailable);
+            }
             (LinkState::Linked(link), Request::Link(_) | Request::Refresh)
             | (LinkState::NeedsReauth(link), Request::Link(_))
             | (LinkState::CleanupPending(link), Request::Cleanup) => Some(link.id),
@@ -126,51 +222,134 @@ impl<P: Copy + Eq> LinkController<P> {
         if self.pending != Some(attempt) {
             return Err(Rejected::Mismatch);
         }
-        match (attempt.request, outcome) {
-            (Request::Link(expected), Outcome::LinkCommitted(audience, subject))
-                if audience == expected =>
+        match (attempt.request, self.phase, outcome) {
+            (Request::Link(_), Phase::Waiting, Outcome::MfaRequired) => {
+                self.phase = Phase::Mfa;
+                return Ok(());
+            }
+            (Request::Link(expected), Phase::Waiting, Outcome::Verified(audience, subject))
+            | (Request::Link(expected), Phase::Mfa, Outcome::VerifiedAfterMfa(audience, subject))
+                if expected == audience =>
             {
-                self.epoch = self.epoch.checked_add(1).ok_or(Rejected::Exhausted)?;
-                self.state = LinkState::Linked(Link {
+                if self.locked {
+                    self.retire();
+                    return Err(Rejected::VaultUnavailable);
+                }
+                let staged = Link {
                     profile: self.profile,
-                    epoch: self.epoch,
+                    epoch: self.epoch.checked_add(1).ok_or(Rejected::Exhausted)?,
                     id: attempt.id,
                     audience,
                     subject,
-                });
+                };
+                self.vault.push(staged);
+                self.phase = Phase::Staged(staged);
+                return Ok(());
             }
-            (Request::Refresh, Outcome::Revoked | Outcome::Denied) => {
+            (
+                Request::Refresh,
+                _,
+                Outcome::Revoked
+                | Outcome::Denied
+                | Outcome::MfaRequired
+                | Outcome::InvalidResponse,
+            ) => {
                 let LinkState::Linked(link) = self.state else {
                     return Err(Rejected::InvalidState);
                 };
                 self.state = LinkState::NeedsReauth(link);
             }
-            (Request::Cleanup, Outcome::CleanupComplete) => self.state = LinkState::Unlinked,
-            (Request::Refresh, Outcome::Refreshed)
-            | (Request::Link(_), Outcome::Denied)
-            | (_, Outcome::Cancelled | Outcome::Unavailable) => {}
+            (Request::Cleanup, _, Outcome::Cleanup { deleted, revoked }) => {
+                let cleanup = self.cleanup.as_mut().ok_or(Rejected::InvalidState)?;
+                if deleted && !self.locked {
+                    let LinkState::CleanupPending(target) = self.state else {
+                        return Err(Rejected::InvalidState);
+                    };
+                    self.vault.retain(|entry| *entry != target);
+                    cleanup.deletion_pending = false;
+                }
+                cleanup.revocation_pending &= !revoked;
+                if !cleanup.deletion_pending && !cleanup.revocation_pending {
+                    self.state = LinkState::Unlinked;
+                    self.cleanup = None;
+                }
+            }
+            (Request::Refresh, _, Outcome::Refreshed) if self.locked => {
+                self.retire();
+                return Err(Rejected::VaultUnavailable);
+            }
+            (Request::Refresh, _, Outcome::Refreshed | Outcome::BrokerUnavailable)
+            | (
+                Request::Link(_),
+                Phase::Waiting | Phase::Mfa,
+                Outcome::Denied
+                | Outcome::Revoked
+                | Outcome::BrokerUnavailable
+                | Outcome::InvalidResponse,
+            )
+            | (_, Phase::Waiting | Phase::Mfa, Outcome::Cancelled | Outcome::Unavailable) => {}
             _ => return Err(Rejected::Mismatch),
         }
-        self.pending = None;
+        self.retire();
         Ok(())
+    }
+
+    /// An indeterminate write can only be settled by its own receipt. Keep both
+    /// slots across restart and suspend use of the old link until then.
+    pub fn receipt(&mut self, attempt: Attempt<P>, result: Commit) -> Result<(), Rejected> {
+        if self.pending != Some(attempt) {
+            return Err(Rejected::Mismatch);
+        }
+        let (Phase::Staged(link) | Phase::CheckingCommit(link)) = self.phase else {
+            return Err(Rejected::InvalidState);
+        };
+        match result {
+            Commit::Unknown => {
+                self.phase = Phase::CheckingCommit(link);
+                return Ok(());
+            }
+            Commit::Confirmed => {
+                self.epoch = link.epoch;
+                self.state = if !self.locked && self.vault.contains(&link) {
+                    LinkState::Linked(link)
+                } else {
+                    LinkState::NeedsReauth(link)
+                };
+            }
+            Commit::Failed => {}
+        }
+        self.retire();
+        Ok(())
+    }
+
+    fn retire(&mut self) {
+        self.pending = None;
+        self.phase = Phase::Waiting;
+        self.reconcile_vault();
     }
 
     /// Simulate a committed unlink. Cleanup remains outstanding until acknowledged.
     pub fn unlink(&mut self, expected: Link<P>) -> Result<(), Rejected> {
-        match self.state {
+        match self.state() {
             LinkState::Linked(link) | LinkState::NeedsReauth(link) if link == expected => {
                 self.epoch = self.epoch.checked_add(1).ok_or(Rejected::Exhausted)?;
-                self.pending = None;
                 self.state = LinkState::CleanupPending(link);
+                self.cleanup = Some(Cleanup {
+                    deletion_pending: true,
+                    revocation_pending: true,
+                });
+                self.retire();
                 Ok(())
             }
             _ => Err(Rejected::Mismatch),
         }
     }
 
-    /// Lose only in-flight work. The harness keeps the last simulated commit.
+    /// Drop broker callbacks. Keep the unresolved writer receipt and cleanup work.
     pub fn restart(mut self) -> Self {
-        self.pending = None;
+        if !matches!(self.phase, Phase::CheckingCommit(_)) {
+            self.retire();
+        }
         self
     }
 }
@@ -180,13 +359,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reconcile_staged_slots_against_the_last_confirmed_reference() {
+        let mut profile = LinkController::new(1);
+        let request = Request::Link(Audience::PersonalMicrosoft);
+        let verified = Outcome::Verified(Audience::PersonalMicrosoft, SubjectRef(1));
+        let first = profile.begin(request).unwrap();
+        profile.complete(first, verified).unwrap();
+        assert_eq!(profile.vault.len(), 1);
+        let mut profile = profile.restart();
+        assert!(profile.vault.is_empty());
+        assert_eq!(
+            profile.receipt(first, Commit::Confirmed),
+            Err(Rejected::Mismatch)
+        );
+
+        let retry = profile.begin(request).unwrap();
+        profile.complete(retry, verified).unwrap();
+        profile.receipt(retry, Commit::Confirmed).unwrap();
+        let original = profile.vault[0];
+        let replacement = profile.begin(request).unwrap();
+        profile.complete(replacement, verified).unwrap();
+        profile.receipt(replacement, Commit::Unknown).unwrap();
+        let mut profile = profile.restart();
+        assert_eq!(profile.vault.len(), 2);
+        profile.receipt(replacement, Commit::Failed).unwrap();
+        assert_eq!(profile.vault, [original]);
+
+        let lost = profile.begin(request).unwrap();
+        profile.complete(lost, verified).unwrap();
+        let missing = profile.vault[1];
+        profile.lose_entry(missing).unwrap();
+        profile.receipt(lost, Commit::Confirmed).unwrap();
+        assert!(profile.vault.is_empty());
+        assert_eq!(profile.state(), LinkState::NeedsReauth(missing));
+        assert!(!profile.can_use(original));
+    }
+
+    #[test]
     fn matching_attempt_number_cannot_override_epoch_or_expected_link() {
         let mut profile = LinkController::new(1);
         let audience = Audience::PersonalMicrosoft;
         let initial = profile.begin(Request::Link(audience)).unwrap();
         profile
-            .complete(initial, Outcome::LinkCommitted(audience, SubjectRef(1)))
+            .complete(initial, Outcome::Verified(audience, SubjectRef(1)))
             .unwrap();
+        profile.receipt(initial, Commit::Confirmed).unwrap();
         let active = profile.state();
         let refresh = profile.begin(Request::Refresh).unwrap();
         for stale in [
