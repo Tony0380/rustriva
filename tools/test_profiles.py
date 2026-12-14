@@ -4,10 +4,11 @@ import asyncio
 from http.client import HTTPConnection
 import importlib.util
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 
 spec = importlib.util.spec_from_file_location("profiles", Path(__file__).with_name("check-profiles.py"))
@@ -73,6 +74,39 @@ class Profiles(unittest.TestCase):
             site.failed.set()
             with self.assertRaises(Rejected):
                 site.verify(process())
+
+    def test_no_http_bytes_and_late_socket_failures_are_distinct(self):
+        server = Mock()
+        probe = object.__new__(profiles.Fixture)
+        probe.server = server
+        probe.rfile = Mock()
+        probe.rfile.peek.side_effect = [ConnectionResetError(), b"", b"G"]
+        probe.handle()
+        server.record.assert_called_once_with("empty_reset")
+        probe.handle()
+        server.record.assert_called_with("empty_eof")
+        with patch.object(profiles.BaseHTTPRequestHandler, "handle",
+                          side_effect=ConnectionResetError()):
+            with self.assertRaises(ConnectionResetError):
+                probe.handle()
+        server.record.assert_called_with("started")
+
+    def test_partial_and_extra_requests_fail_even_with_valid_receipt_counts(self):
+        for extra in (b"G", b"GET /favicon.ico HTTP/1.0\r\n\r\n", b"HEAD / HTTP/1.0\r\n\r\n"):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as work:
+                sandbox = isolation.Sandbox(Path(work).resolve())
+                with profiles.listener(sandbox) as site:
+                    for path, cookies in requests(site.sequence):
+                        site.sequence.observe(path, cookies)
+                    site.counts.update(started=22, answered=22)
+                    with socket.create_connection(("127.0.0.1", site.server_port), timeout=5) as conn:
+                        conn.sendall(extra)
+                        conn.shutdown(socket.SHUT_WR)
+                        while conn.recv(4096):
+                            pass
+                self.assertEqual(site.counts["started"], 23)
+                with self.assertRaisesRegex(Rejected, "Unexpected request|extra HTTP"):
+                    site.verify(process())
 
     def test_foreign_missing_and_repeated_headers_fail_at_every_step(self):
         sequence = profiles.Sequence()

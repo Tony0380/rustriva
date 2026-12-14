@@ -111,22 +111,40 @@ class Fixture(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def handle(self):
+        # A speculative socket can disappear before sending an HTTP request.
+        # Peek without consuming data. Once a single byte is buffered, all
+        # parsing, read and response errors are fatal, including a reset.
+        try:
+            first = self.rfile.peek(1)
+        except (ConnectionAbortedError, ConnectionResetError):
+            self.server.record("empty_reset")
+            return
+        if not first:
+            self.server.record("empty_eof")
+            return
+        self.server.record("started")
+        super().handle()
+
     def parse_request(self):
         parsed = super().parse_request()
         if not parsed or self.command != "GET":
-            self.server.failed.set()
+            self.server.reject("method_or_parse")
         return parsed
 
     def do_GET(self):
+        stage = "origin"
         try:
             with self.server.lock:
                 require(self.headers.get_all("Host") == [f"127.0.0.1:{self.server.server_port}"],
                         "Unexpected fixture origin")
+                stage = "profile_tree"
                 self.server.check_tree(self.path)
+                stage = "request_sequence"
                 body = self.server.sequence.observe(self.path, self.headers.get_all("Cookie", []))
             self.send_response(200 if body else 204)
         except isolation.IsolationError:
-            self.server.failed.set()
+            self.server.reject("unexpected_icon" if self.path == "/favicon.ico" else stage)
             body = b"<!doctype html><title>mismatch</title>"
             self.send_response(409)
         self.send_header("Cache-Control", "no-store")
@@ -138,6 +156,7 @@ class Fixture(BaseHTTPRequestHandler):
         self.end_headers()
         if body:
             self.wfile.write(body)
+        self.server.record("answered")
 
 
 class Site(ThreadingHTTPServer):
@@ -151,9 +170,19 @@ class Site(ThreadingHTTPServer):
         self.sequence = Sequence()
         self.lock = threading.Lock()
         self.failed = threading.Event()
+        self.counts = dict(started=0, answered=0, empty_eof=0, empty_reset=0)
+
+    def record(self, key):
+        with self.lock:
+            self.counts[key] = self.counts.get(key, 0) + 1
+
+    def reject(self, reason):
+        self.record(reason)
+        self.failed.set()
 
     def handle_error(self, *_):
-        self.failed.set()
+        error = sys.exc_info()[1]
+        self.reject("socket_error" if isinstance(error, OSError) else "listener_error")
 
     def check_tree(self, path):
         self.sandbox.check(0)
@@ -171,6 +200,8 @@ class Site(ThreadingHTTPServer):
     def verify(self, process):
         self.sequence.verify(process)
         require(not self.failed.is_set(), "Unexpected request, profile state or fixture error")
+        require(self.counts["started"] == self.counts["answered"] == 22,
+                "Missing, partial or extra HTTP exchange")
         self.sandbox.check(0)
         require(self.root and not os.path.lexists(self.root)
                 and not any(self.sandbox.scratch.glob("rustriva-profiles-*")),
@@ -206,6 +237,7 @@ def main():
             )
         scope = "WebView2 temporary roots" if sys.platform == "win32" else "WebKit nonpersistent views only"
         print(f"{scope} {site.sequence.summary()}")
+        print("Profile listener " + json.dumps(site.counts, sort_keys=True))
         site.verify(process)
     print(PASS)
 
