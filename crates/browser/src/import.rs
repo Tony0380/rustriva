@@ -81,35 +81,51 @@ fn describe(language: &str, result: &Outcome) -> String {
         }.into(),
         Ok(value) => value,
     };
+    let count = |n: usize, en: [&str; 2], it: [&str; 2]| {
+        let i = usize::from(n != 1);
+        let unit = if language == "it" { it[i] } else { en[i] };
+        format!("{n} {unit}")
+    };
     let mut parts = Vec::new();
     if p.has_favorites {
         parts.push(format!(
-            "{}\n{} {} · {} {} · {} {}",
+            "{}\n{} · {} · {}",
             tr("Edge favorites", "Preferiti di Edge"),
-            p.folders,
-            tr("folders", "cartelle"),
-            p.favorites,
-            tr("favorites", "preferiti"),
-            p.skipped_links,
-            tr("links excluded", "link esclusi")
+            count(p.folders, ["folder", "folders"], ["cartella", "cartelle"]),
+            count(
+                p.favorites,
+                ["favorite", "favorites"],
+                ["preferito", "preferiti"]
+            ),
+            count(
+                p.skipped_links,
+                ["link excluded", "links excluded"],
+                ["link escluso", "link esclusi"]
+            )
         ));
     }
     if p.has_session {
         parts.push(format!(
-            "{}\n{} {} · {} {} · {} {} · {} {}\n{} {} · {} {}",
+            "{}\n{} · {} · {} · {}\n{} · {}",
             tr("Rustriva session", "Sessione Rustriva"),
-            p.windows,
-            tr("windows", "finestre"),
-            p.tabs,
-            tr("tabs", "schede"),
-            p.pinned,
-            tr("pinned", "fissate"),
-            p.groups,
-            tr("groups", "gruppi"),
-            p.labeled_windows,
-            tr("labeled windows", "finestre con etichetta"),
-            p.ambiguous_windows,
-            tr("ambiguous windows", "finestre ambigue")
+            count(p.windows, ["window", "windows"], ["finestra", "finestre"]),
+            count(p.tabs, ["tab", "tabs"], ["scheda", "schede"]),
+            count(
+                p.pinned,
+                ["pinned tab", "pinned tabs"],
+                ["scheda fissata", "schede fissate"]
+            ),
+            count(p.groups, ["group", "groups"], ["gruppo", "gruppi"]),
+            count(
+                p.labeled_windows,
+                ["labeled window", "labeled windows"],
+                ["finestra con etichetta", "finestre con etichetta"]
+            ),
+            count(
+                p.ambiguous_windows,
+                ["ambiguous window", "ambiguous windows"],
+                ["finestra ambigua", "finestre ambigue"]
+            )
         ));
         parts.push(
             tr(
@@ -190,7 +206,14 @@ mod tests {
         );
         assert!(!read(&pair[..1]).unwrap().has_favorites);
         assert!(!read(&pair[1..]).unwrap().has_session);
-        assert!(describe("it", &Ok(first)).contains("4 schede"));
+        let it = describe("it", &Ok(first));
+        assert!(it.contains("4 schede · 1 scheda fissata · 1 gruppo"));
+        assert!(it.contains("1 link escluso"));
+        let en = describe("en", &Ok(first));
+        assert!(
+            en.contains("4 tabs · 1 pinned tab · 1 group\n1 labeled window · 1 ambiguous window")
+        );
+        assert!(en.contains("1 link excluded"));
         assert!(!describe("en", &Ok(first)).contains("Portal"));
     }
 
