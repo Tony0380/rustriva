@@ -78,12 +78,23 @@ impl Commit {
     }
 }
 
+struct WriterLock(File);
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        // A duplicated descriptor (including a concurrent child launch on
+        // Unix) can outlive this writer. Unlock after SQLite has shut down
+        // instead of waiting for the last descriptor to close.
+        let _ = self.0.unlock();
+    }
+}
+
 pub struct Store {
     profile: u128,
     db: Connection,
     // Drop the database first. Unlinking the lock file would let another
     // process lock a different file while a writer still holds this one.
-    _writer: File,
+    _writer: WriterLock,
     uncertain: bool,
     #[cfg(test)]
     interrupt: Option<tests::Cut>,
@@ -116,6 +127,7 @@ impl Store {
             TryLockError::WouldBlock => StoreError::ProfileInUse,
             TryLockError::Error(_) => StoreError::Unavailable,
         })?;
+        let writer = WriterLock(writer);
 
         let path = directory.join("profile.sqlite");
         let initialize = match path.symlink_metadata() {

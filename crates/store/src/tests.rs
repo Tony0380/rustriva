@@ -108,6 +108,26 @@ fn writer_exclusion_and_crash_recovery() {
 }
 
 #[test]
+fn writer_release_does_not_depend_on_the_last_duplicate_descriptor() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(&directory, P).unwrap();
+    let duplicate = store._writer.0.try_clone().unwrap();
+    assert!(matches!(
+        Store::open(&directory, P),
+        Err(StoreError::ProfileInUse)
+    ));
+    drop(store);
+    let next = Store::open(&directory, P).unwrap();
+    drop(duplicate);
+    assert!(matches!(
+        Store::open(&directory, P),
+        Err(StoreError::ProfileInUse)
+    ));
+    drop(next);
+    Store::open(&directory, P).unwrap();
+}
+
+#[test]
 fn writer_exclusion_covers_hard_linked_database() {
     let directory = tempdir().unwrap();
     let alias = tempdir().unwrap();
