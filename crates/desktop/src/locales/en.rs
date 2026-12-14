@@ -1,4 +1,18 @@
 use crate::Command::{self, *};
+use crate::settings::Problem;
+
+pub(super) fn message(problem: Problem) -> String {
+    match problem {
+        Problem::Invalid => "This setting or action is unavailable.",
+        Problem::Managed => "Your organization manages this setting.",
+        Problem::Stale => "The selection has changed. Check it and try again.",
+        Problem::SaveFailed => "The setting could not be saved.",
+        Problem::ApplyFailed => "The setting could not be applied.",
+        Problem::DuplicateLanguages(1) => "Remove one duplicate language.",
+        Problem::DuplicateLanguages(n) => return format!("Remove {n} duplicate languages."),
+    }
+    .into()
+}
 
 // Keep the fallback exhaustive so a new command cannot ship without a name.
 pub(super) fn name(command: Command) -> &'static str {

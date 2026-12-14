@@ -2,6 +2,8 @@
 //! to the current profile, snapshot and target IDs. No command executes here.
 
 mod locales;
+pub mod settings;
+pub mod snapshot;
 
 /// Stable resource keys shared by keyboard, menu and accessibility actions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

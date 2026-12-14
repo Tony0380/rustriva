@@ -38,12 +38,15 @@ class Fixture(BaseHTTPRequestHandler):
         if self.path != "/probe" or self.headers.get("Host") != self.server.authority:
             self.send_error(404)
             return
+        self.serve(PAGE)
+
+    def serve(self, body):
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(PAGE)))
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(PAGE)
+        self.wfile.write(body)
         self.server.served += 1
 
 
@@ -57,8 +60,8 @@ class Server(ThreadingHTTPServer):
 
 
 @contextmanager
-def fixture():
-    with Server(("127.0.0.1", 0), Fixture) as server:
+def fixture(handler=Fixture):
+    with Server(("127.0.0.1", 0), handler) as server:
         server.authority = f"127.0.0.1:{server.server_port}"
         thread = threading.Thread(target=server.serve_forever, args=(0.02,))
         thread.start()
@@ -86,7 +89,7 @@ def temporary_profile():
                 time.sleep(0.1)
 
 
-async def button(client, label):
+async def button(client, label, title="PERF 42"):
     """Probe immediately, then target one request per polling period."""
     while True:
         tick = time.perf_counter_ns()
@@ -95,7 +98,7 @@ async def button(client, label):
         except Rejected:
             pass  # The WebView can still be on its initial blank document.
         else:
-            if (view.get("ok") is True and view["title"] == "PERF 42"
+            if (view.get("ok") is True and view["title"] == title
                     and view["text"] == label and len(view["controls"]) == 1):
                 return SMOKE["control"](view, label, "button")
         elapsed = (time.perf_counter_ns() - tick) / 1e9

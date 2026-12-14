@@ -3,6 +3,8 @@
 
 use crate::Audience;
 
+pub mod ownership;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SubjectRef(pub u128);
 

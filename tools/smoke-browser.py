@@ -3,10 +3,14 @@
 import argparse
 import asyncio
 from contextlib import asynccontextmanager
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import itertools
 import json
+import os
 from pathlib import Path
+import secrets
+import socket
 import sys
 import subprocess
 import threading
@@ -167,15 +171,82 @@ class Client:
         return result["active"], items
 
 
+class HttpClient(Client):
+    """Use a fresh, stateless loopback request for each MCP message."""
+
+    def __init__(self, process, port, token):
+        super().__init__(process)
+        self.port = port
+        self.token = token
+
+    def post(self, message, *, authenticated=True, origin=False):
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=15)
+        headers = {"Accept": "application/json, text/event-stream",
+                   "Content-Type": "application/json", "MCP-Protocol-Version": VERSION}
+        if authenticated:
+            headers["Authorization"] = "Bearer " + self.token
+        if origin:
+            headers["Origin"] = "http://127.0.0.1"
+        try:
+            conn.request("POST", "/mcp", json.dumps({"jsonrpc": "2.0", **message}), headers)
+            response = conn.getresponse()
+            body = response.read()
+            require(self.token.encode() not in body, "HTTP response disclosed a token")
+            return response.status, body
+        finally:
+            conn.close()
+
+    async def initialize(self):
+        message = {"id": 0, "method": "tools/list", "params": {}}
+        for _ in range(80):
+            require(self.process.returncode is None, "HTTP browser exited before initialization")
+            try:
+                status, _ = await asyncio.to_thread(self.post, message, authenticated=False)
+            except ConnectionRefusedError:
+                await asyncio.sleep(0.1)
+                continue
+            require(status == 401, "HTTP accepted missing credentials")
+            break
+        else:
+            raise RuntimeError("HTTP listener did not start")
+        status, _ = await asyncio.to_thread(self.post, message, origin=True)
+        require(status == 403, "HTTP accepted a browser Origin")
+        await super().initialize()
+
+    async def send(self, **fields):
+        status, _ = await asyncio.to_thread(self.post, fields)
+        require(status == 202, "HTTP notification failed")
+
+    async def request(self, method, **params):
+        sequence = next(self.ids)
+        status, body = await asyncio.to_thread(
+            self.post, {"id": sequence, "method": method, "params": params})
+        require(status == 200, "HTTP request failed")
+        response = json.loads(body)
+        require(response.get("jsonrpc") == "2.0" and response.get("id") == sequence
+                and "result" in response and "error" not in response, "Invalid HTTP response")
+        return response["result"]
+
+
 @asynccontextmanager
-async def browser(executable, origin):
+async def browser(executable, origin, *, http=False):
+    args = ["--mcp"]
+    environment = os.environ.copy()
+    environment.pop("RUSTRIVA_MCP_TOKEN", None)
+    if http:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        token = secrets.token_urlsafe(48)
+        environment["RUSTRIVA_MCP_TOKEN"] = token
+        args = ["--mcp-http", str(port), "--exit-on-stdin-close"]
     process = await asyncio.create_subprocess_exec(
-        str(executable), "--hidden", "--mcp", "--allow-origin", origin,
+        str(executable), "--hidden", *args, "--allow-origin", origin, env=environment,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL, limit=2**20,
     )
     try:
-        client = Client(process)
+        client = HttpClient(process, port, token) if http else Client(process)
         await client.initialize()
         yield client
     finally:
@@ -240,8 +311,10 @@ async def exercise_page(client, origin):
     await client.page("Result", "Exact value received")
 
 
-async def smoke(executable, origin):
-    async with browser(executable, origin) as client:
+async def smoke(executable, origin, *, http=False):
+    Fixture.change_route.clear()
+    Fixture.returned.clear()
+    async with browser(executable, origin, http=http) as client:
         home, workspaces = await client.inventory("workspaces")
         original, tabs = await client.inventory("tabs")
         await client.call("new_tab")
@@ -282,7 +355,7 @@ async def smoke(executable, origin):
         require(active == original and remaining.keys() == tabs.keys(), "Tab closure failed")
 
     # A new MCP process must not restore the synthetic workspace.
-    async with browser(executable, origin) as client:
+    async with browser(executable, origin, http=http) as client:
         _, items = await client.inventory("workspaces")
         require(all(item["name"] != WORKSPACE for item in items.values()), "MCP state persisted")
 
@@ -307,6 +380,8 @@ def main():
             require(Fixture.duplicates == 2, "Unexpected navigation during restore")
             print("PASS: duplicate documents, delayed callback, ordered IDs and lazy restore")
             asyncio.run(asyncio.wait_for(smoke(executable, origin), 120))
+            asyncio.run(asyncio.wait_for(smoke(executable, origin, http=True), 120))
+            print("PASS: authenticated HTTP MCP, missing token, browser Origin and supervised EOF")
         finally:
             server.shutdown()
             thread.join(timeout=3)

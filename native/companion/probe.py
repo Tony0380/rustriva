@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+from contextlib import contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -156,11 +157,14 @@ class Fixture(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", "0"))
             if not 0 < size <= 2048:
                 raise ValueError()
-            self.server.reports.put_nowait(json.loads(self.rfile.read(size)))
+            self.record(json.loads(self.rfile.read(size)))
         except (ValueError, queue.Full, TimeoutError):
             self.send(400)
             return
         self.send(200)
+
+    def record(self, record):
+        self.server.reports.put_nowait(record)
 
 
 def consume(server, process):
@@ -180,14 +184,12 @@ def consume(server, process):
             break
 
 
-def trial(executable, root, index):
-    directory = root / f"trial-{index}"
+@contextmanager
+def fixture(directory, handler=Fixture, *, combined=False):
     extension = directory / "companion"
-    profile = directory / "profile"
     extension.mkdir(parents=True)
-    profile.mkdir()
     manifest = json.loads((HERE / "manifest.json").read_text(encoding="utf-8"))
-    with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
         server.run = secrets.token_hex(16)
         server.reports = queue.Queue(maxsize=3)
         server.extension = extension_origin(manifest)
@@ -195,28 +197,37 @@ def trial(executable, root, index):
         (extension / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         (extension / "worker.js").write_bytes((HERE / "worker.js").read_bytes())
         (extension / "config.js").write_text(
-            f"const origin = {json.dumps(origin)}, run = {json.dumps(server.run)};\n", encoding="utf-8")
+            f"const origin = {json.dumps(origin)}, run = {json.dumps(server.run)};\n"
+            f"const cefProbe = {json.dumps(combined)};\n", encoding="utf-8")
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
+        try:
+            yield server, origin, extension
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+
+
+def trial(executable, root, index):
+    directory = root / f"trial-{index}"
+    with fixture(directory) as (server, origin, extension):
+        profile = directory / "profile"
+        profile.mkdir()
         args = [executable, "--headless=new", "--no-first-run", "--no-default-browser-check",
                 "--disable-background-networking", "--disable-component-update", "--disable-sync",
                 "--disable-background-mode", f"--user-data-dir={profile}", f"--disk-cache-dir={directory / 'cache'}",
                 f"--disable-extensions-except={extension}", f"--load-extension={extension}",
                 origin + "/start/" + server.run]
-        try:
-            with subprocess.Popen(args, cwd=directory, stdin=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as process:
+        with subprocess.Popen(args, cwd=directory, stdin=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as process:
+            try:
+                proof = consume(server, process)
+            finally:
                 try:
-                    proof = consume(server, process)
-                finally:
-                    try:
-                        process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        process.terminate()
-                        process.wait(timeout=10)
-        finally:
-            server.shutdown()
-            thread.join(timeout=3)
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.terminate()
+                    process.wait(timeout=10)
     print(f"PASS trial {index}: {proof['before']} events before restart, {proof['after']} after", flush=True)
 
 

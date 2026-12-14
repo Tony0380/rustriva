@@ -58,3 +58,5 @@ jobs:
         run: ${{ matrix.binary }} --check-shell
       - name: Use the native engine through the embedded MCP server
         run: ${{ matrix.python }} -B tools/smoke-browser.py ${{ matrix.binary }}
+      - name: Check concurrent sessions and report navigation side effects
+        run: ${{ matrix.python }} -I -B -S tools/check-isolation.py ${{ matrix.binary }}

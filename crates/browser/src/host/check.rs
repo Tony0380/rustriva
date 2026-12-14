@@ -4,6 +4,34 @@ use super::{Host, Message, Profile, Read, Session};
 use rustriva_mcp::Action;
 use std::path::Path;
 
+pub(super) fn matches_toolbar_save(book: &crate::saved::Book) -> bool {
+    let [original, study] = book.layouts.as_slice() else {
+        return false;
+    };
+    let [pinned, grouped, active] = study.tabs.as_slice() else {
+        return false;
+    };
+    let [group] = study.groups.as_slice() else {
+        return false;
+    };
+    book.active == 1
+        && book.language == "it"
+        && book.compact
+        && *original == crate::saved::Book::default().layouts[0]
+        && study.name == "Synthetic"
+        && study.selected == 2
+        && study.tabs.iter().all(|t| t.address.is_none())
+        && pinned.pinned
+        && pinned.group.is_none()
+        && !grouped.pinned
+        && grouped.group == Some(group.id)
+        && !active.pinned
+        && active.group.is_none()
+        && group.name == "Research"
+        && group.color == "green"
+        && group.collapsed
+}
+
 pub(super) struct Probe {
     address: String,
     phase: Phase,

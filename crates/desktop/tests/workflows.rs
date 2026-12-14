@@ -3,7 +3,83 @@ use rustriva_desktop::{
     Key::{self, Character},
     Modifiers,
     Platform::{MacOS, Windows},
+    settings::Problem,
+    snapshot::TabSnapshot,
 };
+use std::num::NonZeroU128;
+
+#[test]
+fn keyboard_tab_actions_bind_to_the_exact_visible_snapshot() {
+    let [profile, layout, a, b, c] = [1, 2, 3, 4, 5].map(|n| NonZeroU128::new(n).unwrap());
+    let tabs = TabSnapshot {
+        profile,
+        workspace: None,
+        layout,
+        revision: 7,
+        visible: &[a, b, c],
+        selected: c,
+    };
+    for platform in [Windows, MacOS] {
+        let next = platform.shortcut(Key::Tab, CTRL).unwrap();
+        let previous = platform.shortcut(Key::Tab, shifted(CTRL)).unwrap();
+        assert_eq!(tabs.bind(next).unwrap().resolve(tabs), Ok((NextTab, a)));
+        assert_eq!(
+            tabs.bind(previous).unwrap().resolve(tabs),
+            Ok((PreviousTab, b))
+        );
+        let close = platform
+            .shortcut(Character('w'), platform.primary_modifier())
+            .unwrap();
+        for stale in [
+            TabSnapshot {
+                profile: layout,
+                ..tabs
+            },
+            TabSnapshot {
+                layout: profile,
+                ..tabs
+            },
+            TabSnapshot {
+                workspace: Some(profile),
+                ..tabs
+            },
+            TabSnapshot {
+                revision: 8,
+                ..tabs
+            },
+            TabSnapshot {
+                selected: b,
+                ..tabs
+            },
+            TabSnapshot {
+                visible: &[a, c],
+                ..tabs
+            },
+        ] {
+            assert_eq!(
+                tabs.bind(close).unwrap().resolve(stale),
+                Err(Problem::Stale)
+            );
+        }
+    }
+    assert!(
+        TabSnapshot {
+            visible: &[a, a, c],
+            ..tabs
+        }
+        .bind(CloseTab)
+        .is_err()
+    );
+    assert!(
+        TabSnapshot {
+            visible: &[],
+            ..tabs
+        }
+        .bind(NextTab)
+        .is_err()
+    );
+    assert!(tabs.bind(RequestWorkspaceDeletion).is_err());
+}
 
 const CTRL: Modifiers = Modifiers::CONTROL;
 const CMD: Modifiers = Modifiers::COMMAND;

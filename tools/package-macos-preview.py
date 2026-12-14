@@ -51,7 +51,8 @@ def bundle(work):
         "CFBundleName": "Rustriva",
         "CFBundleDisplayName": "Rustriva",
         "CFBundleExecutable": "Rustriva",
-        "CFBundleIdentifier": "io.github.tony0380.rustriva.preview",
+        "CFBundleIdentifier": "io.github.tony0380.rustriva.preview02",
+        "LSMinimumSystemVersion": "14.0",
         "CFBundlePackageType": "APPL",
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleShortVersionString": version,
@@ -72,8 +73,8 @@ def bundle(work):
 def main():
     if sys.platform != "darwin" or platform.machine() != "arm64":
         sys.exit("Run this preview build on Apple silicon.")
-    if PACKAGE.exists():
-        sys.exit("The output ZIP already exists.")
+    if PACKAGE.exists() or (PACKAGE.parent / "macos-arm64.json").exists():
+        sys.exit("A preview or measurement file already exists.")
     run("cargo", "build", "--release", "--locked", "-p", "rustriva", timeout=900)
     PACKAGE.parent.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=PACKAGE.parent) as temp:
@@ -87,7 +88,10 @@ def main():
             sys.exit("Unexpected executable architecture.")
         run("codesign", "--verify", "--strict", "--deep", "--arch", "arm64", app)
         run(binary, "--check-shell", timeout=65)
-        run(sys.executable, "-I", "-B", "-S", "tools/smoke-browser.py", binary, timeout=200)
+        run(sys.executable, "-I", "-B", "-S", "tools/smoke-browser.py", binary, timeout=320)
+        run(sys.executable, "-I", "-B", "-S", "tools/check-isolation.py", binary)
+        run(sys.executable, "-I", "-B", "-S", "-W", "error", "bench/workloads.py",
+            binary, "--runs", "3", "--output", PACKAGE.parent / "macos-arm64.json", timeout=360)
         print(f"SHA256 {hashlib.sha256(archive.read_bytes()).hexdigest()} {archive.name}")
         archive.rename(PACKAGE)
 

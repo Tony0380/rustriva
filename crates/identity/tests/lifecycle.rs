@@ -1,3 +1,4 @@
+use rustriva_identity::synthetic::ownership::{Action::*, Decision::*, Item::*, Origin::*};
 use rustriva_identity::synthetic::{
     Attempt, Cleanup, Commit, Link, LinkController, LinkState, Outcome, Rejected, Request,
     SubjectRef,
@@ -363,4 +364,99 @@ fn website_link_sso_and_replication_have_separate_evidence_gates() {
         Gate::ManagedDeviceAndTenantTest
     );
     assert_eq!(Capability::RustrivaSync.gate(), Gate::OwnerDecision);
+}
+
+#[test]
+fn local_edits_survive_revocation_without_authority_over_the_originals() {
+    for audience in [MSA, WORK] {
+        let mut p = LinkController::new(1);
+        let check_owners = |p: &LinkController<u8>| {
+            for item in [Workspace, ImportedOccurrence] {
+                assert_eq!(p.decide(Regular(1), item, Change), LocalProfileOnly);
+                assert_eq!(
+                    p.decide(Regular(1), item, ReplicateToRustriva),
+                    Blocked(Gate::OwnerDecision)
+                );
+            }
+            assert_eq!(p.decide(Regular(1), EdgeFavorite, Change), EdgeOnly);
+            assert_eq!(
+                p.decide(Regular(1), WebsiteSession(audience), Change),
+                WebsiteOnly(Gate::EngineSessionTest)
+            );
+            for item in [EdgeFavorite, WebsiteSession(audience)] {
+                assert_eq!(
+                    p.decide(Regular(1), item, ReplicateToRustriva),
+                    OutsideReplicationScope
+                );
+            }
+        };
+        check_owners(&p);
+        assert_eq!(p.state(), LinkState::Unlinked);
+        let attempt = p.begin(Request::Link(audience)).unwrap();
+        let verified = Outcome::Verified(audience, SubjectRef(7));
+        commit(&mut p, attempt, verified);
+        let link = linked(&p);
+        check_owners(&p);
+        let check_edge = |p: &LinkController<u8>, expected| {
+            for item in [Workspace, ImportedOccurrence, EdgeFavorite] {
+                assert_eq!(p.decide(Regular(1), item, ReplicateToEdge(link)), expected);
+            }
+            assert_eq!(
+                p.decide(Regular(1), WebsiteSession(audience), ReplicateToEdge(link)),
+                OutsideReplicationScope
+            );
+        };
+        check_edge(&p, Blocked(Gate::MissingReadWriteContract));
+        let refresh = p.begin(Request::Refresh).unwrap();
+        p.complete(refresh, Outcome::Revoked).unwrap();
+        check_edge(&p, NeedsReauth);
+        check_owners(&p);
+
+        let retry = p.begin(Request::Link(audience)).unwrap();
+        commit(&mut p, retry, verified);
+        check_edge(&p, LinkUnavailable);
+        let current = linked(&p);
+        assert_eq!(
+            p.decide(Regular(1), EdgeFavorite, ReplicateToEdge(current)),
+            Blocked(Gate::MissingReadWriteContract)
+        );
+        p.unlink(current).unwrap();
+        check_owners(&p);
+        assert_eq!(
+            p.decide(Regular(1), EdgeFavorite, ReplicateToEdge(current)),
+            LinkUnavailable
+        );
+    }
+}
+
+#[test]
+fn private_and_stale_origins_are_rejected_before_item_or_link_checks() {
+    for audience in [MSA, WORK] {
+        let mut p = LinkController::new(1);
+        let mut q = LinkController::new(2);
+        for controller in [&mut p, &mut q] {
+            let attempt = controller.begin(Request::Link(audience)).unwrap();
+            commit(
+                controller,
+                attempt,
+                Outcome::Verified(audience, SubjectRef(7)),
+            );
+        }
+        for item in [
+            Workspace,
+            ImportedOccurrence,
+            WebsiteSession(audience),
+            EdgeFavorite,
+        ] {
+            for action in [Change, ReplicateToEdge(linked(&p)), ReplicateToRustriva] {
+                assert_eq!(p.decide(Private, item, action), PrivateSession);
+                assert_eq!(q.decide(Regular(1), item, action), StaleProfile);
+            }
+        }
+        assert_eq!(
+            q.decide(Regular(2), Workspace, ReplicateToEdge(linked(&p))),
+            LinkUnavailable
+        );
+        assert_eq!(q.decide(Regular(2), Workspace, Change), LocalProfileOnly);
+    }
 }

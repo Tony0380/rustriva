@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -92,6 +93,8 @@ def main():
         for _ in range(3):
             capture.trial(executable, VERSION)
             roundtrip.trial(executable, VERSION)
+        compare = runpy.run_path(str(HERE.parent / "compare-local-pages.py"))["compare_hosted"]
+        compare(Path("target/release/rustriva").resolve(), app, executable)
     print("PASS three captures, three local round trips and package cleanup")
 
 

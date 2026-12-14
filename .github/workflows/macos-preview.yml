@@ -1,4 +1,4 @@
-name: macOS developer preview
+name: Desktop developer previews
 
 on: workflow_dispatch
 
@@ -7,22 +7,47 @@ permissions:
 
 jobs:
   preview:
+    name: Package ${{ matrix.platform }}
     if: github.event.repository.private && github.ref == 'refs/heads/main'
-    runs-on: macos-15
-    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            platform: macos-arm64
+            python: python3
+            script: tools/package-macos-preview.py
+            archive: Rustriva-macOS-arm64.zip
+            previous: target/baseline/target/release/rustriva
+          - os: windows-2025
+            platform: windows-x64
+            python: python
+            script: tools/package-windows-preview.py
+            archive: Rustriva-Windows-x64.zip
+            previous: target/baseline/target/release/rustriva.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     env:
       RUSTUP_TOOLCHAIN: '1.100.1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
-      - name: Build, unpack and test the Apple silicon application
-        run: python3 -I -B -S tools/package-macos-preview.py
+      - run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal --no-self-update
+      - name: Build, unpack and test the application
+        run: ${{ matrix.python }} -I -B -S ${{ matrix.script }}
       - name: Save the tested ZIP in this private run
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: target/Rustriva-macOS-arm64.zip
+          path: target/${{ matrix.archive }}
           archive: false
           if-no-files-found: error
+          retention-days: 14
+      - name: Preserve sanitized workload results including incomplete runs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workloads-${{ matrix.platform }}
+          path: target/${{ matrix.platform }}*.json
+          if-no-files-found: warn
           retention-days: 14

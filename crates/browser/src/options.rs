@@ -13,6 +13,7 @@ pub struct Options {
     pub check: Option<Check>,
     pub transport: Option<Transport>,
     pub hidden: bool,
+    pub exit_on_stdin_close: bool,
     pub access: Access,
 }
 
@@ -68,12 +69,14 @@ impl Options {
                 check: Some(check),
                 transport: None,
                 hidden: true,
+                exit_on_stdin_close: false,
                 access: Access::Agent(sites),
             });
         }
         let mut args = args.into_iter();
         let mut transport = None;
         let mut hidden = false;
+        let mut exit_on_stdin_close = false;
         let mut sites = BTreeSet::new();
         while let Some(flag) = args.next() {
             match flag.as_str() {
@@ -97,8 +100,12 @@ impl Options {
                     sites.insert(site);
                 }
                 "--hidden" => hidden = true,
+                "--exit-on-stdin-close" if !exit_on_stdin_close => exit_on_stdin_close = true,
                 _ => return Err("Unknown or conflicting option. See --help.".into()),
             }
+        }
+        if exit_on_stdin_close && !(hidden && matches!(transport, Some(Transport::Http { .. }))) {
+            return Err("Stdin shutdown requires --hidden and --mcp-http.".into());
         }
         let access = if transport.is_some() {
             Access::Agent(sites)
@@ -111,6 +118,7 @@ impl Options {
             check: None,
             transport,
             hidden,
+            exit_on_stdin_close,
             access,
         })
     }
@@ -145,6 +153,27 @@ mod tests {
             "--mcp --allow-origin *",
         ] {
             assert!(parse(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn stdin_shutdown_is_opt_in_for_supervised_http_only() {
+        assert!(
+            parse("--hidden --mcp-http 4000 --exit-on-stdin-close")
+                .unwrap()
+                .exit_on_stdin_close
+        );
+        assert!(
+            !parse("--hidden --mcp-http 4000")
+                .unwrap()
+                .exit_on_stdin_close
+        );
+        for invalid in [
+            "--exit-on-stdin-close",
+            "--mcp --hidden --exit-on-stdin-close",
+            "--mcp-http 4000 --exit-on-stdin-close",
+        ] {
+            assert!(parse(invalid).is_err());
         }
     }
 

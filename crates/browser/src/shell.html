@@ -8,6 +8,7 @@
 <style>/*SHELL_STYLE*/</style>
 </head>
 <body>
+<template id="pencil"><svg viewBox="0 0 24 24"><path d="m4 16 12-12 4 4L8 20l-5 1ZM13 7l4 4"/></svg></template>
 <header>
   <div class="strip">
     <div class="picker">
@@ -16,25 +17,50 @@
       <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
       <select id="workspaces" aria-label="Workspaces"></select>
     </div>
-    <div id="tabs"></div>
+    <button id="scroll-left" hidden><svg viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
+    <div id="tabs" role="group"></div>
+    <button id="scroll-right" hidden><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
     <button id="add" type="button" aria-label="New tab"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
     <span id="agent" hidden>MCP</span>
   </div>
   <div class="toolbar">
-    <button id="back" disabled aria-label="Back"><svg viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></svg></button>
-    <button id="forward" disabled aria-label="Forward"><svg viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
-    <button id="reload" disabled aria-label="Reload"><svg viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-1 6M20 4v6h-6"/></svg></button>
-    <form id="location" autocomplete="off">
-      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>
-      <input id="url" maxlength="4096" spellcheck="false" aria-label="Address" placeholder="Enter a web address">
-      <button id="go" aria-label="Go"><svg viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+    <div id="navigation" class="row">
+      <button id="back" disabled aria-label="Back"><svg viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></svg></button>
+      <button id="forward" disabled aria-label="Forward"><svg viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+      <button id="reload" disabled aria-label="Reload"><svg viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-1 6M20 4v6h-6"/></svg></button>
+      <form id="location" autocomplete="off">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>
+        <input id="url" maxlength="4096" spellcheck="false" aria-label="Address" placeholder="Enter a web address">
+        <button id="go" aria-label="Go"><svg viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+      </form>
+      <button id="save" aria-label="Save layout"><svg viewBox="0 0 24 24"><path d="M5 4h11l4 4v12H4V4h1Zm3 0v6h8V4M8 20v-6h8v6"/></svg></button>
+      <button id="language">EN</button>
+      <button id="options" aria-controls="settings" aria-expanded="false"><svg viewBox="0 0 24 24"><path stroke-width="3.5" d="M4 12h.1m7.9 0h.1m7.9 0h.1"/></svg></button>
+    </div>
+    <div id="settings" class="row tools" role="group" hidden>
+      <button id="compact" role="switch"></button>
+      <button id="preview"><svg viewBox="0 0 24 24"><path d="M14 3H5v18h14V8l-5-5v5h5M9 13h6m-6 4h4"/></svg><span></span></button>
+    </div>
+    <div id="tab-actions" class="row tools" role="group" hidden>
+      <span id="target"></span>
+      <button id="move-left"><svg viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></svg></button>
+      <button id="move-right"><svg viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+      <button id="pin"><svg viewBox="0 0 24 24"><path d="M8 3h8v2l-1 1v5l3 3v1H6v-1l3-3V6L8 5Zm4 12v6"/></svg><span></span></button>
+      <button id="new-group"></button>
+      <button id="ungroup"></button>
+      <select id="assign"></select>
+    </div>
+    <form id="creator" hidden autocomplete="off" novalidate>
+      <label for="name" id="name-label"></label>
+      <input id="name" maxlength="80" required aria-label="Workspace name">
+      <div id="colors" role="radiogroup" hidden></div>
+      <button id="create"></button>
     </form>
-    <form id="creator" hidden autocomplete="off">
-      <input id="name" maxlength="40" required aria-label="Workspace name">
-      <button id="create"></button><button type="button" id="cancel" aria-label="Cancel">×</button>
-    </form>
-    <button id="save" aria-label="Save layout"><svg viewBox="0 0 24 24"><path d="M5 4h11l4 4v12H4V4h1Zm3 0v6h8V4M8 20v-6h8v6"/></svg></button>
-    <button id="language">EN</button>
+    <div id="delete-workspace" class="row tools" role="group" hidden>
+      <span id="warning"><bdi id="delete-name"></bdi><span id="delete-help"></span></span>
+      <button id="confirm"></button>
+    </div>
+    <button id="cancel" hidden aria-label="Cancel">×</button>
     <output id="message" aria-live="polite" hidden></output>
   </div>
 </header>

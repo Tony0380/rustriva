@@ -1,9 +1,10 @@
-"""Reproduce the ENG-01 package checks and ENG-02 native lifecycle control."""
+"""Run CEF package, direct lifecycle and optional combined companion controls."""
 
 import argparse
 from collections import Counter
 from dataclasses import dataclass
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from urllib.parse import quote
 from urllib.request import urlopen
@@ -298,15 +300,117 @@ def run(exe, root, *, require_same_window=False):
           f"independent form state verified. Window topology: {topology}. Helpers {dict(helpers)}")
 
 
+class Bridge:
+    """Keep ordered, bounded IDs inside one trial. Never forward a page or URL."""
+
+    def __init__(self, verifier):
+        self.verifier = verifier
+        self.history = b""
+        self.count = 0
+        self.lock = threading.Lock()
+
+    def observe(self, record):
+        require(type(record) is dict and set(record) == {"status", "phase", "proof"},
+                "invalid observation")
+        with self.lock:
+            if record["status"] != "inventory":
+                if record["status"] == "waiting":
+                    require(self.count == 6, "incomplete transfer")
+                if record["status"] == "pass":
+                    require(self.count == 8, "incomplete recovery")
+                return False
+            phases = ("duplicate", "duplicate", "gap", "gap", "group", "transfer", "restart", "close")
+            require(self.count < len(phases) and record["phase"] == phases[self.count],
+                    "unexpected inventory phase")
+            proof = record["proof"]
+            require(type(proof) is dict and set(proof) == {"rows"}, "invalid inventory")
+            rows = proof["rows"]
+            require(type(rows) is list and 1 <= len(rows) <= 3 and all(
+                type(row) is list and len(row) == 5 and all(
+                    type(v) is int and -1 <= v <= 2147483647 for v in row) for row in rows
+            ), "invalid inventory rows")
+            line = " ".join(str(v) for row in rows for v in row) + "\n"
+            prefix = self.history + line.encode("ascii")
+            result = subprocess.run([self.verifier], input=prefix, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, timeout=5)
+            require(result.returncode == 0 and result.stdout.strip() == str(self.count + 1).encode(),
+                    "Rust rejected tab identity or placement")
+            self.count += 1
+            self.history = prefix
+            return True
+
+
+def check_combined(status, receipt, helpers):
+    require(status == 0, f"combined control exited with code {status}")
+    require(all(helpers[role] > 0 for role in ("renderer", "gpu-process", "utility")),
+            "incomplete combined helper sample")
+    events = (receipt or b"").split(b"\n")
+    # Renderer context callbacks can arrive on either side of the load callback.
+    # Distinguish those from the browser's ordered lifecycle.
+    require(events.count(b"restricted") == 4, "incomplete renderer observations")
+    require([e for e in events if e not in (b"restricted", b"closed")] == [
+        VERSION.encode(), b"created", b"entry", b"created", b"entry", b"positioned",
+        b"page", b"installed", b"armed", b"veto A", b"retained A", b"created",
+        b"page", b"same root", b"created", b"page", b"distinct roots",
+    ] and events.count(b"closed") == 4, "unexpected combined CEF lifecycle")
+
+
+def combined_trials(exe, root, trials=3):
+    here = Path(__file__).resolve().parent
+    spec = importlib.util.spec_from_file_location("companion", here.parent / "companion/probe.py")
+    companion = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(companion)
+    require(companion.VERSION == CHROMIUM, "companion and CEF Chromium pins differ")
+    verifier = root / ("bridge.exe" if sys.platform == "win32" else "bridge")
+    command(["rustc", "--edition=2021", "-Dwarnings", here / "bridge.rs", "-o", verifier],
+            "build inventory verifier")
+
+    class CombinedFixture(companion.Fixture):
+        def record(self, record):
+            if not self.server.bridge.observe(record):
+                super().record(record)
+
+    for index in range(1, trials + 1):
+        directory = root / f"combined-{index}"
+        with companion.fixture(directory, CombinedFixture, combined=True) as (server, _, _):
+            server.bridge = Bridge(verifier)
+            env = dict(os.environ, RUSTRIVA_CONTROL_ROOT=str(directory),
+                       RUSTRIVA_CONTROL_RUN=server.run, RUSTRIVA_CONTROL_PORT=str(server.server_port))
+            with subprocess.Popen([exe], cwd=directory, env=env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
+                try:
+                    time.sleep(1)
+                    helpers = sample_helpers(child.pid)
+                    try:
+                        proof = companion.consume(server, child)
+                    except companion.Failed as error:
+                        raise ValueError(f"combined trial {index}: {error}") from None
+                    finally:
+                        (directory / "finished").touch(exist_ok=False)
+                        status = child.wait(timeout=25)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+            check_combined(status, (directory / "passed").read_bytes() if status == 0 else None,
+                           helpers)
+            print(f"Combined trial {index}: same native root, veto, transfer, gap, restart, "
+                  f"{server.bridge.count} Rust inventories, {proof['before']} + {proof['after']} events, "
+                  f"helpers {dict(helpers)}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("index", "mac-sdk", "macos", "windows"))
     parser.add_argument("--archives", type=Path, help="Reuse local CEF archives by exact name")
     parser.add_argument("--cmake", default="cmake.exe")
     parser.add_argument("--signtool", default="signtool.exe")
+    parser.add_argument("--combined", action="store_true",
+                        help="Also test native CEF with the first-party MV3 companion")
     parser.add_argument("--require-same-window", action="store_true",
                         help="Fail if the native duplicate uses another top-level window")
     args = parser.parse_args()
+    require(not args.combined or args.action in ("windows", "macos") and shutil.which("rustc"),
+            "combined trials require a native OS and rustc")
     require(not args.require_same_window or args.action in ("windows", "macos"),
             "same-window checks require a native trial")
     if args.action == "macos":
@@ -337,6 +441,8 @@ def main():
             exe = build(root, args.cmake, args.signtool)
         for trial in range(3):
             run(exe, root / f"trial-{trial}", require_same_window=args.require_same_window)
+        if args.combined:
+            combined_trials(exe, root)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ const MOVE: &[u8] = b"move A before B";
 pub(super) enum Cut {
     BeforeCommit = 71,
     AfterCommit = 72,
+    AfterBackup = 74,
 }
 
 fn child(directory: &Path, mode: &str, expected: i32) {

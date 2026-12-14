@@ -3,10 +3,12 @@ mod check;
 
 use crate::{
     engine::{Controller, Read},
+    import,
     options::{Access, Check, Options, address, origin},
     page,
     saved::{Book, Profile},
     session::Session,
+    workspace::Edit,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rustriva_desktop::Command;
@@ -41,6 +43,7 @@ enum Message {
     Changed(u32),
     Title(Read, String),
     Document(Read, Option<String>, Value, Reply, Instant),
+    PreviewReady(import::Outcome),
     Quit(Result<(), String>),
 }
 
@@ -56,9 +59,24 @@ struct Host {
     controller: Controller,
     visible: Option<u32>,
     disposable: bool,
+    preview_pending: bool,
 }
 
 fn regular_directory() -> Result<PathBuf, String> {
+    #[cfg(target_os = "macos")]
+    {
+        // Earlier WebKit versions silently use the application's default store.
+        let version = std::process::Command::new("/usr/bin/sw_vers")
+            .arg("-productVersion")
+            .output()
+            .ok()
+            .filter(|result| result.status.success())
+            .and_then(|result| String::from_utf8(result.stdout).ok())
+            .and_then(|v| v.trim().split('.').next()?.parse::<u32>().ok());
+        if !matches!(version, Some(14..)) {
+            return Err("The isolated preview profile requires macOS 14 or later.".into());
+        }
+    }
     #[cfg(windows)]
     let path = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     #[cfg(target_os = "macos")]
@@ -67,10 +85,18 @@ fn regular_directory() -> Result<PathBuf, String> {
     let root = path
         .filter(|p| p.is_absolute())
         .ok_or("Missing application data directory.")?;
-    Ok(root.join("Rustriva").join("Development"))
+    Ok(root.join("Rustriva").join("Preview-0.2"))
 }
 
 fn configure(builder: WebViewBuilder<'_>) -> WebViewBuilder<'_> {
+    #[cfg(target_os = "macos")]
+    let builder = {
+        use wry::WebViewBuilderExtDarwin;
+        // This identifier belongs to the single 0.2 preview profile. Incognito
+        // views always use WKWebsiteDataStore's nonpersistent store instead.
+        builder
+            .with_data_store_identifier(0x19057dc1_2242_47b5_a4b2_9c5551b4c405_u128.to_be_bytes())
+    };
     #[cfg(windows)]
     let builder = {
         use wry::WebViewBuilderExtWindows;
@@ -131,14 +157,7 @@ pub fn run(options: Options) -> Result<(), String> {
     let result = desktop(options, &dir).and_then(|()| {
         if matches!(check, Some(Check::Toolbar)) {
             let (_, book) = Profile::open(&dir)?;
-            if book.active != 1
-                || book.layouts.len() != 2
-                || book.layouts[1].name != "Synthetic"
-                || book.layouts[1].tabs.len() != 2
-                || book.layouts[1].tabs.iter().any(|tab| tab.address.is_some())
-                || book.layouts[1].selected != 1
-                || book.language != "it"
-            {
+            if !check::matches_toolbar_save(&book) {
                 return Err("Workspace readback failed.".into());
             }
             println!("PASS: native toolbar, workspace, tabs, Italian labels and SQLite reopen");
@@ -215,7 +234,17 @@ fn desktop(options: Options, dir: &std::path::Path) -> Result<(), String> {
         controller: Controller::default(),
         visible: None,
         disposable: agent || check,
+        preview_pending: false,
     };
+    if options.exit_on_stdin_close {
+        let stop = events.create_proxy();
+        std::thread::spawn(move || {
+            let result = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())
+                .map(|_| ())
+                .map_err(|_| "The supervisor pipe failed.".into());
+            let _ = stop.send_event(Message::Quit(result));
+        });
+    }
     if let Some(transport) = options.transport {
         let proxy = events.create_proxy();
         let stop = events.create_proxy();
@@ -345,6 +374,7 @@ impl Host {
         .map(|c| c.accessible_name(locale));
         let state = json!({"space":self.session.space().id,"spaces":self.workspaces()["workspaces"],
    "tabs":self.session.space().tabs,"active":id,"live":view.is_some(),
+   "groups":self.session.space().groups,"compact":self.session.compact,
    "back":view.is_some_and(|v|v.can_go_back().unwrap_or(false)),
    "forward":view.is_some_and(|v|v.can_go_forward().unwrap_or(false)),
    "agent":self.profile.is_none(),"language":locale,"labels":messages});
@@ -415,6 +445,10 @@ impl Host {
         if let Some(view) = self.views.get(&id) {
             view.load_url(&url).map_err(|_| FAILED)?;
         } else {
+            // More placeholders can be restored without allocating more renderers.
+            if self.views.len() >= 48 {
+                return Err("Close a loaded tab before opening another page.".into());
+            }
             let load = self.proxy.clone();
             let title = self.proxy.clone();
             let access = self.access.clone();
@@ -553,8 +587,32 @@ impl Host {
                 self.notice("saved");
             }
             _ => {
-                let action = serde_json::from_str::<Action>(raw).map_err(|_| FAILED)?;
-                self.action(action)?;
+                if let Ok(edit) = serde_json::from_str::<Edit>(raw) {
+                    let retired = edit.apply(&mut self.session)?;
+                    self.controller.invalidate();
+                    for id in retired {
+                        self.views.remove(&id);
+                    }
+                    self.render();
+                } else if import::requested(raw) {
+                    if self.disposable || self.preview_pending {
+                        return Err(FAILED.into());
+                    }
+                    if let Some(paths) = import::choose(&self.window, &self.session.language) {
+                        let proxy = self.proxy.clone();
+                        std::thread::Builder::new()
+                            .name("import-preview".into())
+                            .spawn(move || {
+                                let result = import::read(&paths);
+                                let _ = proxy.send_event(Message::PreviewReady(result));
+                            })
+                            .map_err(|_| FAILED)?;
+                        self.preview_pending = true;
+                    }
+                } else {
+                    let action = serde_json::from_str::<Action>(raw).map_err(|_| FAILED)?;
+                    self.action(action)?;
+                }
             }
         }
         Ok(())
@@ -562,6 +620,10 @@ impl Host {
 
     fn handle(&mut self, event: Message) {
         match event {
+            Message::PreviewReady(result) => {
+                self.preview_pending = false;
+                import::show(&self.window, &self.session.language, result);
+            }
             Message::Shell(raw) => {
                 if self.shell(&raw).is_err() {
                     self.notice(if raw == "save" { "saveError" } else { "error" });

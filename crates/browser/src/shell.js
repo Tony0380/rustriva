@@ -7,13 +7,14 @@ const address = byId("url");
 const start = byId("address");
 const workspace = byId("workspaces");
 const creator = byId("creator");
-const workspaceName = byId("name");
+const itemName = byId("name");
+const colors = byId("colors");
 const bar = byId("tabs");
 const macOS = navigator.platform.startsWith("Mac");
 let state;
 let labels;
 let clearMessage;
-let creatorTrigger;
+let panel;
 
 function label(node, text) {
     node.title = text;
@@ -31,31 +32,87 @@ function button(text, onClick, className = "") {
     return node;
 }
 
-function editWorkspace(trigger) {
-    creatorTrigger = trigger.id;
-    byId("location").hidden = true;
-    creator.hidden = false;
-    workspaceName.focus();
+// Contextual tools replace the navigation row, including when a page owns the rest of the window.
+function hidePanel(restore = false) {
+    if (!panel) return;
+    const { row, origin } = panel;
+    panel = undefined;
+    row.hidden = true;
+    byId("navigation").hidden = byId("location").hidden = false;
+    byId("cancel").hidden = true;
+    byId("cancel").textContent = "×";
+    byId("cancel").removeAttribute("aria-describedby");
+    byId("options").setAttribute("aria-expanded", "false");
+    bar.querySelector(".target")?.classList.remove("target");
+    bar.querySelector(".actions")?.setAttribute("aria-expanded", "false");
+    itemName.value = "";
+    clearNameError();
+    if (restore) (byId(origin) || bar.querySelector(".active .choose")).focus();
+}
+
+function showPanel(row, origin, id) {
+    hidePanel();
+    panel = { row, origin, id };
+    byId("message").hidden = true;
+    byId("navigation").hidden = byId("location").hidden = true;
+    row.hidden = byId("cancel").hidden = false;
+}
+
+function editName(origin, command, id, value = "", color) {
+    showPanel(creator, origin, id);
+    panel.command = command;
+    const group = command === "group_tab" || command === "edit_group";
+    const action = {
+        create_workspace: state.labels[6], rename_workspace: labels.rename,
+        group_tab: labels.newGroup, edit_group: labels.editGroup,
+    }[command];
+    creator.setAttribute("aria-label", action);
+    byId("name-label").textContent = action;
+    itemName.value = value;
+    label(itemName, group ? labels.groupName : labels.name);
+    itemName.placeholder = itemName.title;
+    byId("create").textContent = value ? labels.apply : labels.create;
+    colors.hidden = !group;
+    if (group) {
+        colors.replaceChildren();
+        colors.setAttribute("aria-label", labels.color);
+        for (const key of ["blue", "red", "green", "yellow", "purple", "orange", "grey"]) {
+            const radio = document.createElement("input");
+            radio.type = "radio";
+            radio.name = "color";
+            radio.value = radio.dataset.color = key;
+            radio.checked = key === (color || "blue");
+            label(radio, labels[key]);
+            colors.append(radio);
+        }
+    }
+    itemName.focus();
+    itemName.select();
 }
 
 function clearNameError() {
-    workspaceName.removeAttribute("aria-invalid");
+    itemName.removeAttribute("aria-invalid");
     const message = byId("message");
-    if (message.dataset.code === "missingName") message.hidden = true;
+    if (["missingName", "missingGroup", "invalidName"].includes(message.dataset.code)) message.hidden = true;
 }
 
-function hideCreator() {
-    creator.hidden = true;
-    byId("location").hidden = false;
-    workspaceName.value = "";
-    clearNameError();
-}
-
-function cancelWorkspace() {
-    hideCreator();
-    // The start-page button can be rebuilt after a locale switch.
-    (state.live ? workspace : byId(creatorTrigger)).focus();
-}
+itemName.oninput = clearNameError;
+creator.onsubmit = event => {
+    event.preventDefault();
+    const name = itemName.value.trim();
+    if (!name || [...name].length > 40 || /\p{Cc}/u.test(name)) {
+        itemName.setAttribute("aria-invalid", "true");
+        itemName.focus();
+        window.notice(name ? "invalidName" : colors.hidden ? "missingName" : "missingGroup");
+        return;
+    }
+    const { id, command } = panel;
+    const args = { id, name };
+    if (!colors.hidden) args.color = colors.querySelector(":checked").value;
+    hidePanel(true);
+    send(command, args);
+};
+byId("cancel").onclick = () => hidePanel(true);
 
 function workspaceList() {
     workspace.replaceChildren();
@@ -66,49 +123,284 @@ function workspaceList() {
         workspace.add(new Option(w.name, String(w.id), false, current));
         const pick = button(w.name, () => send("select_workspace", { id: w.id }), current ? "current" : "");
         pick.setAttribute("aria-pressed", String(current));
+        pick.title = w.name;
         byId("spaces").append(pick);
     }
+    const actions = document.createElement("optgroup");
+    actions.label = byId("space-name").textContent;
     const add = "+ " + state.labels[6];
-    workspace.add(new Option(add, "new"));
-    const create = button(add, event => editWorkspace(event.currentTarget));
+    const remove = new Option(labels.remove, "delete");
+    remove.disabled = state.spaces.length === 1;
+    actions.append(new Option(add, "new"), new Option(labels.rename, "rename"), remove);
+    workspace.append(actions);
+    const create = button(add, () => editName("new-workspace", "create_workspace"));
     create.id = "new-workspace";
     byId("spaces").append(create);
 }
 
+workspace.onchange = () => {
+    const action = workspace.value;
+    workspace.value = String(state.space);
+    const name = byId("space-name").textContent;
+    hidePanel();
+    if (action === "new") editName(workspace.id, "create_workspace");
+    else if (action === "rename") editName(workspace.id, "rename_workspace", state.space, name);
+    else if (action === "delete") {
+        if (state.spaces.length < 2) return;
+        showPanel(byId("delete-workspace"), workspace.id, state.space);
+        byId("delete-name").title = byId("delete-name").textContent = name;
+        byId("delete-help").textContent = labels.warning;
+        panel.row.setAttribute("aria-labelledby", "delete-name delete-help");
+        byId("cancel").setAttribute("aria-describedby", "delete-name delete-help");
+        byId("cancel").textContent = labels.cancel;
+        byId("cancel").focus();
+    } else send("select_workspace", { id: Number(action) });
+};
+byId("confirm").onclick = () => {
+    const id = panel.id;
+    hidePanel(true);
+    if (id === state.space && state.spaces.length > 1) send("delete_workspace", { id });
+};
+
+byId("options").onclick = () => {
+    showPanel(byId("settings"), "options");
+    byId("options").setAttribute("aria-expanded", "true");
+    byId("compact").focus();
+};
+byId("compact").onclick = () => send("compact", { enabled: !state.compact });
+byId("preview").onclick = () => {
+    hidePanel(true);
+    if (!state.agent) send("preview_import", {});
+};
+
+function tabTitle(tab) {
+    return tab.title || (tab.address && new URL(tab.address).hostname) || labels.blank;
+}
+
+// The destination is the final index. A one-tab group can travel with its tab.
+function canMove(from, to) {
+    const tab = state.tabs[from];
+    const target = state.tabs[to];
+    if (!target || target.pinned !== tab.pinned) return false;
+    if (tab.group === target.group) return true;
+    if (tab.group != null && state.tabs.some(t => t.id !== tab.id && t.group === tab.group)) return false;
+    return target.group == null || state.tabs[to + Math.sign(to - from)]?.group !== target.group;
+}
+
+function moveIndex(index, direction) {
+    const tab = state.tabs[index];
+    let to = index + direction;
+    const next = state.tabs[to];
+    if (next?.group != null && tab.group !== next.group) {
+        while (state.tabs[to + direction]?.group === next.group) to += direction;
+    }
+    if (canMove(index, to)) return to;
+}
+
+function tabAction(command, args) {
+    const id = panel.id;
+    hidePanel(true);
+    send(command, { id, ...args });
+}
+
+function tabActions(tab, origin) {
+    if (panel?.row === byId("tab-actions") && panel.id === tab.id) return hidePanel(true);
+    showPanel(byId("tab-actions"), origin, tab.id);
+    // The host can replace a snapshot without rebuilding an unchanged strip.
+    const index = state.tabs.findIndex(t => t.id === tab.id);
+    const target = byId("target");
+    target.textContent = labels.position(index + 1, state.tabs.length) + " · " + tabTitle(tab);
+    target.title = target.textContent;
+    panel.row.setAttribute("aria-label", labels.tabActions + " · " + target.textContent);
+    byId("tab-" + tab.id).closest(".tab").classList.add("target");
+    if (tab.id === state.active) bar.querySelector(".actions").setAttribute("aria-expanded", "true");
+    for (const direction of [-1, 1]) {
+        const move = byId(direction < 0 ? "move-left" : "move-right");
+        const to = moveIndex(index, direction);
+        move.disabled = to === undefined;
+        move.onclick = () => tabAction("move_tab", { index: to });
+    }
+    const pin = byId("pin");
+    pin.disabled = tab.group != null;
+    pin.querySelector("span").textContent = tab.pinned ? labels.unpin : labels.pin;
+    label(pin, pin.disabled ? labels.ungroupFirst : pin.textContent);
+    pin.onclick = () => tabAction("set_pinned", { pinned: !tab.pinned });
+    byId("new-group").hidden = tab.pinned || tab.group != null;
+    byId("ungroup").hidden = tab.group == null;
+    const assign = byId("assign");
+    assign.replaceChildren(new Option(labels.assign, "", true, true));
+    assign.options[0].disabled = true;
+    for (const group of state.groups) {
+        if (group.id !== tab.group) assign.add(new Option(group.name + " · " + labels[group.color], String(group.id)));
+    }
+    assign.hidden = tab.pinned || assign.length < 2;
+    (pin.disabled ? byId("ungroup") : pin).focus();
+}
+byId("new-group").onclick = () => editName(panel.origin, "group_tab", panel.id);
+byId("ungroup").onclick = () => tabAction("assign_group", { group: null });
+byId("assign").onchange = event => tabAction("assign_group", { group: Number(event.target.value) });
+
+function groupChip(group, visible) {
+    const chip = document.createElement("div");
+    chip.className = "group";
+    chip.dataset.color = group.color;
+    const id = group.id;
+    const name = group.name + " · " + labels[group.color];
+    const toggle = button(group.name, () => {
+        hidePanel();
+        toggle.focus();
+        send("collapse_group", { id, collapsed: !group.collapsed });
+    }, "toggle");
+    toggle.id = "group-" + id;
+    toggle.setAttribute("aria-expanded", String(!group.collapsed));
+    toggle.disabled = !group.collapsed && !visible.some(tab => tab.group !== id);
+    const action = group.collapsed ? labels.expand : toggle.disabled ? labels.keepOpen : labels.collapse;
+    label(toggle, action + " · " + name);
+    const edit = button("", () => editName(edit.id, "edit_group", id, group.name, group.color), "edit");
+    edit.id = "edit-" + id;
+    label(edit, labels.editGroup + " · " + name);
+    edit.replaceChildren(byId("pencil").content.cloneNode(true));
+    chip.oncontextmenu = event => { event.preventDefault(); edit.click(); };
+    chip.append(toggle, edit);
+    return chip;
+}
+
+// Use pointer capture so native file drops and WebView drag handlers never carry tab data.
+let drag;
+function endDrag() {
+    bar.querySelector(".dragging")?.classList.remove("dragging");
+    bar.querySelector("[data-drop]")?.removeAttribute("data-drop");
+    drag = undefined;
+}
+bar.onpointerdown = event => {
+    const handle = event.target.closest(".choose");
+    if (handle && event.button === 0 && event.isPrimary) {
+        handle.setPointerCapture(event.pointerId);
+        drag = { pointer: event.pointerId, x: event.clientX, box: handle.closest(".tab") };
+    }
+};
+bar.onpointermove = event => {
+    if (drag?.pointer !== event.pointerId) return;
+    if (!drag.moved && Math.abs(event.clientX - drag.x) < 6) return;
+    drag.moved = true;
+    drag.box.classList.add("dragging");
+    const from = Number(drag.box.dataset.index);
+    const target = document.elementFromPoint(event.clientX, event.clientY)?.closest(".tab");
+    bar.querySelector("[data-drop]")?.removeAttribute("data-drop");
+    drag.index = undefined;
+    if (!target || target === drag.box) return;
+    const to = Number(target.dataset.index);
+    if (!canMove(from, to)) return;
+    target.dataset.drop = to < from ? "before" : "after";
+    drag.index = to;
+};
+bar.onpointerup = event => {
+    if (drag?.pointer !== event.pointerId) return;
+    const { box, moved, index } = drag;
+    endDrag();
+    if (!moved) return;
+    // A drag also generates a click on the captured button. Keep the prior selection.
+    const suppress = e => e.stopPropagation();
+    box.addEventListener("click", suppress, { capture: true, once: true });
+    setTimeout(() => box.removeEventListener("click", suppress, true), 0);
+    hidePanel();
+    if (index !== undefined) send("move_tab", { id: state.tabs[Number(box.dataset.index)].id, index });
+};
+bar.onlostpointercapture = bar.onpointercancel = endDrag;
+
+function visibleTabs() {
+    const hidden = new Set(state.groups.filter(group => group.collapsed).map(group => group.id));
+    return state.tabs.filter(tab => !hidden.has(tab.group));
+}
+
 function tabList(changed) {
     const x = bar.scrollLeft;
-    const focusKey = !changed && bar.contains(document.activeElement) && document.activeElement.dataset.key;
-    bar.setAttribute("role", "group");
+    const focusKey = !changed && bar.contains(document.activeElement) && document.activeElement.id;
     bar.setAttribute("aria-label", labels.tabs);
     bar.replaceChildren();
+    endDrag();
+    const visible = visibleTabs();
     for (const [index, tab] of state.tabs.entries()) {
-        const title = tab.title || (tab.address && new URL(tab.address).hostname) || labels.blank;
-        const name = title + " · " + labels.position(index + 1, state.tabs.length);
+        const group = state.groups.find(g => g.id === tab.group);
+        if (group && state.tabs[index - 1]?.group !== tab.group) bar.append(groupChip(group, visible));
+        if (group?.collapsed) continue;
+        const title = tabTitle(tab);
+        let name = title + " · " + labels.position(index + 1, state.tabs.length);
+        if (tab.pinned) name += " · " + labels.pinned;
+        if (group) name += " · " + group.name;
         const box = document.createElement("div");
         const selected = tab.id === state.active;
         box.className = selected ? "tab active" : "tab";
+        box.dataset.index = index;
+        if (group) box.dataset.color = group.color;
         const pick = button(title, () => {
+            hidePanel();
             pick.focus();
             if (!selected) send("select_tab", { id: tab.id });
         }, "choose");
-        pick.title = title;
-        pick.setAttribute("aria-label", name);
+        label(pick, name);
         pick.setAttribute("aria-pressed", String(selected));
-        const close = button("×", () => send("close_tab", { id: tab.id }), "close");
+        if (tab.pinned) {
+            box.classList.add("pinned");
+            pick.prepend(byId("pin").querySelector("svg").cloneNode(true));
+        }
+        const close = button("×", () => {
+            hidePanel();
+            send("close_tab", { id: tab.id });
+        }, "close");
         label(close, state.labels[5] + " · " + name);
         pick.tabIndex = close.tabIndex = selected ? 0 : -1;
-        pick.dataset.key = "tab-" + tab.id;
-        close.dataset.key = "close-" + tab.id;
-        box.append(pick, close);
+        pick.id = "tab-" + tab.id;
+        close.id = "close-" + tab.id;
+        box.append(pick);
+        if (selected) {
+            const actions = button("", () => tabActions(tab, actions.id), "actions");
+            actions.id = "actions-" + tab.id;
+            actions.replaceChildren(document.querySelector(".picker svg").cloneNode(true));
+            label(actions, labels.tabActions + " · " + name);
+            actions.setAttribute("aria-controls", "tab-actions");
+            actions.setAttribute("aria-expanded", String(panel?.id === tab.id && !byId("tab-actions").hidden));
+            box.append(actions);
+        }
+        box.append(close);
+        if (panel?.id === tab.id && !byId("tab-actions").hidden) box.classList.add("target");
+        box.oncontextmenu = event => { event.preventDefault(); tabActions(tab, pick.id); };
         box.onauxclick = e => { if (e.button === 1) close.click(); };
         bar.append(box);
     }
     bar.scrollLeft = x;
-    if (focusKey) {
-        const retained = bar.querySelector('[data-key="' + focusKey + '"]');
-        (retained || bar.querySelector(".active .choose")).focus();
-    }
+    if (focusKey) (byId(focusKey) || bar.querySelector(".active .choose")).focus();
+    updateOverflow();
 }
+
+const scrollLeft = byId("scroll-left");
+const scrollRight = byId("scroll-right");
+function updateOverflow() {
+    // Include the space taken by the arrows when deciding whether both can disappear.
+    const extra = scrollLeft.hidden ? 0 : (scrollLeft.offsetWidth + 6) * 2;
+    const overflow = bar.scrollWidth > bar.clientWidth + extra + 1;
+    scrollLeft.hidden = scrollRight.hidden = !overflow;
+    scrollLeft.disabled = bar.scrollLeft <= 1;
+    scrollRight.disabled = bar.scrollLeft + bar.clientWidth >= bar.scrollWidth - 1;
+}
+scrollLeft.onclick = () => bar.scrollLeft -= bar.clientWidth * .8;
+scrollRight.onclick = () => bar.scrollLeft += bar.clientWidth * .8;
+bar.onscroll = updateOverflow;
+bar.onwheel = event => {
+    if (!event.deltaX && !event.ctrlKey && bar.scrollWidth > bar.clientWidth) {
+        event.preventDefault();
+        bar.scrollLeft += event.deltaY;
+    }
+};
+function revealTab() {
+    const focused = document.activeElement;
+    const item = bar.contains(focused) ? focused.closest(".tab, .group") : bar.querySelector(".active");
+    item?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+window.addEventListener("resize", () => {
+    updateOverflow();
+    revealTab();
+});
 
 function currentAddress(snapshot) {
     return snapshot?.tabs.find(t => t.id === snapshot.active)?.address || "";
@@ -123,28 +415,30 @@ function addressLabels(field) {
 }
 
 window.render = next => {
-    const changed = next.active !== state?.active;
-    const languageChanged = next.language !== state?.language;
     const prev = state;
+    const changed = next.active !== prev?.active;
+    const languageChanged = next.language !== prev?.language;
+    const spacesChanged = JSON.stringify(prev?.spaces) !== JSON.stringify(next.spaces);
+    const groupsChanged = JSON.stringify(prev?.groups) !== JSON.stringify(next.groups);
+    const tabsChanged = JSON.stringify(prev?.tabs) !== JSON.stringify(next.tabs);
     const switchingTabs = changed && bar.contains(document.activeElement)
         && prev?.tabs.some(t => t.id === next.active);
     state = next;
     labels = { ...copy.en, ...copy[next.language] };
     document.documentElement.lang = state.language;
-    if (changed || languageChanged || JSON.stringify(prev?.spaces) !== JSON.stringify(state.spaces)) {
-        workspaceList();
-    }
-    if (changed || languageChanged || JSON.stringify(prev?.tabs) !== JSON.stringify(state.tabs)) {
-        tabList(changed);
-    }
+    if (changed || languageChanged || groupsChanged || spacesChanged
+        || (tabsChanged && prev?.tabs.some((tab, i) => tab.id !== state.tabs[i]?.id))) hidePanel();
+    if (changed || languageChanged || spacesChanged) workspaceList();
     byId("agent").hidden = !state.agent;
     byId("save").hidden = state.agent;
+    byId("preview").disabled = state.agent;
+    byId("compact").setAttribute("aria-checked", String(state.compact));
+    bar.classList.toggle("compact", state.compact);
+    if (changed || languageChanged || tabsChanged || groupsChanged) tabList(changed);
     byId("back").disabled = !state.back;
     byId("forward").disabled = !state.forward;
     byId("reload").disabled = !state.live;
     byId("language").textContent = state.language.toUpperCase();
-    byId("create").textContent = labels.create;
-    workspaceName.placeholder = labels.name;
     document.querySelector("main").hidden = state.live;
     const previousAddress = currentAddress(prev);
     const location = currentAddress(state);
@@ -155,16 +449,27 @@ window.render = next => {
         }
         addressLabels(field);
     }
-    for (const id of ["language", "save", "name", "cancel"]) label(byId(id), labels[id]);
-    for (const [i, id] of ["back", "forward", "reload"].entries()) {
-        label(byId(id), state.labels[i]);
+    if (languageChanged) {
+        for (const id of ["language", "save", "name", "cancel", "options", "assign"]) label(byId(id), labels[id]);
+        for (const [i, id] of ["back", "forward", "reload"].entries()) label(byId(id), state.labels[i]);
+        label(byId("add"), state.labels[4]);
+        label(workspace, state.labels[7]);
+        label(byId("move-left"), labels.moveLeft);
+        label(byId("move-right"), labels.moveRight);
+        label(scrollLeft, labels.scrollLeft);
+        label(scrollRight, labels.scrollRight);
+        byId("settings").setAttribute("aria-label", labels.options);
+        byId("compact").textContent = labels.compact;
+        byId("preview").querySelector("span").textContent = labels.preview;
+        byId("new-group").textContent = labels.newGroup;
+        byId("ungroup").textContent = labels.ungroup;
+        byId("confirm").textContent = labels.confirm;
     }
-    label(byId("add"), state.labels[4]);
-    label(workspace, state.labels[7]);
-    creator.setAttribute("aria-label", state.labels[6]);
+    if (changed || groupsChanged || prev?.compact !== state.compact) {
+        updateOverflow();
+        revealTab();
+    }
     if (changed) {
-        hideCreator();
-        bar.querySelector(".active").scrollIntoView({ block: "nearest", inline: "nearest" });
         if (switchingTabs) bar.querySelector(".active .choose").focus();
         else if (!state.live) start.focus();
     }
@@ -193,26 +498,6 @@ function navigate(event) {
 }
 byId("location").onsubmit = byId("start").onsubmit = navigate;
 for (const field of [address, start]) field.oninput = () => addressLabels(field);
-creator.noValidate = true;
-workspaceName.oninput = clearNameError;
-creator.onsubmit = event => {
-    event.preventDefault();
-    const name = workspaceName.value.trim();
-    if (!name) {
-        workspaceName.setAttribute("aria-invalid", "true");
-        workspaceName.focus();
-        window.notice("missingName");
-        return;
-    }
-    send("create_workspace", { name });
-};
-byId("cancel").onclick = cancelWorkspace;
-workspace.onchange = () => {
-    if (workspace.value === "new") {
-        workspace.value = String(state.space);
-        editWorkspace(workspace);
-    } else send("select_workspace", { id: Number(workspace.value) });
-};
 byId("language").onclick = () => raw("language");
 byId("save").onclick = () => raw("save");
 byId("add").onclick = () => send("new_tab");
@@ -222,7 +507,7 @@ document.addEventListener("keydown", event => {
     const plain = !event.ctrlKey && !event.metaKey && !event.shiftKey;
     if (plain && event.key === "Escape") {
         const field = document.activeElement;
-        if (!creator.hidden) cancelWorkspace();
+        if (panel) hidePanel(true);
         else if (field === address || field === start) {
             field.value = currentAddress(state);
             addressLabels(field);
@@ -230,10 +515,17 @@ document.addEventListener("keydown", event => {
         event.preventDefault();
         return;
     }
+    if ((event.key === "ContextMenu" || (event.shiftKey && event.key === "F10"))
+        && event.target.matches?.("#tabs .choose")) {
+        event.preventDefault();
+        tabActions(state.tabs[Number(event.target.closest(".tab").dataset.index)], event.target.id);
+        return;
+    }
     const cycle = event.key === "Tab" && event.ctrlKey && !event.metaKey;
     if (cycle || (plain && event.target.matches?.("#tabs .choose"))) {
-        const index = state.tabs.findIndex(t => t.id === state.active);
-        const count = state.tabs.length;
+        const tabs = visibleTabs();
+        const index = tabs.findIndex(t => t.id === state.active);
+        const count = tabs.length;
         const key = cycle ? (event.shiftKey ? "ArrowLeft" : "ArrowRight") : event.key;
         let next;
         switch (key) {
@@ -244,7 +536,7 @@ document.addEventListener("keydown", event => {
             default: return;
         }
         event.preventDefault();
-        if (next !== index) bar.children[next].querySelector(".choose").click();
+        if (next !== index) byId("tab-" + tabs[next].id).click();
         return;
     }
     const primary = macOS ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
@@ -252,7 +544,8 @@ document.addEventListener("keydown", event => {
     const key = event.key.toLowerCase();
     if (!["l", "t", "w", "r"].includes(key)) return;
     event.preventDefault();
-    if (key === "l") { hideCreator(); address.focus(); address.select(); }
+    hidePanel();
+    if (key === "l") { address.focus(); address.select(); }
     if (key === "t") send("new_tab");
     if (key === "w") send("close_tab", { id: state.active });
     if (key === "r" && state.live) send("reload");

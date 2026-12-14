@@ -33,13 +33,22 @@ namespace {
 bool sandbox_ready = false;
 bool RestrictedRenderer() { return sandbox_ready; }
 
-const char* CompareWindows(void* window, void* other) {
+bool PositionTestWindow(void* window) {
+  NSWindow* host = [CAST_CEF_WINDOW_HANDLE_TO_NSVIEW(window) window];
+  if (!host) {
+    return false;
+  }
+  [host setFrameOrigin:NSMakePoint(-32000, -32000)];
+  return true;
+}
+
+const char* CompareWindows(void* window, void* other, bool hide = true) {
   NSWindow* first = [CAST_CEF_WINDOW_HANDLE_TO_NSVIEW(window) window];
   NSWindow* second = [CAST_CEF_WINDOW_HANDLE_TO_NSVIEW(other) window];
   if (!first || !second) {
     return nullptr;
   }
-  if (first != second) {
+  if (hide && first != second) {
     [second orderOut:nil];
   }
   return first == second ? "\nsame root" : "\ndistinct roots";
@@ -100,7 +109,8 @@ int main(int argc, char** argv) {
     settings.command_line_args_disabled = true;
     settings.log_severity = LOGSEVERITY_DISABLE;
     CefRefPtr<Control> app = new Control;
-    if (!CefInitialize(CefMainArgs(argc, argv), settings, app, nullptr)) {
+    if (!app->ConfigureCompanion(root) ||
+        !CefInitialize(CefMainArgs(argc, argv), settings, app, nullptr)) {
       return 12;
     }
     CefRunMessageLoop();

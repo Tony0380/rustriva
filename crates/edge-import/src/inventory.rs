@@ -1,6 +1,6 @@
 //! Coverage of the supplied files only. Neither file enumerates an Edge profile.
 use crate::favorites::{Event, parse_favorites};
-use crate::{FavoritesPlan, ImportError, read_session};
+use crate::{FavoritesPlan, ImportError, Preview, preview::Budget, read_session};
 use rustriva_core::Window;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,11 +106,19 @@ pub fn read_inventory(
     favorites_html: Option<&str>,
     session_json: Option<&str>,
 ) -> Result<Inventory, ImportError> {
+    read_with_budget(favorites_html, session_json, &mut Budget::reader())
+}
+
+pub(crate) fn read_with_budget(
+    favorites_html: Option<&str>,
+    session_json: Option<&str>,
+    budget: &mut Budget,
+) -> Result<Inventory, ImportError> {
     let mut events = Vec::new();
     let mut excluded = Exclusions::default();
     let favorites = favorites_html
         .map(|html| {
-            parse_favorites(html, |event| {
+            parse_favorites(html, budget, |event| {
                 if let Event::Item(FavoriteKind::Excluded(reason)) = event {
                     excluded.record(reason);
                 }
@@ -183,37 +191,64 @@ impl Inventory {
             })
     }
 
-    /// Stable, content-free keys and counts for the inspector. Window labels
-    /// are assessed once per window. Missing labels leave the association
-    /// ambiguous, even though the window itself is eligible as a regular layout.
-    /// Labels cannot establish the number or identity of open workspaces.
+    pub(crate) fn summary(&self) -> Preview {
+        let favorites = self.favorites();
+        let windows = self.windows().unwrap_or_default();
+        let labeled = windows.iter().filter(|w| w.workspace.is_some()).count();
+        Preview {
+            has_favorites: favorites.is_some(),
+            has_session: self.windows().is_some(),
+            folders: favorites.map_or(0, |p| p.folders),
+            favorites: favorites.map_or(0, |p| p.links),
+            skipped_links: self.excluded.total(),
+            exclusions: self.excluded,
+            windows: windows.len(),
+            labeled_windows: labeled,
+            ambiguous_windows: windows.len() - labeled,
+            groups: windows.iter().map(|w| w.layout.groups.len()).sum(),
+            tabs: windows.iter().map(|w| w.layout.tabs.len()).sum(),
+            pinned: self.tab_occurrences().filter(|t| t.pinned).count(),
+        }
+    }
+
+    /// Stable, content-free keys and counts for the inspector.
     pub fn coverage(&self) -> impl Iterator<Item = (&'static str, Coverage)> {
+        self.summary().coverage()
+    }
+}
+
+impl Preview {
+    /// Missing labels leave the association ambiguous, even though the window
+    /// is eligible as a regular layout. A label cannot establish workspace identity.
+    pub fn coverage(&self) -> impl Iterator<Item = (&'static str, Coverage)> + use<> {
         use Coverage::Unavailable;
         use UnavailableReason::*;
         let known = |n| Coverage::observed(n, 0, Exclusions::default());
         let missing = Unavailable(MissingInput);
-        let [folders, links, metadata] = match self.favorites() {
-            Some(plan) => [
-                known(plan.folders),
-                Coverage::observed(plan.links, 0, self.excluded),
-                // Dates, icons and toolbar placement are not mapped by this reader.
+        let [folders, links, metadata] = if self.has_favorites {
+            [
+                known(self.folders),
+                Coverage::observed(self.favorites, 0, self.exclusions),
                 Unavailable(UnmappedMetadata),
-            ],
-            None => [missing; 3],
+            ]
+        } else {
+            [missing; 3]
         };
-        let [windows, labels, groups, tabs, pinned, open] = match self.windows() {
-            Some(windows) => {
-                let labeled = windows.iter().filter(|w| w.workspace.is_some()).count();
-                [
-                    known(windows.len()),
-                    Coverage::observed(labeled, windows.len() - labeled, Exclusions::default()),
-                    known(windows.iter().map(|w| w.layout.groups.len()).sum()),
-                    known(windows.iter().map(|w| w.layout.tabs.len()).sum()),
-                    known(self.tab_occurrences().filter(|t| t.pinned).count()),
-                    Unavailable(NoWorkspaceIdentity),
-                ]
-            }
-            None => [missing; 6],
+        let [windows, labels, groups, tabs, pinned, open] = if self.has_session {
+            [
+                known(self.windows),
+                Coverage::observed(
+                    self.labeled_windows,
+                    self.ambiguous_windows,
+                    Exclusions::default(),
+                ),
+                known(self.groups),
+                known(self.tabs),
+                known(self.pinned),
+                Unavailable(NoWorkspaceIdentity),
+            ]
+        } else {
+            [missing; 6]
         };
         [
             ("folders", folders),

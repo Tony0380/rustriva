@@ -3,6 +3,7 @@
 importScripts("config.js");
 const boot = crypto.randomUUID();
 const {tabs, windows, alarms, storage, scripting} = chrome;
+const combined = typeof cefProbe !== "undefined" && cefProbe;
 const page = origin + "/page";
 let phase = "startup";
 let sequence = 0;
@@ -82,6 +83,13 @@ async function reconcile(ids, expected) {
     const second = await snapshot(ids);
     requireCheck(sequence === baseline && JSON.stringify(first) === JSON.stringify(second));
     requireCheck(JSON.stringify(second) === JSON.stringify(expected));
+    if (combined) {
+        await report("inventory", {
+            rows: second.flatMap((list, i) => list.map(([id, active, pin, group]) =>
+                [ids[i], id, Number(active), Number(pin), group])),
+        });
+        requireCheck(sequence === baseline);
+    }
     watermark = baseline;
     suspended = false;
 }
@@ -110,6 +118,23 @@ const tab = (id, active = false, pinned = false, group = -1) => [id, active, pin
 const seen = (kind, id) => events.some(e => e.id === id && e.kind === kind);
 
 async function start() {
+    if (combined) {
+        // A CEF Views window presents as a popup. Ask Chromium for a real
+        // normal window and retire only our validated, single bootstrap tab.
+        const marker = origin + "/start/" + run;
+        const isMarker = (w, type) => w.type === type && !w.incognito && w.tabs.length === 1
+            && w.tabs[0].url === marker && w.tabs[0].status === "complete";
+        let popup;
+        await until(async () => {
+            const open = await windows.getAll({populate:true});
+            [popup] = open;
+            return open.length === 1 && isMarker(popup, "popup");
+        });
+        const strip = await windows.create({type:"normal", url:marker, focused:false});
+        await until(async () => isMarker(await windows.get(strip.id, {populate:true}), "normal"));
+        requireCheck(strip.id !== popup.id && isMarker(await windows.get(popup.id, {populate:true}), "popup"));
+        await windows.remove(popup.id);
+    }
     await until(async () => {
         const open = await windows.getAll({populate:true});
         return open.length === 1 && open[0].type === "normal" && !open[0].incognito
@@ -124,8 +149,18 @@ async function start() {
     phase = "duplicate";
     await tabs.update(a, {url:page});
     await ready(a);
+    if (combined) {
+        // Only a test synchronization point. The separate native receipt
+        // must independently confirm the veto in this browser.
+        await until(async () => (await tabs.get(a)).title === "vetoed");
+        await reconcile([left], [[tab(a,true)]]);
+    }
     const b = (await tabs.duplicate(a)).id;
     requireCheck(a !== b);
+    if (combined) {
+        await tabs.update(b, {active:true});
+        await until(async () => (await tabs.get(b)).title === "Same URL");
+    }
     await ready(b);
     await tabs.update(a, {active:true});
     await until(() => seen("create", b));

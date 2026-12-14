@@ -23,7 +23,7 @@ Repeat `--allow-origin` for each permitted site. Supply the canonical scheme, ho
 
 ## Connect over Streamable HTTP
 
-Provide a freshly generated, high-entropy secret in the process environment as `RUSTRIVA_MCP_TOKEN` (32 to 4096 visible ASCII bytes). Keep it out of source, URLs, arguments and logs. Start the server in a dedicated session.
+Provide a freshly generated, high-entropy secret in the process environment as `RUSTRIVA_MCP_TOKEN` (32 to 4096 visible ASCII bytes). Keep it out of source, URLs, arguments and logs. Start the server in a dedicated session. A supervisor launching hidden HTTP mode can add `--hidden --exit-on-stdin-close` and close its pipe to terminate the session. The option is rejected in all other modes.
 
 ```sh
 cargo run --locked -p rustriva -- --mcp-http 43819 --allow-origin https://example.org
@@ -47,7 +47,7 @@ Read `structuredContent` on success and check `isError` before using a result. F
 ## Scope and limits
 
 - Only use trusted test sites and synthetic data. Page text, titles and control names are untrusted input. The client must enforce user intent, especially before submission, purchase, deletion or sending a message.
-- The allowlist scopes browser navigation and document actions. It does not filter all network traffic, scripts, frames or subresources. Use external network controls when a test needs network isolation.
+- The allowlist scopes browser navigation and document actions. It does not filter all network traffic, scripts, frames or subresources. In the isolation test, a page-initiated navigation on WebView2 sent a request with a same-host cookie to an excluded port even though the document stayed put. Use external network controls when a test needs network isolation.
 - Scripts inspect native controls in the main document. The adapter omits field values and excludes common sensitive inputs using type and metadata checks. Pages can still expose private information or change their behavior. Never supply credentials or secrets. No general JavaScript execution, profile access or file tools are exposed.
 - Requests are limited to 64 KiB. One browser operation can run at a time. If the UI times out after ten seconds, inspect the current state before retrying. An action may already have taken effect.
 - Normal shutdown removes the temporary profile. Forced termination can leave temporary files. Agent mode has no save command or connection to the regular layout database.

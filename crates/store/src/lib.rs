@@ -1,5 +1,5 @@
-//! A single regular profile's opaque, revisioned record. Only the trusted
-//! controller supplies canonical requests and validated replacement bytes.
+//! One regular profile per directory. The desktop's opaque [`Store`] and
+//! normalized [`ProfileStore`] share writer exclusion but use distinct schemas.
 //! Keep the database and writer lock together in a dedicated local directory.
 
 use std::{
@@ -11,12 +11,22 @@ use std::{
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
+mod profile;
+pub use profile::{Command, ProfileCommit, ProfileIntent, ProfileReceipt, ProfileStore, Recovered};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Schema {
+    Opaque = 1,
+    Profile = 2,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreError {
     InvalidId,
     ProfileInUse,
     ProfileMismatch,
     IntentMismatch,
+    InvalidChange,
     Conflict(u64),
     RevisionExhausted,
     DiskFull,
@@ -82,10 +92,13 @@ pub struct Store {
 impl Store {
     /// Open an existing directory. Initialize a new profile only on first use.
     pub fn open(directory: impl AsRef<Path>, profile: u128) -> Result<Self, StoreError> {
+        Self::open_schema(directory.as_ref(), profile, Schema::Opaque)
+    }
+
+    fn open_schema(directory: &Path, profile: u128, schema: Schema) -> Result<Self, StoreError> {
         if profile == 0 {
             return Err(StoreError::InvalidId);
         }
-        let directory = directory.as_ref();
         let lock = directory.join("profile.lock");
         let (writer, first_use) = match File::create_new(&lock) {
             Ok(file) => (file, true),
@@ -152,8 +165,11 @@ impl Store {
                 "INSERT INTO profile VALUES (1, ?1, 0, x'')",
                 [profile.to_be_bytes()],
             )?;
+            if schema == Schema::Profile {
+                profile::initialize(&tx, profile)?;
+            }
         }
-        verify(&tx, profile)?;
+        verify(&tx, profile, schema).map_err(recovery_error)?;
         tx.commit()?;
         Ok(Self {
             profile,
@@ -243,28 +259,48 @@ impl Store {
         if updated != 1 || inserted != 1 {
             return Err(StoreError::RecoveryRequired);
         }
-        #[cfg(test)]
-        if self.interrupt == Some(tests::Cut::BeforeCommit) {
-            // Force dirty pages out of SQLite's in-memory cache. Recovery
-            // must now use the rollback journal after this process exits.
-            tx.cache_flush().unwrap();
-            std::process::exit(tests::Cut::BeforeCommit as i32);
-        }
-        if tx.commit().is_err() {
-            self.uncertain = true;
-            return Err(StoreError::OutcomeUnknown);
-        }
-        #[cfg(test)]
-        if self.interrupt == Some(tests::Cut::AfterCommit) {
-            std::process::exit(tests::Cut::AfterCommit as i32);
-        }
+        finish(
+            tx,
+            &mut self.uncertain,
+            #[cfg(test)]
+            self.interrupt,
+        )?;
         Ok(Commit::Committed(Receipt { revision }))
     }
 }
 
-fn verify(db: &Connection, profile: u128) -> Result<(), StoreError> {
+fn finish(
+    tx: rusqlite::Transaction<'_>,
+    uncertain: &mut bool,
+    #[cfg(test)] interrupt: Option<tests::Cut>,
+) -> Result<(), StoreError> {
+    #[cfg(test)]
+    if interrupt == Some(tests::Cut::BeforeCommit) {
+        // Force dirty pages out of SQLite's cache before killing the writer.
+        tx.cache_flush().unwrap();
+        std::process::exit(tests::Cut::BeforeCommit as i32);
+    }
+    if tx.commit().is_err() {
+        *uncertain = true;
+        return Err(StoreError::OutcomeUnknown);
+    }
+    #[cfg(test)]
+    if interrupt == Some(tests::Cut::AfterCommit) {
+        std::process::exit(tests::Cut::AfterCommit as i32);
+    }
+    Ok(())
+}
+
+fn recovery_error(error: StoreError) -> StoreError {
+    match error {
+        StoreError::Unavailable => StoreError::RecoveryRequired,
+        _ => error,
+    }
+}
+
+fn verify(db: &Connection, profile: u128, schema: Schema) -> Result<(), StoreError> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version != 1 {
+    if version != schema as i64 {
         return Err(StoreError::RecoveryRequired);
     }
     let stored: [u8; 16] =
@@ -279,14 +315,22 @@ fn verify(db: &Connection, profile: u128) -> Result<(), StoreError> {
     let consistent: bool = db.query_row(
         "SELECT revision = (SELECT count(*) FROM receipts)
             AND revision = coalesce((SELECT max(revision) FROM receipts), 0)
-            AND NOT EXISTS (SELECT 1 FROM receipts WHERE profile != ?1)
+            AND NOT EXISTS (SELECT 1 FROM receipts WHERE profile != ?1 OR intent = zeroblob(16))
          FROM profile WHERE id = ?1",
         [stored],
         |row| row.get(0),
     )?;
     let integrity: String = db.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
-    if !consistent || integrity != "ok" {
+    if !consistent || integrity != "ok" || db.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err(StoreError::RecoveryRequired);
+    }
+    match schema {
+        Schema::Opaque => {
+            db.prepare("SELECT payload FROM profile")?;
+        }
+        Schema::Profile => {
+            profile::recover(db, profile)?;
+        }
     }
     Ok(())
 }

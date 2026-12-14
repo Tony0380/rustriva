@@ -118,11 +118,11 @@ fn run(args: &[&str], input: &[u8], code: i32) -> String {
     child.stdin.take().unwrap().write_all(input).unwrap();
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(code));
-    let report = format!(
-        "{}{}",
-        String::from_utf8(output.stdout).unwrap(),
-        String::from_utf8(output.stderr).unwrap()
-    );
+    let report = String::from_utf8(output.stdout).unwrap();
+    let error = String::from_utf8(output.stderr).unwrap();
+    if code != 2 {
+        assert!(error.is_empty());
+    }
     for private in [
         "canary",
         "11111111",
@@ -130,17 +130,39 @@ fn run(args: &[&str], input: &[u8], code: i32) -> String {
         "localhost",
         "login.microsoftonline.com",
     ] {
-        assert!(!report.contains(private));
+        assert!(!report.contains(private) && !error.contains(private));
     }
     report
 }
 
 #[test]
+fn missing_provisioning_reports_every_blocker_without_discovery() {
+    let expected = [
+        "offline only | live sign-in unverified | Edge Sync blocked",
+        "blocked Registration",
+        "blocked ClientAuthorization",
+        "blocked ClientMismatch",
+        "blocked AccountTypes",
+        "blocked PublicClientRedirect",
+        "blocked RedirectMismatch",
+        "blocked AuthenticationRoute",
+        "blocked AuthorizationCodePkce",
+        "blocked IdentityOnlyScope",
+        "blocked TestIdentity(PersonalMicrosoft)",
+        "blocked TestIdentity(EntraWorkOrSchool)",
+        "blocked Authority(PersonalMicrosoft)",
+        "blocked TestTenant",
+        "blocked Authority(EntraWorkOrSchool)",
+        "blocked PlatformVault",
+    ];
+    for args in [&[][..], &["--stdin"]] {
+        let report = run(args, b"", 1);
+        assert_eq!(report.lines().collect::<Vec<_>>(), expected);
+    }
+}
+
+#[test]
 fn cli_is_explicit_bounded_and_never_promotes_declared_evidence_to_live() {
-    let empty = run(&[], b"", 1);
-    assert!(empty.contains("blocked Registration"));
-    assert!(empty.contains("blocked TestIdentity(PersonalMicrosoft)"));
-    assert!(empty.contains("blocked TestIdentity(EntraWorkOrSchool)"));
     let stdin = &["--stdin"];
     let report = run(stdin, PLAN.as_bytes(), 0);
     assert!(report.contains("live sign-in unverified"));

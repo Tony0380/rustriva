@@ -42,7 +42,16 @@ bool RestrictedRenderer() {
          SECURITY_MANDATORY_LOW_RID;
 }
 
-const char* CompareWindows(HWND window, HWND other) {
+bool PositionTestWindow(HWND window) {
+  const auto root = GetAncestor(window, GA_ROOT);
+  DWORD owner = 0;
+  return root && GetWindowThreadProcessId(root, &owner) &&
+         owner == GetCurrentProcessId() &&
+         SetWindowPos(root, nullptr, -32000, -32000, 640, 480,
+                      SWP_NOACTIVATE | SWP_NOZORDER);
+}
+
+const char* CompareWindows(HWND window, HWND other, bool hide = true) {
   const auto root = GetAncestor(window, GA_ROOT);
   const auto copy_root = GetAncestor(other, GA_ROOT);
   DWORD owner = 0;
@@ -52,7 +61,7 @@ const char* CompareWindows(HWND window, HWND other) {
       owner != GetCurrentProcessId() || copy_owner != owner) {
     return nullptr;
   }
-  if (root != copy_root && IsWindowVisible(copy_root)) {
+  if (hide && root != copy_root && IsWindowVisible(copy_root)) {
     ShowWindow(copy_root, SW_HIDE);
   }
   return root == copy_root ? "\nsame root" : "\ndistinct roots";
@@ -95,7 +104,7 @@ CEF_BOOTSTRAP_EXPORT int RunWinMain(HINSTANCE instance,
   CefString(&settings.cache_path) = state;
   settings.command_line_args_disabled = true;
   settings.log_severity = LOGSEVERITY_DISABLE;
-  if (!CefInitialize(args, settings, app, sandbox)) {
+  if (!app->ConfigureCompanion(root) || !CefInitialize(args, settings, app, sandbox)) {
     return 12;
   }
   CefRunMessageLoop();

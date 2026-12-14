@@ -2,7 +2,9 @@
 
 **The test case.** A user has separate personal and work profiles. The personal profile has an open workspace and a closed one. The open workspace contains a pinned tab, a collapsed group, and two copies of the same page used for different tasks. The user needs to select what to move, review exclusions, and reopen the same arrangement after restarting. Work data must stay in the work profile. Edge must remain usable throughout.
 
-Today the inspector reads exported favorites and Rustriva session files. It does not collect data from a running browser or write to a destination profile.
+In a regular 0.2 window choose **Browser options → Preview import**. Select an Edge favorites HTML export, a Rustriva v1 session JSON file, or one of each. The read-only preview shows counts and exclusions without opening pages or changing your layout. Each file is limited to 16 MiB. The picker is disabled for agents.
+
+Try both [favorites.html](../fixtures/favorites.html) and [session-v1.json](../fixtures/session-v1.json) together. Expect four favorites, three folders, one skipped link, four tabs and two windows. The JSON file is a Rustriva interchange format. Live Edge collection, closed workspaces, synced tabs, destination writes and undo are outside this preview.
 
 ## Edge compatibility baseline
 

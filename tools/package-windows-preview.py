@@ -1,0 +1,61 @@
+"""Package and exercise the exact Windows x64 binaries for a private preview."""
+
+import hashlib
+from pathlib import Path
+import platform
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / "target"
+PACKAGE = OUT / "Rustriva-Windows-x64.zip"
+
+
+def check(*args, timeout=120):
+    return subprocess.run(args, cwd=ROOT, timeout=timeout, check=True, stdout=subprocess.PIPE).stdout
+
+
+def main():
+    if sys.platform != "win32" or platform.machine().lower() not in ("amd64", "x86_64"):
+        sys.exit("Run this preview build on Windows x64.")
+    if PACKAGE.exists() or (OUT / "windows-x64.json").exists():
+        sys.exit("A preview or measurement file already exists.")
+    check("cargo", "build", "--release", "--locked", "-p", "rustriva", "-p", "rustriva-inspect",
+          timeout=900)
+    revision = check("git", "rev-parse", "HEAD").decode("ascii").strip()
+    with tempfile.TemporaryDirectory(dir=OUT) as directory:
+        work = Path(directory)
+        archive = work / PACKAGE.name
+        with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED) as package:
+            for name in ("rustriva.exe", "rustriva-inspect.exe"):
+                binary = OUT / "release" / name
+                with binary.open("rb") as stream:
+                    stream.seek(60)
+                    stream.seek(int.from_bytes(stream.read(4), "little"))
+                    if stream.read(6) != b"PE\0\0\x64\x86":
+                        sys.exit("Expected Windows x64 executable.")
+                package.write(binary, name)
+            package.write(ROOT / "LICENSE", "LICENSE")
+            package.writestr("REVISION", revision + "\n")
+        with zipfile.ZipFile(archive) as package:
+            package.extractall(work)
+        browser = work / "rustriva.exe"
+        if b"PASS:" not in check(browser, "--check-shell", timeout=65):
+            sys.exit("Missing toolbar evidence.")
+        if check(work / "rustriva-inspect.exe", "favorites", "fixtures/favorites.html").strip() != (
+                b"folders=3 favorites=4 skipped_links=1"):
+            sys.exit("Inspector failed to read the synthetic export.")
+        for script in ("tools/smoke-browser.py", "tools/check-isolation.py"):
+            print(check(sys.executable, "-I", "-B", "-S", script, browser,
+                        timeout=320).decode("utf-8").strip())
+        check(sys.executable, "-I", "-B", "-S", "-W", "error", "bench/workloads.py",
+              browser, "--runs", "3", "--output", OUT / "windows-x64.json", timeout=360)
+        print(f"SHA256 {hashlib.sha256(archive.read_bytes()).hexdigest()} {archive.name}")
+        archive.rename(PACKAGE)
+
+
+if __name__ == "__main__":
+    main()

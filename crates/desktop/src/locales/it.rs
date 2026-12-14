@@ -1,4 +1,18 @@
 use crate::Command::{self, *};
+use crate::settings::Problem;
+
+pub(super) fn message(problem: Problem) -> String {
+    match problem {
+        Problem::Invalid => "Impostazione o azione non disponibile.",
+        Problem::Managed => "Questa impostazione è gestita dalla tua organizzazione.",
+        Problem::Stale => "La selezione è cambiata. Controllala e riprova.",
+        Problem::SaveFailed => "Impossibile salvare l’impostazione.",
+        Problem::ApplyFailed => "Impossibile applicare l’impostazione.",
+        Problem::DuplicateLanguages(1) => "Rimuovi una lingua duplicata.",
+        Problem::DuplicateLanguages(n) => return format!("Rimuovi {n} lingue duplicate."),
+    }
+    .into()
+}
 
 pub(super) const NAMES: &[(Command, &str)] = &[
     (FocusAddressBar, "Attiva la barra degli indirizzi"),

@@ -1,5 +1,121 @@
 # Performance probes
 
+## Bounded tab workloads
+
+[workloads.py](workloads.py) exercises the actual hidden Wry browser using the
+[stdio client](../tools/smoke-browser.py). Use a trusted release executable
+on Windows or hosted macOS and Python 3.11+. From the repository root run
+the applicable command. Each output file must be new. Omit `--output` to
+print JSON instead. The last command checks the harness offline.
+
+```sh
+python -I -B -S -W error bench/workloads.py target/release/rustriva.exe --runs 3 --output perf.json
+python3 -I -B -S -W error bench/workloads.py target/release/rustriva --runs 3 --output perf.json
+python -I -B -S -W error bench/workloads.py local/phase-2-integration/windows-x64/rustriva.exe --capacity 48 --runs 3 --output previous.json
+python -I -B -S -W error -m unittest discover -s bench -v
+```
+
+Each block launches one fresh process per tier, then another for the
+engine check. Even blocks reverse tier order. All blocks count, including
+the first. Use `--runs 1` for smoke or up to 30 blocks. Each launch has
+its own loopback server, working directory and disposable browser data.
+The MCP allowlist contains that server's origin only. This does not isolate
+all network traffic. The report retains timings, counts, platform, binary,
+script and fixture hashes. Keep compiler, revision, lockfile, engine build
+and host conditions with the report. Cache and background load can vary.
+
+| Logical tabs | Workspace sizes | Pages loaded | Blank tabs |
+| ---: | --- | ---: | ---: |
+| 1 | 1 | 1 | 0 |
+| 10 | 4 / 3 / 3 | 3 | 7 |
+| 48 | 16 / 16 / 16 | 3 | 45 |
+| 50 | 17 / 17 / 16 | 3 | 47 |
+| 100 | 34 / 33 / 33 | 3 | 97 |
+| 128 | 43 / 43 / 42 | 3 | 125 |
+
+The default expects rejection of tab 129. With `--capacity 48` the probe
+requires rejection of tab 49 and lists 50, 100 and 128 as excluded. Earlier
+rejections fail the run. The driver checks ordered, distinct native session
+IDs and selection, then navigates only the first tab of each workspace.
+The other tabs remain blank with no address. They represent neither sleeping
+pages nor restored addresses. These tiers stay below the 48-view cap and
+cannot establish the cost of 48 or more loaded views.
+
+### Reading the report
+
+- **Startup** spans process creation, initialization, tool discovery and
+  verification of one blank tab. The tier is created afterwards. The first
+  fixture GET includes this setup. Neither marker measures visible input.
+- **Navigation** starts at each navigate request. Each entry gives elapsed
+  time through acknowledgement, the expected document and the post-click
+  DOM echo. The same address serves distinct 150-byte documents in order.
+  Each document must retain its own changed button. Snapshot probes target
+  20 ms between starts. The harness checks the exact fixture response count
+  after shutdown. It has no general network observer.
+- **Workspace selection** starts on A. After one second without driver input,
+  the two measured selections A to B and B to A end at the retained DOM
+  response. Separate checks revisit C and A and verify order, selection and
+  addresses. The single-tab trial has no switch. No discarded page wakes.
+- **Save and reopen** runs the [native engine check](../crates/browser/src/host/check.rs)
+  once per block. Its time covers process launch through exit, two live views
+  of a duplicate URL, a delayed title, SQLite save and reopen of three tabs
+  in the same process, and a lazy toolbar restore with no additional fixture
+  navigation. MCP does not save. There is no separate restore timer, restart
+  recovery or scaled restore measurement.
+
+[Host samples](host_metrics.py) cover **only the launched Rustriva process**
+in MCP trials. The driver checks PID and creation time without exporting them.
+It reads counters at the blank layout, after loading, after idle and after
+the retention checks. Windows reports [private commit and working set](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex)
+and [user plus kernel CPU](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes).
+macOS uses [rusage_info_v0](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/resource.h)
+for physical footprint, resident size and user plus system CPU with the
+[Mach timebase](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kern/task.c).
+CPU is cumulative except for the idle delta over the actual elapsed window.
+A zero delta can reflect counter granularity. Memory samples are snapshots.
+WebView helpers, GPU, renderer and shared services are outside the measured
+scope. Never compare these values to whole-browser totals or across OSes.
+
+Exit 0 requires all checks and stable executable hashes. Exit 1 retains the
+first failing row without medians. A missing counter or changed process
+identity invalidates the run. Exit 2 indicates invalid arguments or inability
+to prepare or write the report. The MCP exercise budget is 90 seconds after
+launch, with 20 seconds per navigation and 10 seconds for EOF shutdown.
+The native engine check has a 50-second budget.
+
+### Windows 0.1.0 reference
+
+The [previous release report](windows-phase2.json) covers three blocks on
+Windows x64 build 26300, CPython 3.11.9, executable SHA-256
+`fa9301e122fb22d2b1d0902cdc0c4c026734f028161998b90be8bfad2cead8c2`.
+All nine MCP trials and all three native checks passed. The previous binary
+rejected tab 49 every time. Times below are medians in milliseconds.
+
+| Tabs | Launch to blank | First navigation to click echo | A to B | B to A | Host private commit after idle (MiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 343.413 | 69.004 | n/a | n/a | 4.918 |
+| 10 | 340.195 | 104.573 | 5.610 | 5.984 | 5.188 |
+| 48 | 335.695 | 73.121 | 6.000 | 7.535 | 5.219 |
+
+Median engine check time was 1,085.488 ms. Idle CPU deltas were zero in
+eight sessions and 31.25 ms in one 48-tab session. These short runs establish
+reproducibility only. Full performance validation
+still requires matched hardware and workloads, process tracing, observer
+calibration, sustained idle runs, visible input and independent replication.
+
+### Separate Edge fixture
+
+Use the [paired local page probe](../tools/compare-local-pages.py) for a
+different, single-document workload. On Windows run
+`python -I -B -S -W error tools/compare-local-pages.py --run target/release/rustriva.exe`.
+It checks the Microsoft signature and profile policy before launching a
+fresh Edge Stable profile. On hosted Apple silicon use only the verified
+extracted package through the probe's hosted entry point. The M04 hold
+still applies to the MacBook installation. The page proof is shared within
+each pair. Edge headless startup and Rustriva MCP startup follow different
+control paths. Keep this result separate from the tab suite. Neither
+experiment establishes a browser speedup.
+
 ## Hidden MCP startup
 
 [startup.py](startup.py) measures one native Rustriva process and its first

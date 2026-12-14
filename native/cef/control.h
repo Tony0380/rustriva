@@ -1,6 +1,9 @@
 // Shared lifecycle for the two native controls. Include after the OS adapters.
 #pragma once
 
+#include <cstdlib>
+#include <filesystem>
+
 namespace {
 
 // No network, external resources, user input, or page-provided URLs.
@@ -53,13 +56,43 @@ class Control final : public CefApp,
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
 
+  bool ConfigureCompanion(const std::filesystem::path& root) {
+    if (!std::filesystem::is_regular_file(root / "companion" / "config.js")) {
+      return true;
+    }
+    const auto* port = std::getenv("RUSTRIVA_CONTROL_PORT");
+    const auto* token = std::getenv("RUSTRIVA_CONTROL_RUN");
+    if (!port || !token || !*port || std::string(port).size() > 5 ||
+        std::string(port).find_first_not_of("0123456789") != std::string::npos ||
+        std::string(token).size() != 32 ||
+        std::string(token).find_first_not_of("0123456789abcdef") !=
+            std::string::npos) {
+      return false;
+    }
+    directory_ = root;
+    const auto origin = std::string("http://127.0.0.1:") + port;
+    entry_ = origin + "/start/" + token;
+    page_ = origin + "/page";
+    endpoint_ = origin + "/result/" + token;
+    return true;
+  }
+
   void OnBeforeCommandLineProcessing(const CefString& type,
                                      CefRefPtr<CefCommandLine> cmd) override {
     if (type.empty()) {
       cmd->AppendSwitch("disable-background-networking");
       cmd->AppendSwitch("disable-component-update");
-      cmd->AppendSwitch("disable-extensions");
-      cmd->AppendSwitchWithValue("host-resolver-rules", "MAP * ~NOTFOUND");
+      if (entry_.empty()) {
+        cmd->AppendSwitch("disable-extensions");
+      } else {
+        const CefString extension((directory_ / "companion").native());
+        cmd->AppendSwitchWithValue("disable-extensions-except", extension);
+        cmd->AppendSwitchWithValue("load-extension", extension);
+        cmd->AppendSwitch("disable-sync");
+        cmd->AppendSwitch("disable-backgrounding-occluded-windows");
+      }
+      cmd->AppendSwitchWithValue("host-resolver-rules",
+                                  "MAP * ~NOTFOUND, EXCLUDE 127.0.0.1");
     }
   }
 
@@ -67,7 +100,8 @@ class Control final : public CefApp,
   void OnContextCreated(CefRefPtr<CefBrowser>,
                         CefRefPtr<CefFrame> frame,
                         CefRefPtr<CefV8Context>) override {
-    if (frame->IsMain() && frame->GetURL() == Fixture()) {
+    if (frame->IsMain() && (frame->GetURL() == Fixture() ||
+          frame->GetURL().ToString().find("http://127.0.0.1:") == 0)) {
       frame->SendProcessMessage(
           PID_BROWSER, CefProcessMessage::Create(
                            RestrictedRenderer() ? "restricted" : "unverified"));
@@ -83,7 +117,7 @@ class Control final : public CefApp,
   void OnWindowCreated(CefRefPtr<CefWindow> window) override {
     // Keep Views hidden. Inject only into this control's web contents.
     auto view =
-        CefBrowserView::CreateBrowserView(this, Fixture(), CefBrowserSettings(),
+        CefBrowserView::CreateBrowserView(this, entry_.empty() ? Fixture() : entry_, CefBrowserSettings(),
                                           nullptr, nullptr, new ChromeView);
     window->AddChildView(view);
   }
@@ -92,7 +126,7 @@ class Control final : public CefApp,
                       CefRefPtr<CefRequest> request,
                       bool,
                       bool) override {
-    return !frame->IsMain() || request->GetURL() != Fixture();
+    return !frame->IsMain() || !AllowedPage(request->GetURL());
   }
   CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(
       CefRefPtr<CefBrowser>,
@@ -102,13 +136,24 @@ class Control final : public CefApp,
       bool,
       const CefString&,
       bool& disable_default) override {
-    disable_default = request->GetURL() != Fixture();
+    const auto url = request->GetURL();
+    disable_default = !AllowedPage(url) && (entry_.empty() ||
+        (url != endpoint_ && url.ToString().find(
+           "chrome-extension://mmhaaaogaiffhodpfoifkgcohohjdhff/") != 0));
     return nullptr;
   }
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     const int id = browser->GetIdentifier();
     if (!tabs_.try_emplace(id).second) {
       Fail(30);
+    } else if (!entry_.empty()) {
+      trace_ += "\ncreated";
+      if (tabs_.size() == 1) {
+        first_ = id;
+        CefPostDelayedTask(TID_UI, base::BindOnce(&Control::FinishProbe, this), 2000);
+      } else if (second_ == -1) {
+        second_ = id;
+      }
     } else if (stage_ == Start) {
       first_ = id;
       trace_ += "\ncreated A";
@@ -129,22 +174,61 @@ class Control final : public CefApp,
                                 CefProcessId source,
                                 CefRefPtr<CefProcessMessage> msg) override {
     if (source != PID_RENDERER || !frame->IsMain() ||
-        frame->GetURL() != Fixture()) {
+        !AllowedPage(frame->GetURL())) {
       return false;
     }
     const auto tab = tabs_.find(browser->GetIdentifier());
     if (tab == tabs_.end() || msg->GetName() != "restricted") {
       Fail(21);
     } else {
+      const bool first_context = !tab->second.restricted;
       tab->second.restricted = true;
-      Ready(browser, tab->second);
+      if (entry_.empty()) {
+        Ready(browser, tab->second);
+      } else if (first_context) {
+        trace_ += "\nrestricted";
+      }
     }
     return true;
   }
   void OnLoadEnd(CefRefPtr<CefBrowser> browser,
                  CefRefPtr<CefFrame> frame,
                  int) override {
-    if (frame->IsMain() && frame->GetURL() == Fixture()) {
+    if (!entry_.empty()) {
+      if (frame->IsMain() && AllowedPage(frame->GetURL())) {
+        if (browser->GetHost()->GetRuntimeStyle() != CEF_RUNTIME_STYLE_CHROME) {
+          Fail(23);
+          return;
+        }
+        trace_ += frame->GetURL() == entry_ ? "\nentry" : "\npage";
+        if (frame->GetURL() == entry_ && browser->GetIdentifier() == second_) {
+          if (!PositionTestWindow(browser->GetHost()->GetWindowHandle())) {
+            Fail(40);
+            return;
+          }
+          trace_ += "\npositioned";
+        } else if (frame->GetURL() == page_ &&
+                   browser->GetIdentifier() == second_ && stage_ == Start) {
+          stage_ = EditingFirst;
+          frame->ExecuteJavaScript(
+              "onkeydown=e=>{if(!e.isTrusted)return;"
+              "if(e.key==='r'){onbeforeunload=event=>{event.preventDefault();"
+              "event.returnValue=true}; document.title='armed'}"
+              "if(e.key==='v'){onbeforeunload=null;onkeydown=null;"
+              "document.title='vetoed'}};document.title='installed'", page_, 0);
+        } else if (frame->GetURL() == page_ && browser->GetIdentifier() != second_) {
+          const auto original = CefBrowserHost::GetBrowserByIdentifier(second_);
+          const auto other = browser->GetHost()->GetWindowHandle();
+          const auto roots = original ? CompareWindows(
+              original->GetHost()->GetWindowHandle(), other, false) : nullptr;
+          if (!roots || !PositionTestWindow(other)) {
+            Fail(40);
+            return;
+          }
+          trace_ += roots;
+        }
+      }
+    } else if (frame->IsMain() && frame->GetURL() == Fixture()) {
       const auto tab = tabs_.find(browser->GetIdentifier());
       if (tab == tabs_.end() || tab->second.loaded) {
         Fail(32);
@@ -157,6 +241,21 @@ class Control final : public CefApp,
   void OnTitleChange(CefRefPtr<CefBrowser> browser,
                      const CefString& title) override {
     const int id = browser->GetIdentifier();
+    if (!entry_.empty()) {
+      if (id == second_ && stage_ == EditingFirst && title == "installed") {
+        trace_ += "\ninstalled";
+        SendTestKey();
+      } else if (id == second_ && stage_ == EditingFirst && title == "armed") {
+        trace_ += "\narmed";
+        stage_ = AwaitVeto;
+        CefPostTask(TID_UI, base::BindOnce(&CefBrowserHost::CloseBrowser,
+                                           browser->GetHost(), false));
+      } else if (id == second_ && stage_ == CheckingVeto && title == "vetoed") {
+        trace_ += "\nretained A";
+        stage_ = Duplicating;
+      }
+      return;
+    }
     if (stage_ == EditingFirst && id == first_ && title == "ready") {
       trace_ += "\nready A";
       Queue(Duplicate);
@@ -176,7 +275,13 @@ class Control final : public CefApp,
                             const CefString&,
                             bool reload,
                             CefRefPtr<CefJSDialogCallback> callback) override {
-    if (reload || browser->GetIdentifier() != first_ ||
+    if (!entry_.empty() && !reload && browser->GetIdentifier() == second_ &&
+        stage_ == AwaitVeto) {
+      trace_ += "\nveto A";
+      stage_ = CheckingVeto;
+      callback->Continue(false, CefString());
+      SendTestKey();
+    } else if (reload || browser->GetIdentifier() != first_ ||
         (stage_ != AwaitVeto && stage_ != AwaitAccept)) {
       Fail(33);
       callback->Continue(true, CefString());
@@ -199,8 +304,17 @@ class Control final : public CefApp,
   }
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
     const int id = browser->GetIdentifier();
+    const auto tab = tabs_.find(id);
+    if (!entry_.empty() && tab != tabs_.end() && !tab->second.restricted) {
+      Fail(21);
+    }
     if (!tabs_.erase(id)) {
       Fail(34);
+    } else if (!entry_.empty()) {
+      trace_ += "\nclosed";
+      if (tabs_.empty() && stage_ != Failed) {
+        result_ = 0;
+      }
     } else if (stage_ == AwaitOriginalClose && id == first_) {
       trace_ += "\nclosed A";
       Queue(CheckCopy);
@@ -219,6 +333,43 @@ class Control final : public CefApp,
   const std::string& receipt() const { return trace_; }
 
  private:
+  void SendTestKey() {
+    const auto browser = CefBrowserHost::GetBrowserByIdentifier(second_);
+    if (!browser || !browser->GetMainFrame() ||
+        browser->GetMainFrame()->GetURL() != page_ ||
+        (stage_ != EditingFirst && stage_ != CheckingVeto)) {
+      return;
+    }
+    if (stage_ == EditingFirst) {
+      Key(browser, CEF_DOM_CODE_US_R, 'r');
+    } else {
+      Key(browser, CEF_DOM_CODE_US_V, 'v');
+    }
+    // A native key can arrive before the first compositor frame is ready.
+    // Stop trying as soon as the document acknowledges it or the trial ends.
+    CefPostDelayedTask(TID_UI, base::BindOnce(&Control::SendTestKey, this), 250);
+  }
+  bool AllowedPage(const CefString& url) const {
+    return entry_.empty() ? url == Fixture() : url == entry_ || url == page_;
+  }
+  void FinishProbe() {
+    if (!std::filesystem::exists(directory_ / "finished")) {
+      CefPostDelayedTask(TID_UI, base::BindOnce(&Control::FinishProbe, this), 250);
+      return;
+    }
+    for (const auto& entry : tabs_) {
+      const auto browser = CefBrowserHost::GetBrowserByIdentifier(entry.first);
+      if (browser) {
+        CefPostTask(TID_UI, base::BindOnce(&CefBrowserHost::CloseBrowser,
+                                           browser->GetHost(), false));
+      }
+    }
+  }
+  std::filesystem::path directory_;
+  std::string entry_;
+  std::string page_;
+  std::string endpoint_;
+
   // Run mutations on a later UI task. Command dispatch alone never advances
   // a check that depends on a tab, document, dialog or close observation.
   enum Stage {
