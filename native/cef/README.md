@@ -108,16 +108,10 @@ keyboard-routing evidence on B.
 
 | Capability | Windows x64 | macOS arm64 |
 | --- | --- | --- |
-| Sandboxed Chrome-style CEF control | Verified in the local development package | SDK hashes and headers only |
-| Same-URL identities, canceled and accepted close, survivor state | Passed | Native run pending |
-| One top-level window for this duplicate command | Failed | Native run pending |
-| Companion enumeration, ordering, transfer and worker restart | Extension disabled in this direct control | Native run pending |
-
-Next, repeat with a normal Chrome tab strip and a dedicated local test
-origin for the first-party companion. Compare native membership, ordering
-and selection after an event gap and service-worker restart. Keep the
-direct probe independent. The hosted WKWebView checks exercise a separate
-engine. They do not qualify CEF on macOS.
+| Chrome-style CEF and helpers | Restricted renderer diagnostic | CEF sandbox initialization in the helper |
+| Same-URL identities, canceled and accepted close, survivor state | 3/3 | 3/3 |
+| One top-level window for this duplicate command | 0/3 | 0/3 |
+| Companion enumeration, ordering, transfer and worker restart | Separate Chrome test | Separate Chrome test |
 
 ## ENG-01 · Original package evidence on 2026-12-14
 
@@ -142,15 +136,14 @@ engine. They do not qualify CEF on macOS.
   Success requires a version receipt written after shutdown, exit zero and
   a separate OS sample observing renderer, GPU and utility children.
 - **macOS arm64.** Package hashes and both Release Mach-O headers passed.
-  No native Mac runner was available for this control. A native launch,
-  signatures, helper sandbox, AppKit input and actual Chrome style are open.
-  On an arm64 Mac with Xcode, verify the pinned archive, build the stock
-  helper layout with sandbox enabled, port the hidden observation callbacks
-  to the AppKit entry point and verify nested signatures before launch.
+  The subsequent AppKit control verified the nested ad hoc seals and
+  recorded one GPU, two utility and three renderer processes per trial.
+  Successful initialization of the CEF sandbox before library loading in
+  each helper is a narrower observation than an effective OS policy check.
   Keep the Mac Edge hold separate.
 
 Sampling can miss a short-lived child. A missing required role fails the run.
 This does not establish a complete process census, utility sandbox policy,
 network isolation, keyboard routing through the OS, profile separation,
-tab control, session recovery or a shipping package. ENG-01 remains open
-on macOS and the host choice remains open on both platforms.
+complete tab control, session recovery or a shipping package. The host
+choice remains open on both platforms.

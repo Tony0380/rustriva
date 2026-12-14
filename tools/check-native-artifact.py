@@ -93,6 +93,9 @@ def check_case(exe, mode, filename, expected, *, failure=False):
     actual = (result.returncode, result.stdout, result.stderr)
     wanted = (1, b"", line) if failure else (0, line, b"")
     require(actual == wanted, "Unexpected inspector exit or output")
+    # Only the exact, known synthetic output can enter a report.
+    return {"exit": result.returncode, "stdout": result.stdout.decode("ascii"),
+            "stderr": result.stderr.decode("ascii")}
 
 
 def check_inspector(source, checksum):
@@ -104,15 +107,19 @@ def check_inspector(source, checksum):
         require(digest(exe) == checksum, "Inspector copy mismatch")
         for filename in ("favorites.html", "session-v1.json"):
             shutil.copyfile(ROOT / "fixtures" / filename, work / filename)
-        check_case(exe, "favorites", "favorites.html", "folders=3 favorites=4 skipped_links=1")
-        check_case(exe, "session", "session-v1.json",
-                   "windows=2 labeled_windows=1 groups=1 tabs=4 pinned=1")
         (work / "canary-name.json").write_bytes(b'{"version":1,"windows":"canary-value"}')
-        check_case(exe, "session", "canary-name.json",
-                   "Expected a valid Rustriva session file.", failure=True)
-        check_case(exe, "favorites", "canary-missing.html",
-                   "Could not open the input file.", failure=True)
+        cases = {
+            "favorites": check_case(exe, "favorites", "favorites.html",
+                                    "folders=3 favorites=4 skipped_links=1"),
+            "session": check_case(exe, "session", "session-v1.json",
+                                  "windows=2 labeled_windows=1 groups=1 tabs=4 pinned=1"),
+            "malformed": check_case(exe, "session", "canary-name.json",
+                                    "Expected a valid Rustriva session file.", failure=True),
+            "missing": check_case(exe, "favorites", "canary-missing.html",
+                                  "Could not open the input file.", failure=True),
+        }
         require(digest(exe) == checksum, "Inspector changed during execution")
+        return cases
 
 
 def main(args):
@@ -126,8 +133,7 @@ def main(args):
             "Expected standard local build outputs")
     report["browser_debug_sha256"] = digest(binary, host)
     report["inspector_release_sha256"] = digest(inspector, host)
-    check_inspector(inspector, report["inspector_release_sha256"])
-    report["inspector"] = "passed favorites, session, malformed and missing input"
+    report["inspector"] = check_inspector(inspector, report["inspector_release_sha256"])
     print(json.dumps(report, sort_keys=True))
 
 

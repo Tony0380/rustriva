@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import struct
 from subprocess import CompletedProcess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -64,6 +65,28 @@ class NativeArtifactTest(unittest.TestCase):
             with patch.object(check, "run", return_value=CompletedProcess([], code, out, err)):
                 with self.assertRaises(check.CheckFailed):
                     check.check_case(Path("inspector"), "session", "input", "tabs=4")
+
+    def test_external_inspector_records_only_the_four_verified_cases(self):
+        outputs = {
+            "favorites": (0, "folders=3 favorites=4 skipped_links=1\n", ""),
+            "session": (0, "windows=2 labeled_windows=1 groups=1 tabs=4 pinned=1\n", ""),
+            "malformed": (1, "", "Expected a valid Rustriva session file.\n"),
+            "missing": (1, "", "Could not open the input file.\n"),
+        }
+        results = [CompletedProcess([], code, out.encode(), err.encode())
+                   for code, out, err in outputs.values()]
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(check, "run", side_effect=results) as run):
+            source = Path(directory) / "synthetic-inspector"
+            source.write_bytes(b"synthetic")
+            cases = check.check_inspector(source, check.digest(source))
+        self.assertEqual(cases, {name: {"exit": code, "stdout": out, "stderr": err}
+                                 for name, (code, out, err) in outputs.items()})
+        self.assertEqual([call.args[0][1:] for call in run.call_args_list], [
+            ["favorites", "favorites.html"], ["session", "session-v1.json"],
+            ["session", "canary-name.json"], ["favorites", "canary-missing.html"],
+        ])
+        self.assertFalse(run.call_args.args[1].exists())
 
     def test_ci_rejects_mismatched_host_toolchain_and_revision(self):
         env = {"GITHUB_ACTIONS": "true", "RUNNER_ARCH": "ARM64", "RUSTUP_TOOLCHAIN": "1.100.1",

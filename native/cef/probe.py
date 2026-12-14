@@ -227,7 +227,16 @@ def mac_roles(lines, parent):
 
 def sample_helpers(pid):
     if sys.platform == "darwin":
-        output = command(["/bin/ps", "-axww", "-o", "ppid=,command="],
+        # Select this trial's children before requesting any command lines.
+        selected = subprocess.run(["/usr/bin/pgrep", "-P", str(pid)],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  timeout=10)
+        if selected.returncode == 1:
+            return Counter()
+        children = selected.stdout.decode("ascii").split()
+        require(selected.returncode == 0 and children and all(p.isdigit() for p in children),
+                "macOS child enumeration failed")
+        output = command(["/bin/ps", "-ww", "-p", ",".join(children), "-o", "ppid=,command="],
                          "macOS helper sample", timeout=10)
         return mac_roles(output.decode("utf-8", "replace"), pid)
     # Only emit role names for this run. Never return command lines or paths.
