@@ -1,10 +1,10 @@
 use std::{convert::Infallible, net::Ipv4Addr, sync::Arc, time::Duration};
 
-use http_body_util::{BodyExt, Empty, combinators::BoxBody};
+use http_body_util::{BodyExt, Empty, Limited, combinators::BoxBody};
 use hyper::{
     Request, Response, StatusCode,
     body::Bytes,
-    header::{AUTHORIZATION, HOST, HeaderValue, ORIGIN, WWW_AUTHENTICATE},
+    header::{AUTHORIZATION, EXPECT, HOST, HeaderValue, ORIGIN, WWW_AUTHENTICATE},
     server::conn::http1,
     service::service_fn,
 };
@@ -60,6 +60,14 @@ impl Endpoint {
         mut request: Request<hyper::body::Incoming>,
     ) -> Result<Reply, Infallible> {
         if let Err(status) = self.check(&mut request) {
+            // A client may write its JSON after the headers. Closing a
+            // nonpersistent socket with unread data can erase the 401/403
+            // on Windows. Discard bounded input without parsing it or
+            // dispatching it. Never invite an Expect client to send data.
+            if !request.headers().contains_key(EXPECT) {
+                let body = Limited::new(request.into_body(), MAX_REQUEST_BYTES);
+                let _ = timeout(Duration::from_secs(2), body.collect()).await;
+            }
             let mut response = Response::new(Empty::new().boxed());
             *response.status_mut() = status;
             if status == StatusCode::UNAUTHORIZED {

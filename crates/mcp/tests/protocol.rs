@@ -231,6 +231,37 @@ fn post(addr: SocketAddr, host: &str, headers: &str, body: Value) -> (u16, Strin
     (status, data.to_owned())
 }
 
+// A normal client can send the header and the JSON in separate TCP writes.
+// On Windows, closing with unread bytes can reset the response stream.
+fn split_post(addr: SocketAddr, headers: &str, expected: u16) {
+    let mut socket = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).unwrap();
+    socket.set_nodelay(true).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let body = initialize().to_string();
+    write!(
+        socket,
+        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\n{headers}Content-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .unwrap();
+    // The rejection is already decided, but a bounded body is still in flight.
+    let error = socket.peek(&mut [0]).unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ));
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    socket.write_all(body.as_bytes()).unwrap();
+    let mut reply = String::new();
+    socket.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with(&format!("HTTP/1.1 {expected} ")));
+    assert!(reply.ends_with("\r\n\r\n"));
+}
+
 #[test]
 fn loopback_http_authenticates_and_dispatches() {
     let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -247,6 +278,8 @@ fn loopback_http_authenticates_and_dispatches() {
     let host = addr.to_string();
     let auth = format!("Authorization: Bearer {token}\r\n");
     assert_eq!(post(addr, &host, "", initialize()).0, 401);
+    split_post(addr, "", 401);
+    split_post(addr, &format!("{auth}Origin: null\r\n"), 403);
     assert_eq!(
         post(addr, &host, "Authorization: Bearer wrong\r\n", initialize()).0,
         401
