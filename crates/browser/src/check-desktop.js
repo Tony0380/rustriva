@@ -145,6 +145,42 @@ let desktopAssertion = 0;
         === ids.map(id => "tab-" + id).join(",");
     const samePages = () => state.tabs.length === 3 && state.tabs[0].id === blank
         && state.tabs.slice(1).every(tab => tab.address === url);
+    const issued = new Set([blank, first, second]);
+    const checkTabs = async locale => {
+        const italian = locale === "it";
+        const add = get("add");
+        check(85, () => state.regular && state.profile === 2
+            && add.getAttribute("aria-label") === (italian ? "Apri una nuova scheda" : "Open a new tab"));
+        add.click();
+        await wait(86, () => state.tabs.length === 4 && !state.live && !issued.has(state.active));
+        const created = state.active;
+        issued.add(created);
+        const order = ids => tabIds() === ids.join(",") && shown(ids)
+            && state.tabs.filter(item => item.id === first || item.id === second)
+                .every(item => item.address === url && item.group === null)
+            && state.tabs.find(item => item.id === created)?.address === null;
+        check(86, () => order([blank, first, second, created]) && selected(created));
+        get("tab-" + first).click();
+        await wait(87, () => state.live && selected(first) && order([blank, first, second, created]));
+        get("tab-" + created).click();
+        await wait(88, () => !state.live && selected(created));
+
+        get("actions-" + created).click();
+        const left = get("move-left");
+        check(89, () => !left.disabled
+            && left.getAttribute("aria-label") === (italian ? "Sposta scheda a sinistra" : "Move tab left"));
+        left.click();
+        await wait(89, () => order([blank, first, created, second]) && selected(created) && !state.live);
+        get("actions-" + created).click();
+        const right = get("move-right");
+        check(90, () => !right.disabled
+            && right.getAttribute("aria-label") === (italian ? "Sposta scheda a destra" : "Move tab right"));
+        right.click();
+        await wait(90, () => order([blank, first, second, created]) && selected(created) && !state.live);
+
+        get("close-" + created).click();
+        await wait(91, () => tabIds() === before && selected(active) && loaded() && samePages());
+    };
     const checkGroup = async locale => {
         const italian = locale === "it";
         const name = "Fixture pages";
@@ -230,6 +266,7 @@ let desktopAssertion = 0;
         await wait(assertion, () => confirmed() && !get("daily-settings-body").hasAttribute("aria-busy"));
     };
     for (const locale of [language, otherLanguage]) {
+        stage("settings");
         await switchLanguage(30, locale);
         openDaily();
         await wait(31, () => daily.open && document.activeElement === get("daily-settings-title"));
@@ -284,6 +321,8 @@ let desktopAssertion = 0;
         await wait(57, () => tabIds() === before && state.active === active && loaded());
 
         await checkGroup(locale);
+        stage("tabs");
+        await checkTabs(locale);
     }
     await switchLanguage(45, language);
     check(46, () => before === tabIds() && state.active === active && loaded());

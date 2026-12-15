@@ -311,6 +311,8 @@ pub fn run(options: Options) -> Result<(), String> {
         Some(Check::DesktopSeed(port)) => return recovery::desktop_seed(port),
         Some(Check::Desktop(port)) => return recovery::desktop(port),
         Some(Check::DailyModes(port)) => return recovery::daily_modes(port),
+        Some(Check::DailyContent(port)) => return recovery::daily_content(port),
+        Some(Check::LiveWorkspaces(port)) => return recovery::live_workspaces(port),
         Some(Check::Surfaces(port)) => return recovery::surfaces(port),
         Some(Check::Profiles { port, visible }) => return privacy::run(port, visible),
         Some(Check::Recovery(port)) => return recovery::run(port),

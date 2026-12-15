@@ -65,16 +65,16 @@ def fixture_stage_error(stderr):
         line = line.removeprefix(b"Rustriva: ")
         if re.fullmatch(
             rb"Desktop verification timed out\. stage="
-            rb"(toolbar-ready|first-title|start-controls|favorites|about|update-fixture|settings|restore)",
+            rb"(toolbar-ready|first-title|start-controls|favorites|about|update-fixture|settings|tabs|restore)",
             line,
         ):
             return line.decode("ascii")
         match = re.fullmatch(
             rb"Desktop toolbar check failed\. stage="
-            rb"(start-controls|favorites|about|update-fixture|settings) assertion=([0-9]{1,2})",
+            rb"(start-controls|favorites|about|update-fixture|settings|tabs) assertion=([0-9]{1,2})",
             line,
         )
-        if match and int(match[2]) <= 84:
+        if match and int(match[2]) <= 91:
             return line.decode("ascii")
     return None
 

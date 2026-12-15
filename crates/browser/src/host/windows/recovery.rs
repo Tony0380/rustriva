@@ -7,18 +7,21 @@ use std::{
     process::{Command, Stdio},
 };
 
+mod content;
 #[cfg(target_os = "macos")]
 mod focus;
 mod modes;
 mod startup;
+mod workspaces;
 
-pub(in crate::host) use modes::daily_modes;
+pub(super) use content::search_target;
+pub(in crate::host) use {content::daily_content, modes::daily_modes, workspaces::live_workspaces};
 
-const DESKTOP_STAGES: [&str; 4] = ["favorites", "about", "update-fixture", "settings"];
+const DESKTOP_STAGES: [&str; 5] = ["favorites", "about", "update-fixture", "settings", "tabs"];
 const DESKTOP_FAILURE: &str = "Desktop toolbar check failed.";
 
 fn desktop_assertion(raw: &str) -> Option<u8> {
-    raw.parse().ok().filter(|id| (0..=84).contains(id))
+    raw.parse().ok().filter(|id| (0..=91).contains(id))
 }
 
 pub(super) enum Scenario {
@@ -40,6 +43,8 @@ pub(super) enum Scenario {
         policy: Policy,
         probe: modes::Probe,
     },
+    DailyContent(content::Probe),
+    LiveWorkspaces(workspaces::Probe),
     Surfaces {
         port: u16,
         started: bool,
@@ -218,6 +223,7 @@ impl Scenario {
             Self::Desktop { stage, .. } => stage.unwrap_or("start-controls"),
             Self::Restart { .. } => "restore",
             Self::Startup(probe) => return probe.deadline_error(),
+            Self::LiveWorkspaces(probe) => return probe.deadline_error(),
             _ => "fixture",
         };
         format!("Desktop verification timed out. stage={stage}")
@@ -233,6 +239,9 @@ impl Scenario {
         match self {
             Self::Regular { external, .. } => external.clone(),
             Self::Desktop { port, .. } => Some(format!("http://127.0.0.1:{port}/favorite")),
+            Self::DailyContent(probe) => {
+                Some(format!("http://127.0.0.1:{}/daily-content", probe.port))
+            }
             Self::Surfaces { port, .. } => {
                 Some(format!("http://127.0.0.1:{port}/article?sample=1#heading"))
             }
@@ -250,6 +259,14 @@ impl Scenario {
             | Self::Restore { port: p, .. }
             | Self::Open { port: p, .. } => Some(*p),
             Self::Startup(probe) => Some(probe.port),
+            Self::DailyContent(probe) => Some(probe.port),
+            Self::LiveWorkspaces(probe) => Some(probe.port),
+        }
+    }
+    pub(super) fn search_port(&self) -> Option<u16> {
+        match self {
+            Self::DailyContent(probe) => Some(probe.port),
+            _ => None,
         }
     }
     pub(super) fn import_port(&self) -> Option<u16> {
@@ -273,6 +290,8 @@ impl Scenario {
             Self::Restart { seen, .. } if seen.len() == 2 => Ok(()),
             Self::Regular { .. } | Self::Desktop { done: true, .. } => Ok(()),
             Self::DailyModes { probe, .. } if probe.done() => Ok(()),
+            Self::DailyContent(probe) if probe.done() => Ok(()),
+            Self::LiveWorkspaces(probe) if probe.done() => Ok(()),
             Self::Startup(probe) => probe.finish(),
             Self::Surfaces {
                 projected: true,
@@ -317,6 +336,8 @@ impl Scenario {
         match self {
             Self::Regular { .. } => {}
             Self::DailyModes { probe, .. } => return probe.step(b, target, key, text),
+            Self::DailyContent(probe) => return probe.step(b, key, text),
+            Self::LiveWorkspaces(probe) => return probe.step(b, target, key, text),
             Self::Startup(probe) => return probe.intercept(b, key, text),
             Self::Surfaces {
                 started,
@@ -727,6 +748,7 @@ fn desktop_roundtrip(dir: &Path, port: u16) -> Result {
             "about",
             "update-fixture",
             "settings",
+            "tabs",
         ] {
             let timeout = format!("Desktop verification timed out. stage={stage}");
             if errors.contains(&timeout) {

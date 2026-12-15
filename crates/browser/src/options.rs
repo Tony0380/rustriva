@@ -8,6 +8,8 @@ pub enum Check {
     Toolbar,
     Desktop(u16),
     DailyModes(u16),
+    DailyContent(u16),
+    LiveWorkspaces(u16),
     Surfaces(u16),
     DesktopSeed(u16),
     Engine(u16),
@@ -176,6 +178,8 @@ impl Options {
                     flag.as_str(),
                     "--check-desktop"
                         | "--check-daily-modes"
+                        | "--check-daily-content"
+                        | "--check-live-workspaces"
                         | "--check-desktop-surfaces"
                         | "--check-desktop-seed"
                         | "--check-recovery"
@@ -194,6 +198,8 @@ impl Options {
                     "--check-desktop-seed" => Check::DesktopSeed(port),
                     "--check-desktop" => Check::Desktop(port),
                     "--check-daily-modes" => Check::DailyModes(port),
+                    "--check-daily-content" => Check::DailyContent(port),
+                    "--check-live-workspaces" => Check::LiveWorkspaces(port),
                     "--check-desktop-surfaces" => Check::Surfaces(port),
                     "--check-open" => Check::Open(port),
                     "--check-profiles" | "--check-profiles-visible" => Check::Profiles {
