@@ -82,8 +82,8 @@ class FixtureTests(unittest.TestCase):
     def test_native_stage_error_accepts_only_fixed_fields(self):
         classify = trust.desktop["fixture_stage_error"]
         self.assertEqual(
-            classify(b"Raw stack omitted\nRustriva: Desktop toolbar check failed. stage=settings assertion=44\n"),
-            "Desktop toolbar check failed. stage=settings assertion=44",
+            classify(b"Raw stack omitted\nRustriva: Desktop toolbar check failed. stage=settings assertion=84\n"),
+            "Desktop toolbar check failed. stage=settings assertion=84",
         )
         self.assertEqual(
             classify(b"Rustriva: Desktop verification timed out. stage=restore\r\n"),
@@ -91,7 +91,7 @@ class FixtureTests(unittest.TestCase):
         )
         for line in (
             b"Desktop toolbar check failed. stage=custom assertion=1",
-            b"Desktop toolbar check failed. stage=settings assertion=47",
+            b"Desktop toolbar check failed. stage=settings assertion=85",
             b"Desktop toolbar check failed. stage=settings assertion=44 extra",
             b"Desktop verification timed out. stage=custom",
         ):

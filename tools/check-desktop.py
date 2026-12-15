@@ -74,7 +74,7 @@ def fixture_stage_error(stderr):
             rb"(start-controls|favorites|about|update-fixture|settings) assertion=([0-9]{1,2})",
             line,
         )
-        if match and int(match[2]) <= 46:
+        if match and int(match[2]) <= 84:
             return line.decode("ascii")
     return None
 
