@@ -250,6 +250,11 @@ class Site(profiles.Site):
             print(f"First cookie mismatch: route={route} stage={stage} observed={observed}")
         for error in (b"Desktop verification timed out.", b"Desktop toolbar check failed.",
                       b"AppKit did not move focus into the address bar.",
+                      b"AppKit fixture window did not become key.",
+                      b"AppKit content input did not receive focus.",
+                      b"AppKit F6 did not reach the shortcut router.",
+                      b"AppKit F6 lost its active projection.",
+                      b"AppKit toolbar did not become first responder.",
                       b"Web content did not receive focus.", b"Profile isolation check timed out.",
                       b"Cannot attach browser keyboard controls.",
                       b"The desktop writer failed to exit cleanly."):

@@ -84,6 +84,11 @@ def check(executable, server, home):
     expected = (b"PASS: profile 2, two explicit opens, favorites, two windows, "
                 b"moved workspace, 50 tabs and restart")
     for cause in (b"AppKit did not move focus into the address bar.",
+                  b"AppKit fixture window did not become key.",
+                  b"AppKit content input did not receive focus.",
+                  b"AppKit F6 did not reach the shortcut router.",
+                  b"AppKit F6 lost its active projection.",
+                  b"AppKit toolbar did not become first responder.",
                   b"Web content did not receive focus.", b"Desktop verification timed out.",
                   b"Desktop toolbar check failed.", b"Cannot attach browser keyboard controls.",
                   b"Reopened desktop toolbar mismatch.", b"The desktop writer failed to exit cleanly."):

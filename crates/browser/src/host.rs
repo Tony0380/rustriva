@@ -52,6 +52,10 @@ enum Message {
     Agent(Action, Reply, Instant),
     Changed(u32),
     Shortcut(u32, Arc<Activation>, u64, &'static str),
+    #[cfg(target_os = "macos")]
+    FixtureContentFocus(bool),
+    #[cfg(target_os = "macos")]
+    FixtureToolbarFocus(bool),
     Visited(u32, Arc<Activation>, String),
     ReaderResult {
         id: u32,
@@ -569,6 +573,19 @@ fn desktop(options: Options, dir: &std::path::Path, policy: Policy) -> Result<()
 }
 
 impl Host {
+    fn accepts_shortcut(&self, id: u32, token: &Arc<Activation>, stamp: u64) -> bool {
+        self.visible == Some(id)
+            && self.views.contains_key(&id)
+            && self.session.tab().id == id
+            && !self.dialog()
+            && self.activation.allows(stamp)
+            && self.persistence == "applied"
+            && self
+                .shortcuts
+                .get(&id)
+                .is_some_and(|current| Arc::ptr_eq(current, token))
+    }
+
     fn dialog(&self) -> bool {
         self.import_dialog || self.favorites_dialog || self.desktop_dialog || self.about_open
     }
@@ -1085,23 +1102,15 @@ impl Host {
             }
             Message::OpenImport(_) => self.import_result(json!({"kind":"error","error":"policy"})),
             Message::Shortcut(id, token, stamp, name) => {
-                if self.visible == Some(id)
-                    && self.views.contains_key(&id)
-                    && self.session.tab().id == id
-                    && !self.dialog()
-                    && self.activation.allows(stamp)
-                    && self.persistence == "applied"
-                    && self
-                        .shortcuts
-                        .get(&id)
-                        .is_some_and(|current| Arc::ptr_eq(current, &token))
-                {
+                if self.accepts_shortcut(id, &token, stamp) {
                     let _ = self.toolbar.focus();
                     let _ = self
                         .toolbar
                         .evaluate_script(&format!("if (state?.intent === '{}' && state.active === {id}) window.browserShortcut?.({})", self.intent, json!(name)));
                 }
             }
+            #[cfg(target_os = "macos")]
+            Message::FixtureContentFocus(_) | Message::FixtureToolbarFocus(_) => {}
             Message::ReaderResult { .. }
             | Message::Update(_)
             | Message::Visited(..)

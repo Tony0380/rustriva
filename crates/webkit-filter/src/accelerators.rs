@@ -30,7 +30,7 @@ fn shortcut(
 }
 
 #[cfg(target_os = "macos")]
-pub use appkit::{dispatch_fixture_key, install};
+pub use appkit::{dispatch_fixture_key, fixture_first_responder, install};
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
@@ -47,6 +47,24 @@ mod appkit {
     use wry::{WebView, WebViewExtMacOS};
 
     struct Monitor(Retained<AnyObject>);
+
+    fn belongs_to_view(responder: &NSView, view: &NSView) -> bool {
+        ptr::eq(responder, view) || responder.isDescendantOf(view)
+    }
+
+    /// Observe the real responder in the fixture window, including WebKit's child view.
+    pub fn fixture_first_responder(view: &WebView) -> bool {
+        let native = view.webview();
+        native.window().is_some_and(|window| {
+            window.isKeyWindow()
+                && !native.isHiddenOrHasHiddenAncestor()
+                && window.firstResponder().is_some_and(|responder| {
+                    responder
+                        .downcast_ref::<NSView>()
+                        .is_some_and(|responder| belongs_to_view(responder, &native))
+                })
+        })
+    }
 
     impl Drop for Monitor {
         fn drop(&mut self) {
@@ -85,7 +103,7 @@ mod appkit {
         }
         let responder = window.firstResponder()?;
         let focused = responder.downcast_ref::<NSView>()?;
-        if !ptr::eq(focused, Retained::as_ptr(&view)) && !focused.isDescendantOf(&view) {
+        if !belongs_to_view(focused, &view) {
             return None;
         }
         let letter = if command {
@@ -109,12 +127,7 @@ mod appkit {
         use objc2_foundation::NSString;
         let native = view.webview();
         let window = native.window().ok_or("Missing fixture window.")?;
-        let responder = window.firstResponder().ok_or("Missing first responder.")?;
-        if !window.isKeyWindow()
-            || !responder
-                .downcast_ref::<NSView>()
-                .is_some_and(|v| v.isDescendantOf(&native))
-        {
+        if !fixture_first_responder(view) {
             return Err("Web content did not receive focus.");
         }
         let text = NSString::from_str("\u{f709}");
