@@ -18,6 +18,9 @@ import uuid
 import zipfile
 
 
+RECOVERY_BENCH = Path(__file__).resolve().parents[1] / "bench" / "restore_workload.py"
+
+
 @contextmanager
 def locked_on_windows(path, sharing):
     from ctypes import wintypes
@@ -148,18 +151,18 @@ def qualify(archive, expected_sha, setup, setup_sha, receipt):
         require(sorted(source.namelist()) == sorted(tool["FILES"]), "Unexpected portable file inventory.")
 
     recovery = runpy.run_path(str(Path(__file__).with_name("check-package-launch.py")))
-    bench = Path(__file__).resolve().parents[1] / "bench" / "restore_workload.py"
-    harness = runpy.run_path(str(bench))
+    harness = runpy.run_path(str(RECOVERY_BENCH))
     startup = harness["startup"]
     installed = root / "versions" / version / "rustriva.exe"
     profile.mkdir()
     fixture = profile / "synthetic-uninstall-fixture.txt"
     try:
         fixture.write_bytes(b"synthetic Rustriva uninstall fixture\n")
-        with startup.temporary_profile() as directory:
+        with startup.temporary_profile() as runtime, startup.temporary_profile() as directory:
+            installer_env = {**os.environ, "TEMP": runtime, "TMP": runtime}
             scratch = Path(directory).resolve(strict=True)
             try:
-                call(setup, os.environ)
+                call(setup, installer_env)
                 verify_install(archive, version, root, shortcut, key_path, marker)
                 binary_sha = metadata["binaries"]["rustriva.exe"]
                 require(digest(installed) == binary_sha, "Wrong installed browser SHA-256.")
@@ -170,12 +173,13 @@ def qualify(archive, expected_sha, setup, setup_sha, receipt):
             finally:
                 if uninstaller.is_file():
                     # The exact setup registered this executable after the empty-runner preflight.
-                    call(uninstaller, os.environ)
+                    call(uninstaller, installer_env)
                     wait_for_uninstall(root, shortcut, key_path)
             require(recovery["read_graph"](graph) == before, "Uninstall changed the test browsing profile.")
             require(fixture.read_bytes() == b"synthetic Rustriva uninstall fixture\n",
                     "Uninstall changed the synthetic default-location profile.")
         require(not os.path.lexists(scratch), "The isolated recovery home remained after the check.")
+        require(not os.path.lexists(runtime), "The isolated installer temporary directory remained.")
         wait_for_uninstall(root, shortcut, key_path)
         require(not os.path.lexists(pending_shortcut), "The temporary shortcut survived uninstall.")
     finally:
@@ -212,7 +216,7 @@ def build(archive, sha, output, nsis_zip, test_id):
     return output / "Rustriva-Windows-x64-TEST-Setup.exe"
 
 
-def exercise(archive, expected_sha, nsis_zip, upgrade_archive, upgrade_sha):
+def exercise(archive, expected_sha, nsis_zip, upgrade_archive, upgrade_sha, runtime):
     import winreg
 
     tool = runpy.run_path(str(Path(__file__).with_name("install-windows-preview.py")))
@@ -220,7 +224,7 @@ def exercise(archive, expected_sha, nsis_zip, upgrade_archive, upgrade_sha):
     require(digest(archive) == expected_sha, "Incorrect baseline ZIP SHA-256.")
     base = read_build(archive)["version"]
     test_id = uuid.uuid4().hex
-    root = Path(tempfile.gettempdir()) / f"RustrivaInstallerTest-{test_id}"
+    root = runtime / f"RustrivaInstallerTest-{test_id}"
     key_path = rf"Software\RustrivaInstallerTest-{test_id}"
     require(not root.exists(), "The isolated setup directory already exists.")
     shortcut = root / "Shortcuts" / "Rustriva.lnk"
@@ -271,7 +275,8 @@ def exercise(archive, expected_sha, nsis_zip, upgrade_archive, upgrade_sha):
             fixture.write_bytes(b"synthetic Rustriva 0.8.0 profile\n")
             roaming = work / "Roaming App Data"
             roaming.mkdir()
-            environment = {**os.environ, "LOCALAPPDATA": str(profile.parent), "APPDATA": str(roaming)}
+            environment = {**os.environ, "LOCALAPPDATA": str(profile.parent), "APPDATA": str(roaming),
+                           "TEMP": str(runtime), "TMP": str(runtime)}
             call(old_setup, environment)
             verify(archive, base)
             call(old_setup, environment)
@@ -340,7 +345,11 @@ def main():
             parser.error("--production-setup, --setup-sha256 and --receipt must be provided together")
         qualify(args.archive, args.sha256, args.production_setup.resolve(), args.setup_sha256, args.receipt)
     else:
-        exercise(args.archive, args.sha256, args.nsis_zip, args.upgrade_archive, args.upgrade_sha256)
+        startup = runpy.run_path(str(RECOVERY_BENCH))["startup"]
+        with startup.temporary_profile() as directory:
+            exercise(args.archive, args.sha256, args.nsis_zip, args.upgrade_archive, args.upgrade_sha256,
+                     Path(directory))
+        require(not os.path.lexists(directory), "The isolated installer temporary directory remained.")
 
 
 if __name__ == "__main__":
