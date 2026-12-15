@@ -70,6 +70,7 @@ class Sequence:
         )
         self.documents = self.verified = self.with_cookie = self.without_cookie = 0
         self.cookie_mismatches = 0
+        self.first_cookie_mismatch = None
 
     def observe(self, path, cookies):
         require(self.verified < len(self.cases), "Extra request")
@@ -79,6 +80,17 @@ class Sequence:
         require(path == ("/verified" if receipt else "") + route, "Unexpected request sequence")
         if cookies != ([] if expected is None else [KEY + "=" + expected]):
             self.cookie_mismatches += 1
+            if self.first_cookie_mismatch is None:
+                # Most importantly distinguish absent data from data crossing
+                # a profile boundary. Never log the cookie or its value.
+                allowed = {KEY + "=" + value for value in self.markers}
+                if not cookies:
+                    observed = "absent"
+                elif len(cookies) == 1 and cookies[0] in allowed:
+                    observed = "other-fixture-profile"
+                else:
+                    observed = "unexpected-header"
+                self.first_cookie_mismatch = (route, "receipt" if receipt else "document", observed)
             raise isolation.IsolationError("Unexpected cookie header")
         if cookies:
             self.with_cookie += 1

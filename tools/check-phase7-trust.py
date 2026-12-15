@@ -225,7 +225,9 @@ class Fixture(profiles.Fixture):
 
     def end_headers(self):
         sequence = self.server.sequence
-        if sequence.scope == "regular" and self.path == "/favorite" and sequence.documents == 2:
+        if (sys.platform == "darwin" and self.path in sequence.audit_paths
+                or sequence.scope == "regular" and self.path == "/favorite"
+                and (sys.platform == "darwin" or sequence.documents == 2)):
             self.send_header("Permissions-Policy", "camera=(), microphone=(), midi=()")
         super().end_headers()
 
@@ -261,6 +263,9 @@ class Site(profiles.Site):
                             if self.counts.get(key))
         print(f"Trust fixture {self.sequence.scope}: exit={result.returncode} "
               f"{self.sequence.summary()} {counters}".rstrip())
+        if self.sequence.first_cookie_mismatch:
+            route, stage, observed = self.sequence.first_cookie_mismatch
+            print(f"First cookie mismatch: route={route} stage={stage} observed={observed}")
         for error in (b"Desktop verification timed out.", b"Desktop toolbar check failed.",
                       b"AppKit did not move focus into the address bar.",
                       b"Web content did not receive focus.", b"Profile isolation check timed out.",
