@@ -6,7 +6,7 @@ import unittest
 import zipfile
 
 from preview_gate import (ARCHIVES, CHECK_JOBS, INSTALLERS, PACK_JOBS, GateError, REPOSITORY, approval,
-                          check_runs, eligible_candidates, verify_archive, verify_candidate)
+                          check_runs, eligible_candidates, load_json, verify_archive, verify_candidate)
 
 
 COMMIT = "a" * 40
@@ -28,6 +28,13 @@ def evidence(platform="windows-x64"):
 
 
 class PreviewGateTests(unittest.TestCase):
+    def test_malformed_evidence_does_not_report_contents(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "installer.json"
+            path.write_bytes(b"Untrusted diagnostic\n{}")
+            with self.assertRaisesRegex(GateError, r"^Malformed JSON evidence receipt: installer\.json$"):
+                load_json(path)
+
     def test_denies_missing_native_upgrade_or_downgrade(self):
         for field in ("native", "upgrade", "downgrade", "rehearsal", "installer"):
             for value in (False, None, "true"):

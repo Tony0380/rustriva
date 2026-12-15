@@ -1,4 +1,7 @@
+from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
+import io
+import json
 from pathlib import Path
 import plistlib
 import subprocess
@@ -16,6 +19,30 @@ SPEC.loader.exec_module(INSTALLER)
 
 
 class MacInstallerTests(unittest.TestCase):
+    def test_native_rollback_pass_stays_out_of_the_installer_json(self):
+        stdout, diagnostics = io.StringIO(), io.StringIO()
+        line = b"PASS: candidate, previous and candidate reopened the same profile with zero fixture requests\n"
+        receipt = {"format": "rustriva-macos-installer-v1", "rollback": True}
+        with (patch.object(INSTALLER.subprocess, "run",
+                           return_value=subprocess.CompletedProcess([], 0, stdout=line, stderr=b"")) as child,
+              redirect_stdout(stdout), redirect_stderr(diagnostics)):
+            INSTALLER.verify_rollback_receipt(Path("previous.app"), Path("installed.app"), Path("rollback.json"))
+            print(json.dumps(receipt))
+        self.assertEqual(json.loads(stdout.getvalue()), receipt)
+        self.assertEqual(diagnostics.getvalue(), line.decode("ascii"))
+        self.assertTrue(child.call_args.kwargs["capture_output"])
+        self.assertTrue(child.call_args.kwargs["check"])
+
+    def test_failed_native_rollback_cannot_be_an_installer_success(self):
+        stdout, diagnostics = io.StringIO(), io.StringIO()
+        failure = subprocess.CalledProcessError(13, ["rollback"])
+        with (patch.object(INSTALLER.subprocess, "run", side_effect=failure),
+              redirect_stdout(stdout), redirect_stderr(diagnostics)):
+            with self.assertRaisesRegex(ValueError, "Native rollback verifier exited 13"):
+                INSTALLER.verify_rollback_receipt(Path("previous.app"), Path("installed.app"), Path("rollback.json"))
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(diagnostics.getvalue(), "")
+
     def test_bad_zip_hash_prevents_unpacking_and_publication(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()

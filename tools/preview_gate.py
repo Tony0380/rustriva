@@ -34,7 +34,10 @@ def require(condition, message):
 
 def load_json(path):
     require(path.is_file() and path.stat().st_size <= 256 * 1024, "Missing or oversized evidence receipt")
-    return json.loads(path.read_bytes())
+    try:
+        return json.loads(path.read_bytes())
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise GateError(f"Malformed JSON evidence receipt: {path.name}") from None
 
 
 def check_runs(checks, packages, check_jobs, package_jobs, commit):
