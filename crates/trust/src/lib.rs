@@ -2,6 +2,7 @@
 use std::{io::Write, sync::Arc};
 
 pub mod policy;
+pub mod replication;
 pub mod routing;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

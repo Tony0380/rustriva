@@ -20,6 +20,7 @@ pub mod favorites;
 pub mod history;
 pub mod import;
 mod profile;
+pub mod replica_log;
 pub use profile::{Command, ProfileCommit, ProfileIntent, ProfileReceipt, ProfileStore, Recovered};
 
 #[derive(Clone, Copy, PartialEq, Eq)]

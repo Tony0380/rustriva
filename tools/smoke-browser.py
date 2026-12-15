@@ -202,8 +202,9 @@ class Client:
         self.stage = "discovery"
         await self.send(method="notifications/initialized")
         listing = await self.request("tools/list")
-        names = {tool["name"] for tool in listing["tools"]}
-        require({f"browser_{name}" for name in TOOLS} <= names, "Missing browser tools")
+        names = [tool["name"] for tool in listing["tools"]]
+        expected = {f"browser_{name}" for name in TOOLS}
+        require(len(names) == len(expected) and set(names) == expected, "Unexpected browser tool list")
 
     async def call(self, tool, **args):
         result = await self.request("tools/call", name=f"browser_{tool}", arguments=args)

@@ -284,6 +284,39 @@
     check(name(get("url")) !== name(get("address")));
     window.render(original);
     check(!get("url").value && !get("address").value && !document.querySelector("main").hidden);
+
+    // Exercise two distinct occurrences of one address without touching the native book.
+    const projection = { ...original,
+        groups: [{ id: 700, name: "Research", color: "blue", collapsed: false }],
+        tabs: original.tabs.map((tab, index) => ({ ...tab, address: saved,
+            pinned: index === 0, group: index === 0 ? null : 700, title: "First projection" })) };
+    window.render(projection);
+    const firstOccurrence = get(`tab-${projection.tabs[0].id}`);
+    const secondOccurrence = get(`tab-${projection.tabs[1].id}`);
+    const firstPin = firstOccurrence.querySelector("svg");
+    const activeActions = get(`actions-${projection.active}`);
+    const activeClose = get(`close-${projection.active}`);
+    secondOccurrence.focus();
+    const renamed = { ...projection, tabs: [projection.tabs[0], { ...projection.tabs[1], title: "New title" }] };
+    window.render(renamed);
+    check(get(firstOccurrence.id) === firstOccurrence && get(secondOccurrence.id) === secondOccurrence);
+    check(firstOccurrence.querySelector("svg") === firstPin && name(firstOccurrence) === "First projection · Scheda 1 di 2 · Fissata");
+    check(document.activeElement === secondOccurrence && secondOccurrence.getAttribute("aria-pressed") === "true");
+    check(name(secondOccurrence) === "New title · Scheda 2 di 2 · Research");
+    check(name(activeActions).includes(name(secondOccurrence)) && name(activeClose).includes(name(secondOccurrence)));
+    activeActions.click();
+    check(get("target").textContent === "Scheda 2 di 2 · New title");
+    const retitled = { ...renamed, tabs: [{ ...renamed.tabs[0], title: "Pinned title" },
+        { ...renamed.tabs[1], title: "Latest title" }] };
+    window.render(retitled);
+    check(name(firstOccurrence).includes("Pinned title · Scheda 1 di 2") && firstOccurrence.querySelector("svg") === firstPin);
+    check(!get("tab-actions").hidden && get("target").textContent === "Scheda 2 di 2 · Latest title");
+    check(name(get("tab-actions")).includes("Latest title") && key("Escape"));
+    window.render({ ...retitled, language: "en", labels: regular.labels });
+    check(get(secondOccurrence.id) !== secondOccurrence);
+    check(name(get(secondOccurrence.id)) === "Latest title · Tab 2 of 2 · Research");
+    window.render(original);
+
     // A third tab distinguishes forward from backward and tests focus after closing.
     check(key("t", primary));
     await wait(() => get("tabs").childElementCount === 3);

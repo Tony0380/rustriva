@@ -1,5 +1,8 @@
 //! The UI thread owns every WebView. Only the local toolbar has an IPC handler.
 mod check;
+mod projection;
+#[cfg(test)]
+mod projection_tests;
 mod windows;
 use windows::recovery;
 mod privacy;
@@ -16,12 +19,15 @@ use crate::{
     workspace::Edit,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use rustriva_desktop::Command;
 use rustriva_mcp::Action;
 use rustriva_trust::policy::Policy;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use std::{
+    cell::RefCell,
     collections::HashMap,
     io::Cursor,
     path::PathBuf,
@@ -50,6 +56,19 @@ enum Message {
     Shell(String),
     Agent(Action, Reply, Instant),
     Changed(u32),
+    PageLoad {
+        id: u32,
+        view: u64,
+        document: u64,
+        finished: bool,
+        coalescer: Arc<projection::ObservationCoalescer>,
+    },
+    TitleHint {
+        id: u32,
+        view: u64,
+        document: u64,
+        coalescer: Arc<projection::ObservationCoalescer>,
+    },
     Shortcut(u32, Arc<Activation>, u64, &'static str),
     Visited(u32, Arc<Activation>, String),
     ReaderResult {
@@ -109,14 +128,16 @@ impl Role {
 /// A view can still exist after the user leaves and returns to a tab. Stamp
 /// the queued native shortcut at receipt, separately from the view lifetime.
 #[derive(Clone, Default)]
-struct Activation(Arc<std::sync::atomic::AtomicU64>);
+struct Activation {
+    stamp: Arc<AtomicU64>,
+}
 
 impl Activation {
     fn current(&self) -> u64 {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
+        self.stamp.load(Ordering::Relaxed)
     }
     fn invalidate(&self) {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.stamp.fetch_add(1, Ordering::Relaxed);
     }
     fn allows(&self, stamp: u64) -> bool {
         self.current() == stamp
@@ -142,6 +163,7 @@ struct Host {
     views: HashMap<u32, WebView>,
     shortcuts: HashMap<u32, Arc<Activation>>,
     activation: Activation,
+    projection: RefCell<projection::HostState>,
     policy: Policy,
     favorites_dialog: bool,
     bookmark: Option<(String, String)>,
@@ -335,8 +357,10 @@ fn toolbar(
     html: &str,
     role: Role,
     temporary: bool,
-) -> Result<WebView, String> {
+) -> Result<(WebView, Arc<AtomicBool>), String> {
     let shell_proxy = route.clone();
+    let ready = Arc::new(AtomicBool::new(false));
+    let ready_on_ipc = ready.clone();
     // Only the initial bundled document may load in the privileged view.
     // WebView2 reports NavigateToString as a data URL, WebKit uses about:blank.
     let initial = std::cell::Cell::new(true);
@@ -350,10 +374,15 @@ fn toolbar(
         })
         .with_ipc_handler(move |request| {
             if request.body().len() <= 16384 {
-                let _ = shell_proxy.send_event(Message::Shell(request.into_body()));
+                let body = request.into_body();
+                if body == "ready" {
+                    ready_on_ipc.store(true, Ordering::Release);
+                }
+                let _ = shell_proxy.send_event(Message::Shell(body));
             }
         })
         .build_as_child(window)
+        .map(|view| (view, ready))
         .map_err(|_| "Cannot start the platform WebView.".into())
 }
 
@@ -403,11 +432,12 @@ fn desktop(options: Options, dir: &std::path::Path, policy: Policy) -> Result<()
         generation: None,
     };
     let role = if agent { Role::Agent } else { Role::Check };
-    let toolbar = toolbar(&window, &mut context, &route, &html, role, true)?;
+    let (toolbar, ready) = toolbar(&window, &mut context, &route, &html, role, true)?;
     let mut host = Host {
         views: HashMap::new(),
         shortcuts: HashMap::new(),
         activation: Activation::default(),
+        projection: RefCell::new(projection::HostState::new(ready)),
         policy,
         favorites_dialog: false,
         bookmark: None,
@@ -561,6 +591,20 @@ fn desktop(options: Options, dir: &std::path::Path, policy: Policy) -> Result<()
 }
 
 impl Host {
+    fn with_projection<R>(&self, f: impl FnOnce(&mut projection::HostState) -> R) -> R {
+        f(&mut self.projection.borrow_mut())
+    }
+
+    #[cfg(test)]
+    fn set_projection_mode(&self, mode: projection::Mode) {
+        self.with_projection(|state| state.set_mode(mode));
+    }
+
+    #[cfg(test)]
+    fn projection_counters(&self) -> projection::Counters {
+        self.with_projection(|state| state.counters())
+    }
+
     fn dialog(&self) -> bool {
         self.import_dialog || self.favorites_dialog || self.desktop_dialog
     }
@@ -620,7 +664,9 @@ impl Host {
             .filter(|_| next.is_some())
             .map(|pair| pair[1])
             .filter(|peer| self.views.contains_key(peer));
-        if self.visible != next || self.secondary != peer {
+        let primary_changed = self.visible != next;
+        let secondary_changed = self.secondary != peer;
+        if primary_changed || secondary_changed {
             self.activation.invalidate();
             for old in [self.visible, self.secondary].into_iter().flatten() {
                 if Some(old) != next
@@ -633,55 +679,65 @@ impl Host {
             self.visible = next;
             self.secondary = peer;
             self.layout();
-            if next.is_some() {
-                // Refresh the page separately from the durable layout projection.
-                let _ = self.proxy.send_event(Message::Changed(id));
-            } else {
-                let _ = self.toolbar.focus();
+            if primary_changed {
+                if next.is_some() {
+                    // Refresh the page separately from the durable layout projection.
+                    let _ = self.proxy.send_event(Message::Changed(id));
+                } else {
+                    let _ = self.toolbar.focus();
+                }
             }
         }
-        let view = self.views.get(&id);
-        let desktop = matches!(self.role, Role::Regular(_)).then(|| {
-            let candidates: Vec<_> = self
-                .session
-                .space()
-                .tabs
-                .iter()
-                .filter(|tab| next.is_some() && tab.id != id && self.views.contains_key(&tab.id))
-                .map(|tab| tab.id)
-                .collect();
-            json!({"vertical": self.features.vertical, "split": peer,
-                   "splitCandidates": candidates, "canRead": next.is_some()})
+        let ready = self.with_projection(|state| {
+            state.retain_views(|tab_id| self.views.contains_key(&tab_id));
+            state.record_render_call();
+            if !state.toolbar_ready() {
+                state.record_deferred_before_ready();
+                return false;
+            }
+            true
         });
-        let locale = &self.session.language;
-        let messages = [
-            Command::Back,
-            Command::Forward,
-            Command::Reload,
-            Command::SubmitAddress,
-            Command::NewTab,
-            Command::CloseTab,
-            Command::CreateBlankWorkspace,
-            Command::OpenWorkspaceMenu,
-        ]
-        .map(|c| c.accessible_name(locale));
-        let state = json!({"space":self.session.space().id,"spaces":self.workspaces()["workspaces"],
-   "tabs":self.session.space().tabs,"active":id,"live":view.is_some(),
-   "groups":self.session.space().groups,"compact":self.policy.compact().unwrap_or(self.session.compact),
-   "compactManaged":self.policy.compact().is_some(),"managed":self.policy.managed(),
-   "favoriteEnabled":matches!(self.role,Role::Regular(_)) && self.policy.favorites(),
-   "canBookmark":self.session.tab().address.is_some() && self.policy.favorites() && matches!(self.role,Role::Regular(_)),
-   "canMoveTab":self.can_move_tab(),"canMoveWorkspace":self.can_move_workspace(),
-   "importsEnabled":self.role.profile().is_ok() && self.policy.imports(),
-   "back":view.is_some_and(|v|v.can_go_back().unwrap_or(false)),
-   "forward":view.is_some_and(|v|v.can_go_forward().unwrap_or(false)),
-   "agent":self.role==Role::Agent,"language":locale,"labels":messages,
-   "intent":(self.intent!=0).then(||self.intent.to_string()),"windowId":self.window_id,"windows":self.window_list,"persistence":self.persistence,
-   "profile":self.role.profile().unwrap_or(0) as u8,"desktop":desktop,
-   "private":self.role==Role::Private,"isolated":self.role==Role::Isolated});
+        if !ready {
+            return Ok(());
+        }
+        let view = self.views.get(&id);
+        let back = view.is_some_and(|v| v.can_go_back().unwrap_or(false));
+        let forward = view.is_some_and(|v| v.can_go_forward().unwrap_or(false));
+        let input = projection::SnapshotInput {
+            session: &self.session,
+            policy: self.policy,
+            role: self.role,
+            features: &self.features,
+            window_id: self.window_id,
+            window_list: &self.window_list,
+            intent: self.intent,
+            persistence: self.persistence,
+            active_id: id,
+            has_active_view: view.is_some(),
+            peer,
+            back,
+            forward,
+            can_move_tab: self.can_move_tab(),
+            can_move_workspace: self.can_move_workspace(),
+        };
+        let script = projection::serialize_toolbar_script(&input, |tab_id| {
+            self.views.contains_key(&tab_id)
+        })?;
+        if self.with_projection(|state| state.should_skip_script(&script)) {
+            return Ok(());
+        }
         self.toolbar
-            .evaluate_script(&format!("window.render?.({state})"))
-            .map_err(|_| FAILED.into())
+            .evaluate_script(&script)
+            .map_err(|_| FAILED.to_owned())?;
+        self.with_projection(|state| state.commit_script(script, id, back, forward));
+        Ok(())
+    }
+
+    fn nav_state_changed(&self, id: u32) -> bool {
+        let view = self.views.get(&id);
+        let back = view.is_some_and(|v| v.can_go_back().unwrap_or(false));
+        let forward = view.is_some_and(|v| v.can_go_forward().unwrap_or(false));
+        self.with_projection(|state| state.nav_changed(id, back, forward))
     }
 
     fn notice(&self, code: &str) {
@@ -692,15 +748,19 @@ impl Host {
 
     fn read_location(&mut self, id: u32) -> bool {
         let Some(location) = self.views.get(&id).and_then(|v| v.url().ok()) else {
+            self.with_projection(|state| state.record_location_read(false));
             return false;
         };
         let Some(tab) = self.session.get_mut(id) else {
+            self.with_projection(|state| state.record_location_read(false));
             return false;
         };
         if !self.access.allows(&location) || tab.address.as_deref() == Some(&location) {
+            self.with_projection(|state| state.record_location_read(false));
             return false;
         }
         tab.address = Some(location);
+        self.with_projection(|state| state.record_location_read(true));
         true
     }
 
@@ -712,6 +772,7 @@ impl Host {
         };
         let read = self.controller.read_title(id);
         let proxy = self.proxy.clone();
+        self.with_projection(|state| state.record_title_read());
         let _ = view.evaluate_script_with_callback("document.title.slice(0, 280)", move |raw| {
             if let Ok(title) = serde_json::from_str::<String>(&raw) {
                 let text = title
@@ -727,13 +788,16 @@ impl Host {
     fn set_title(&mut self, read: Read, title: String) -> bool {
         let id = self.session.tab().id;
         if !self.controller.accept_title(id, &read) {
+            self.with_projection(|state| state.record_title_unchanged_or_stale());
             return false;
         }
-        if let Some(tab) = self.session.get_mut(id)
-            && tab.title != title
-        {
-            tab.title = title;
-            self.render();
+        if let Some(tab) = self.session.get_mut(id) {
+            if tab.title != title {
+                tab.title = title;
+                self.render();
+            } else {
+                self.with_projection(|state| state.record_title_unchanged_or_stale());
+            }
         }
         true
     }
@@ -756,6 +820,16 @@ impl Host {
             let regular = matches!(self.role, Role::Regular(_));
             let token = Arc::new(Activation::default());
             let document = token.clone();
+            let load_doc = token.clone();
+            let title_doc = token.clone();
+            let (view_id, coalescer, mode) = self.with_projection(|state| {
+                let mode = state.mode();
+                state
+                    .register_view(id)
+                    .map(|(view_id, coalescer)| (view_id, coalescer, mode))
+            })?;
+            let load_coalescer = coalescer.clone();
+            let title_coalescer = coalescer;
             #[cfg(target_os = "macos")]
             let history_token = token.clone();
             let builder = content_builder(&mut self.context, self.disposable, store_id(self.role))
@@ -769,61 +843,89 @@ impl Host {
                     true
                 })
                 .with_on_page_load_handler(move |event, url| {
-                    let _ = load.send_event(Message::Changed(id));
+                    let finished = matches!(event, wry::PageLoadEvent::Finished);
+                    let doc = load_doc.current();
+                    if load_coalescer.try_enqueue_load(doc, finished, mode) {
+                        let _ = load.send_event(Message::PageLoad {
+                            id,
+                            view: view_id,
+                            document: doc,
+                            finished,
+                            coalescer: load_coalescer.clone(),
+                        });
+                    }
                     #[cfg(target_os = "macos")]
-                    if regular && matches!(event, wry::PageLoadEvent::Finished) {
+                    if regular && finished {
                         let _ = load.send_event(Message::Visited(id, history_token.clone(), url));
                     }
                     #[cfg(windows)]
-                    let _ = (event, url);
+                    let _ = url;
                 })
                 .with_document_title_changed_handler(move |_| {
-                    let _ = title.send_event(Message::Changed(id));
+                    let doc = title_doc.current();
+                    if title_coalescer.try_enqueue_title(doc, mode) {
+                        let _ = title.send_event(Message::TitleHint {
+                            id,
+                            view: view_id,
+                            document: doc,
+                            coalescer: title_coalescer.clone(),
+                        });
+                    }
                 });
             // Configure native permissions, accelerators and filters before the first load.
-            let view = builder.build_as_child(&self.window).map_err(|_| FAILED)?;
-            if regular {
-                #[cfg(windows)]
-                {
+            let setup = (|| -> Result<WebView, String> {
+                let view = builder.build_as_child(&self.window).map_err(|_| FAILED)?;
+                if regular {
+                    #[cfg(windows)]
+                    {
+                        let route = self.proxy.clone();
+                        let identity = token.clone();
+                        rustriva_webview2_filter::navigation::on_success(&view, move |url| {
+                            let _ = route.send_event(Message::Visited(id, identity.clone(), url));
+                        })
+                        .map_err(|_| "Cannot attach browser history controls.")?;
+                    }
                     let route = self.proxy.clone();
-                    let identity = token.clone();
-                    rustriva_webview2_filter::navigation::on_success(&view, move |url| {
-                        let _ = route.send_event(Message::Visited(id, identity.clone(), url));
+                    let lifetime = token.clone();
+                    let activation = self.activation.clone();
+                    #[cfg(target_os = "macos")]
+                    use rustriva_webkit_filter::accelerators;
+                    #[cfg(windows)]
+                    use rustriva_webview2_filter::accelerators;
+                    accelerators::install(&view, move |name| {
+                        let _ = route.send_event(Message::Shortcut(
+                            id,
+                            lifetime.clone(),
+                            activation.current(),
+                            name,
+                        ));
                     })
-                    .map_err(|_| "Cannot attach browser history controls.")?;
+                    .map_err(|_| "Cannot attach browser keyboard controls.")?;
                 }
-                let route = self.proxy.clone();
-                let lifetime = token.clone();
-                let activation = self.activation.clone();
-                #[cfg(target_os = "macos")]
-                use rustriva_webkit_filter::accelerators;
                 #[cfg(windows)]
-                use rustriva_webview2_filter::accelerators;
-                accelerators::install(&view, move |name| {
-                    let _ = route.send_event(Message::Shortcut(
-                        id,
-                        lifetime.clone(),
-                        activation.current(),
-                        name,
-                    ));
-                })
-                .map_err(|_| "Cannot attach browser keyboard controls.")?;
-            }
-            #[cfg(windows)]
-            if !regular {
-                rustriva_webview2_filter::disable_autofill(&view)
-                    .map_err(|_| "Cannot disable browser autofill.")?;
-            }
-            if self.role == Role::Agent {
-                #[cfg(windows)]
-                crate::network::install(&view, &self.access)?;
-                #[cfg(target_os = "macos")]
-                {
-                    use wry::WebViewExtMacOS;
-                    self.filter.as_ref().ok_or(FAILED)?.install(&view.manager());
+                if !regular {
+                    rustriva_webview2_filter::disable_autofill(&view)
+                        .map_err(|_| "Cannot disable browser autofill.")?;
                 }
-            }
-            view.load_url(&url).map_err(|_| FAILED)?;
+                if self.role == Role::Agent {
+                    #[cfg(windows)]
+                    crate::network::install(&view, &self.access)?;
+                    #[cfg(target_os = "macos")]
+                    {
+                        use wry::WebViewExtMacOS;
+                        self.filter.as_ref().ok_or(FAILED)?.install(&view.manager());
+                    }
+                }
+                view.load_url(&url).map_err(|_| FAILED)?;
+                Ok(view)
+            })();
+            let view = match setup {
+                Ok(view) => view,
+                Err(error) => {
+                    self.with_projection(|state| state.remove_view(id));
+                    return Err(error);
+                }
+            };
             if regular {
                 self.shortcuts.insert(id, token);
             }
@@ -862,6 +964,7 @@ impl Host {
                 self.session.close(id)?;
                 self.views.remove(&id);
                 self.shortcuts.remove(&id);
+                self.with_projection(|state| state.remove_view(id));
             }
             Navigate { url } => self.navigate(&url)?,
             Back | Forward | Reload => {
@@ -1021,6 +1124,7 @@ impl Host {
                     for id in retired {
                         self.views.remove(&id);
                         self.shortcuts.remove(&id);
+                        self.with_projection(|state| state.remove_view(id));
                     }
                     self.render();
                 } else {
@@ -1045,6 +1149,66 @@ impl Host {
                 if self.visible == Some(id) {
                     self.refresh_title(id);
                     self.render();
+                }
+            }
+            Message::PageLoad {
+                id,
+                view,
+                document,
+                finished,
+                coalescer,
+            } => {
+                let (mode, matches) = self.with_projection(|state| {
+                    let mode = state.mode();
+                    let matches = state.matches_view(id, view);
+                    (mode, matches)
+                });
+                let current = coalescer.take_load(document, finished, mode);
+                if !mode.is_baseline() && (!current || !matches || !self.views.contains_key(&id)) {
+                    self.with_projection(|state| state.record_stale_page_load());
+                    return;
+                }
+                self.read_location(id);
+                if self.visible == Some(id) {
+                    if finished || mode.is_baseline() {
+                        self.refresh_title(id);
+                    }
+                    self.render();
+                }
+            }
+            Message::TitleHint {
+                id,
+                view,
+                document,
+                coalescer,
+            } => {
+                let (mode, matches) = self.with_projection(|state| {
+                    let mode = state.mode();
+                    let matches = state.matches_view(id, view);
+                    (mode, matches)
+                });
+                let current = coalescer.take_title(document, mode);
+                if mode.is_baseline() {
+                    self.read_location(id);
+                    if self.visible == Some(id) {
+                        self.refresh_title(id);
+                        self.render();
+                    }
+                    return;
+                }
+                if !current || !matches || !self.views.contains_key(&id) {
+                    self.with_projection(|state| state.record_stale_title());
+                    return;
+                }
+                // Preserve same-document history.pushState + title updates (including
+                // same-address Back/Forward capability flips) without forcing a redundant
+                // toolbar render when only the title changed (set_title renders once verified).
+                let location_changed = self.read_location(id);
+                if self.visible == Some(id) {
+                    self.refresh_title(id);
+                    if location_changed || self.nav_state_changed(id) {
+                        self.render();
+                    }
                 }
             }
             Message::Title(read, title) => {

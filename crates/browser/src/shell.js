@@ -826,17 +826,24 @@ function tabAction(command, args) {
     send(command, { id, ...args });
 }
 
-function tabActions(tab, origin) {
-    if (panel?.row === byId("tab-actions") && panel.id === tab.id) return hidePanel(true);
-    showPanel(byId("tab-actions"), origin, tab.id);
-    // The host can replace a snapshot without rebuilding an unchanged strip.
-    const index = state.tabs.findIndex(t => t.id === tab.id);
+function labelTabTarget(tab, index) {
     const target = byId("target");
     target.textContent = labels.position(index + 1, state.tabs.length) + " · " + tabTitle(tab);
     target.title = target.textContent;
     panel.row.setAttribute("aria-label", labels.tabActions + " · " + target.textContent);
-    byId("tab-" + tab.id).closest(".tab").classList.add("target");
-    if (tab.id === state.active) bar.querySelector(".actions").setAttribute("aria-expanded", "true");
+}
+
+function tabActions(id, origin) {
+    if (panel?.row === byId("tab-actions") && panel.id === id) return hidePanel(true);
+    // Choose the latest snapshot data, even when the row survives a title change.
+    const index = state.tabs.findIndex(t => t.id === id);
+    const tab = state.tabs[index];
+    const pick = byId("tab-" + id);
+    if (!tab || !pick) return;
+    showPanel(byId("tab-actions"), origin, id);
+    labelTabTarget(tab, index);
+    pick.closest(".tab").classList.add("target");
+    if (id === state.active) bar.querySelector(".actions").setAttribute("aria-expanded", "true");
     for (const direction of [-1, 1]) {
         const move = byId(direction < 0 ? "move-left" : "move-right");
         const to = moveIndex(index, direction);
@@ -939,6 +946,50 @@ function visibleTabs() {
     return state.tabs.filter(tab => !hidden.has(tab.group));
 }
 
+function tabAccessibleName(tab, index, group, title) {
+    let name = title + " · " + labels.position(index + 1, state.tabs.length);
+    if (tab.pinned) name += " · " + labels.pinned;
+    if (group) name += " · " + group.name;
+    return name;
+}
+
+// Reuse existing rows only for titles in an unchanged layout and locale.
+// Structural updates still run the complete projection, including drag cleanup.
+function changedTabTitles(previous) {
+    if (previous.length !== state.tabs.length) return null;
+    const changed = [];
+    for (const [index, tab] of state.tabs.entries()) {
+        const old = previous[index];
+        if (tab.id !== old.id || tab.address !== old.address || tab.pinned !== old.pinned
+            || tab.group !== old.group) return null;
+        if (tab.title !== old.title) changed.push(index);
+    }
+    return changed;
+}
+
+function updateTabTitles(indices) {
+    let visibleChanged = false;
+    for (const index of indices) {
+        const tab = state.tabs[index];
+        const group = state.groups.find(g => g.id === tab.group);
+        if (group?.collapsed) continue;
+        const pick = byId("tab-" + tab.id);
+        const text = pick?.querySelector("span");
+        const close = byId("close-" + tab.id);
+        const actions = byId("actions-" + tab.id);
+        if (!text || !close || (tab.id === state.active && !actions)) return tabList(false);
+        const title = tabTitle(tab);
+        const name = tabAccessibleName(tab, index, group, title);
+        text.textContent = title;
+        label(pick, name);
+        label(close, state.labels[5] + " · " + name);
+        if (actions) label(actions, labels.tabActions + " · " + name);
+        if (panel?.id === tab.id && panel.row === byId("tab-actions")) labelTabTarget(tab, index);
+        visibleChanged = true;
+    }
+    if (visibleChanged) updateOverflow();
+}
+
 function tabList(changed) {
     const x = bar.scrollLeft;
     const y = bar.scrollTop;
@@ -952,9 +1003,7 @@ function tabList(changed) {
         if (group && state.tabs[index - 1]?.group !== tab.group) bar.append(groupChip(group, visible));
         if (group?.collapsed) continue;
         const title = tabTitle(tab);
-        let name = title + " · " + labels.position(index + 1, state.tabs.length);
-        if (tab.pinned) name += " · " + labels.pinned;
-        if (group) name += " · " + group.name;
+        const name = tabAccessibleName(tab, index, group, title);
         const box = document.createElement("div");
         const selected = tab.id === state.active;
         box.className = selected ? "tab active" : "tab";
@@ -981,7 +1030,7 @@ function tabList(changed) {
         close.id = "close-" + tab.id;
         box.append(pick);
         if (selected) {
-            const actions = button("", () => tabActions(tab, actions.id), "actions");
+            const actions = button("", () => tabActions(tab.id, actions.id), "actions");
             actions.id = "actions-" + tab.id;
             actions.replaceChildren(document.querySelector(".picker svg").cloneNode(true));
             label(actions, labels.tabActions + " · " + name);
@@ -991,7 +1040,7 @@ function tabList(changed) {
         }
         box.append(close);
         if (panel?.id === tab.id && !byId("tab-actions").hidden) box.classList.add("target");
-        box.oncontextmenu = event => { event.preventDefault(); tabActions(tab, pick.id); };
+        box.oncontextmenu = event => { event.preventDefault(); tabActions(tab.id, pick.id); };
         box.onauxclick = e => { if (e.button === 1) close.click(); };
         bar.append(box);
     }
@@ -1050,14 +1099,14 @@ window.render = next => {
     const languageChanged = next.language !== prev?.language;
     const spacesChanged = JSON.stringify(prev?.spaces) !== JSON.stringify(next.spaces);
     const groupsChanged = JSON.stringify(prev?.groups) !== JSON.stringify(next.groups);
-    const tabsChanged = JSON.stringify(prev?.tabs) !== JSON.stringify(next.tabs);
+    const scopeChanged = prev?.space !== next.space || prev?.profile !== next.profile || prev?.windowId !== next.windowId;
+    const orderChanged = prev?.tabs.some((tab, i) => tab.id !== next.tabs[i]?.id);
     const switchingTabs = changed && bar.contains(document.activeElement)
         && prev?.tabs.some(t => t.id === next.active);
     state = next;
     labels = { ...copy.en, ...copy[next.language] };
     document.documentElement.lang = state.language;
-    if (changed || languageChanged || groupsChanged || spacesChanged
-        || (tabsChanged && prev?.tabs.some((tab, i) => tab.id !== state.tabs[i]?.id))) hidePanel();
+    if (changed || languageChanged || groupsChanged || spacesChanged || scopeChanged || orderChanged) hidePanel();
     if (changed || languageChanged || spacesChanged) workspaceList();
     byId("agent").hidden = !state.agent;
     const oldWidth = windowButton.offsetWidth;
@@ -1077,7 +1126,13 @@ window.render = next => {
     byId("compact").disabled = Boolean(state.compactManaged);
     label(byId("compact"), state.compactManaged ? labels.compact + " · " + labels.managed : labels.compact);
     bar.classList.toggle("compact", state.compact);
-    if (changed || languageChanged || tabsChanged || groupsChanged) tabList(changed);
+    if (!prev || changed || languageChanged || groupsChanged || scopeChanged || prev.labels[5] !== state.labels[5]) {
+        tabList(changed);
+    } else {
+        const titles = changedTabTitles(prev.tabs);
+        if (titles === null || (titles.length && drag)) tabList(false);
+        else updateTabTitles(titles);
+    }
     byId("back").disabled = !state.back;
     byId("forward").disabled = !state.forward;
     byId("reload").disabled = !state.live;
@@ -1242,7 +1297,7 @@ document.addEventListener("keydown", event => {
     if ((event.key === "ContextMenu" || (event.shiftKey && event.key === "F10"))
         && event.target.matches?.("#tabs .choose")) {
         event.preventDefault();
-        tabActions(state.tabs[Number(event.target.closest(".tab").dataset.index)], event.target.id);
+        tabActions(state.tabs[Number(event.target.closest(".tab").dataset.index)].id, event.target.id);
         return;
     }
     if (event.key === "Tab" && event.ctrlKey && !event.metaKey) {

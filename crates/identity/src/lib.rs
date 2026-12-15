@@ -2,6 +2,7 @@
 
 pub mod local;
 pub mod provisioning;
+pub mod replication;
 pub mod synthetic;
 pub mod website;
 

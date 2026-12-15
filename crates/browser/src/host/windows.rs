@@ -226,7 +226,8 @@ impl Browser {
             .build(target)
             .map_err(|_| "Cannot create desktop window.")?;
         let mut context = WebContext::new(Some(dir.join("WebView")));
-        let toolbar = toolbar(&window, &mut context, &route, &self.html, role, disposable)?;
+        let (toolbar, ready) =
+            toolbar(&window, &mut context, &route, &self.html, role, disposable)?;
         let access = match self.test_port {
             Some(port) => Access::Agent([format!("http://127.0.0.1:{port}")].into()),
             None => Access::Regular,
@@ -236,6 +237,7 @@ impl Browser {
             policy: self.policy,
             shortcuts: HashMap::new(),
             activation: Activation::default(),
+            projection: RefCell::new(projection::HostState::new(ready)),
             favorites_dialog: false,
             bookmark: None,
             toolbar,
@@ -457,13 +459,18 @@ impl Browser {
         if c.state() != "applied" {
             return Err(FAILED.into());
         }
-        let mut windows = c.windows().to_vec();
-        let before = &mut windows.iter_mut().find(|(w, _)| *w == id).ok_or(FAILED)?.1;
-        if *before != book {
-            *before = book;
-            c.commit(c.revision(), windows, c.active())?;
-            c.applied(c.revision())?;
+        let windows = c.windows();
+        let index = windows
+            .iter()
+            .position(|(window, _)| *window == id)
+            .ok_or(FAILED)?;
+        if windows[index].1 == book {
+            return Ok(());
         }
+        let mut windows = windows.to_vec();
+        windows[index].1 = book;
+        c.commit(c.revision(), windows, c.active())?;
+        c.applied(c.revision())?;
         Ok(())
     }
 
