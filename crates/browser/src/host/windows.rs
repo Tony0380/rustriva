@@ -847,9 +847,14 @@ impl Browser {
         }
         match raw {
             "window-repair" => {
+                // Repair can give up the writer lock while opening a fresh
+                // connection. Do not retain the old owner's pipe in that gap.
+                #[cfg(windows)]
+                drop(self.profiles.get_mut(&p).ok_or(FAILED)?.link.take());
                 let resolved = self.control(p)?.repair();
                 if self.control(p)?.state() == "saved" {
                     self.project(target, p, true)?;
+                    self.register_link_listener(p);
                 }
                 return resolved;
             }
