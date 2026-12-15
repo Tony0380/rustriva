@@ -176,7 +176,7 @@ byId("confirm").onclick = () => {
 byId("options").onclick = () => {
     showPanel(byId("settings"), "options");
     byId("options").setAttribute("aria-expanded", "true");
-    (byId("settings").querySelector("button:enabled") || byId("cancel")).focus();
+    (byId("settings").querySelector("button:enabled:not([hidden])") || byId("cancel")).focus();
 };
 byId("compact").onclick = () => {
     if (!state.compactManaged) send("compact", { enabled: !state.compact });

@@ -538,9 +538,14 @@ fn desktop(options: Options, dir: &std::path::Path, policy: Policy) -> Result<()
                 return;
             }
             Event::UserEvent(Message::Shell(raw))
-                if matches!(options.check, Some(Check::Toolbar)) && raw == "verified" =>
+                if matches!(options.check, Some(Check::Toolbar))
+                    && matches!(raw.as_str(), "verified" | "toolbar-check-failed") =>
             {
-                result = Ok(());
+                result = if raw == "verified" {
+                    Ok(())
+                } else {
+                    Err("The desktop toolbar asserted an invalid state.".into())
+                };
                 *control = ControlFlow::Exit;
                 return;
             }

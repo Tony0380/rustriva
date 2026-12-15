@@ -294,6 +294,10 @@ dialog button:focus-visible, #duplicate:focus-visible { outline: 2px solid var(-
 
 #updates-dialog { width: min(516px, calc(100vw - 24px)) }
 #updates-dialog footer { flex-wrap: wrap }
+@media (max-width: 620px) {
+  #updates-dialog footer { column-gap: 6px; padding-inline: 12px }
+  #updates-dialog footer > button { padding-inline: 10px; font-size: 12px }
+}
 #updates-body { min-height: 0; padding: 22px 24px 20px; overflow-y: auto; overscroll-behavior: contain }
 #updates-body:focus-visible { outline: 2px solid var(--accent); outline-offset: -4px; border-radius: 12px }
 #updates-heading { display: flex; align-items: center; gap: 14px; margin-bottom: 18px }
