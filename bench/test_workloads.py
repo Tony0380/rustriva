@@ -378,6 +378,25 @@ class Workloads(unittest.IsolatedAsyncioTestCase):
 
 
 class Telemetry(unittest.TestCase):
+    def test_incomplete_measurement_emits_only_fixed_failure_fields(self):
+        out, err = StringIO(), StringIO()
+        report = {"complete": False, "stage": "mcp", "blocks": [{"mcp": [
+            {"requested_tabs": 50, "phase": "shutdown", "error": "timeout", "exit_code": 1,
+             "stderr": "private-canary", "host": {"machine": "private-canary"}},
+        ]}]}
+        with (tempfile.TemporaryDirectory() as root, redirect_stdout(out), redirect_stderr(err),
+              patch.object(bench.sys, "platform", "darwin"),
+              patch.object(bench, "measure", new_callable=AsyncMock, return_value=report)):
+            result = bench.main(["private-canary", "--output", str(Path(root) / "report.json")])
+        self.assertEqual(result, 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(json.loads(err.getvalue().removeprefix("Workload failure ")),
+                         {"phase": "shutdown", "load": 50, "outcome": "timeout", "exit_code": 1})
+        report["blocks"][0]["mcp"][0].update(requested_tabs="private-canary", phase="private-canary",
+                                               error="private-canary", exit_code="private-canary")
+        self.assertEqual(bench.failure_summary(report),
+                         {"phase": "unknown", "load": None, "outcome": "incomplete", "exit_code": None})
+
     def test_existing_or_replaced_report_is_never_claimed(self):
         with tempfile.TemporaryDirectory() as root:
             output = Path(root) / "report.json"

@@ -457,6 +457,33 @@ class Parser(argparse.ArgumentParser):
         super().error("Invalid arguments. See --help.")
 
 
+def failure_summary(report):
+    stage = report.get("stage")
+    row = {}
+    if report["blocks"]:
+        block = report["blocks"][-1]
+        if stage == "engine_check":
+            row = block.get("engine_check", {})
+        elif stage == "mcp" and block["mcp"]:
+            row = block["mcp"][-1]
+    phase_name = row.get("phase", stage)
+    outcome = row.get("error", report.get("error"))
+    load = row.get("requested_tabs")
+    exit_code = row.get("exit_code")
+    return {
+        "phase": phase_name if phase_name in (
+            "prepare", "setup", "launch", "startup", "blank_layout", "navigation", "idle", "retention",
+            "telemetry", "shutdown", "engine_check", "fixture", "cleanup", "verify",
+        ) else "unknown",
+        "load": load if type(load) is int and load in TIERS else None,
+        "outcome": outcome if outcome in (
+            "timeout", "rejected_operation", "invalid_observation_or_process_failure", "binary_changed",
+            "harness_changed", "measurement_or_verification_failed",
+        ) else "incomplete",
+        "exit_code": exit_code if type(exit_code) is int else None,
+    }
+
+
 def main(args):
     parser = Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("executable", type=Path)
@@ -478,7 +505,10 @@ def main(args):
                                      role=options.role, output=options.output))
         if not options.output:
             print(json.dumps(report, indent=2))
-        return 0 if report["complete"] else 1
+        if not report["complete"]:
+            print("Workload failure " + json.dumps(failure_summary(report), sort_keys=True), file=sys.stderr)
+            return 1
+        return 0
     except (KeyboardInterrupt, asyncio.CancelledError):
         print("Workload interrupted.", file=sys.stderr)
         return 130
