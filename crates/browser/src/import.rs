@@ -263,8 +263,14 @@ impl Flow {
             Policy::default(),
         )
         .map_err(error)?;
+        let counts = plan.preview();
+        if counts.folders == 0 && counts.favorites == 0 && counts.windows == 0 {
+            return Ok(
+                json!({"kind":"preview","token":null,"summary":preview(counts),"duplicate":false}),
+            );
+        }
         let token = token()?;
-        let view = json!({"kind":"preview","token":token,"summary":preview(plan.preview()),"duplicate":plan.duplicate()});
+        let view = json!({"kind":"preview","token":token,"summary":preview(counts),"duplicate":plan.duplicate()});
         let review = self.owner.review(Action::Apply(plan.fingerprint()));
         self.pending = Some(Approval {
             token,
@@ -298,7 +304,11 @@ impl Flow {
         let receipt = self
             .destination()?
             .apply(&plan, fingerprint, duplicate, policy)
-            .map_err(error)?;
+            .map_err(|e| match e {
+                // Another window may have initialized this profile since the preview.
+                Error::ProfileMismatch => "stale",
+                e => error(e),
+            })?;
         let apply = start.elapsed();
         self.owner.owns(receipt.profile).map_err(|_| "recovery")?;
         if receipt.undone_at.is_some() {
@@ -309,11 +319,12 @@ impl Flow {
         reopened.verify(&plan).map_err(|_| "uncertain")?;
         let reopen = start.elapsed();
         let history = reopened.history().map_err(|_| "uncertain")?;
-        if history.first() != Some(&receipt) {
-            return Err("uncertain");
-        }
+        let index = history
+            .iter()
+            .position(|row| *row == receipt)
+            .ok_or("uncertain")?;
         self.measurements.applied(receipt, apply, reopen);
-        Ok(json!({"kind":"applied","summary":summary(receipt.counts),"number":history.len()}))
+        Ok(json!({"kind":"applied","summary":summary(receipt.counts),"number":history.len()-index}))
     }
 
     fn history(&mut self) -> Result<Value> {

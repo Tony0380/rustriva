@@ -11,7 +11,7 @@ python3 -I -B -S -W error -m unittest discover -s tools -v
 
 ## Native browser checks
 
-Use Windows x64 and a separate Apple silicon macOS machine with the [desktop prerequisites](../README.md#quick-start). Use Python 3.11 or newer. The example uses Windows executable paths. On macOS use `python3` and omit `.exe`.
+Use Windows x64 and a separate Apple silicon macOS machine with the [desktop prerequisites](../README.md#quick-start). Use Python 3.11 or newer. On macOS use `python3`, omit `.exe` and skip the Windows link relay check. The WKWebExtension probe needs macOS and SDK 15.4 or newer. The extension probe covers local installation and replacement of a synthetic extension.
 
 ```sh
 cargo build --locked -p rustriva -p rustriva-inspect
@@ -19,7 +19,9 @@ target/debug/rustriva.exe --check-shell
 python -I -B -S -W error tools/smoke-browser.py target/debug/rustriva.exe
 python -I -B -S -W error tools/check-isolation.py target/debug/rustriva.exe
 python -I -B -S -W error tools/check-profiles.py target/debug/rustriva.exe
-python -I -B -S -W error tools/check-desktop.py target/debug/rustriva.exe
+python -I -B -S -W error tools/check-desktop.py target/debug/rustriva.exe --runs 3
+python -I -B -S -W error tools/check-link-activation.py target/debug/rustriva.exe
+python -I -B -S -W error tools/check-extension-hosts.py --trials 3
 python -I -B -S -W error tools/check-desktop-surfaces.py target/debug/rustriva.exe
 python -I -B -S -W error tools/check-open.py target/debug/rustriva.exe
 python -I -B -S -W error bench/restore_workload.py target/debug/rustriva.exe --runs 1

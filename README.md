@@ -13,7 +13,7 @@
   <a href="docs/migration.md">Migration</a>
 </p>
 
-**Developer preview 0.8.0.** Rustriva brings Edge-style tabs and workspaces to a Rust browser shell with built-in MCP support. The current build renders pages with WebView2 on Windows and WKWebView on macOS. Use test data while the browser is in development.
+**Developer preview.** Rustriva brings Edge-style tabs and workspaces to a Rust browser shell with built-in MCP support. The current build renders pages with WebView2 on Windows and WKWebView on macOS. Use test data while the browser is in development.
 
 ## Features
 
@@ -23,6 +23,7 @@
 - Save, rename and open local favorites independently in each regular profile.
 - Use vertical tabs, view two loaded tabs side by side, read article text and reopen pages from local history.
 - Restore window layouts, active tabs, language and compact mode automatically. Restored pages load on demand.
+- Open **Options → Settings** or enter `rustriva://settings` for startup, search, page zoom, contrast, density and import. Search suggestions and automatic searches are off. You can opt in to submit a search to DuckDuckGo or Bing from the address bar.
 - Control an isolated browser session through 14 built-in [MCP tools](docs/mcp.md) over stdio or authenticated loopback HTTP.
 - [Import Edge favorites and saved Rustriva sessions](docs/migration.md) into a separate local collection. Browse individual items, open a page in isolation or undo a batch.
 
@@ -40,7 +41,9 @@ Use the workspace menu to create a workspace and the selected tab’s menu to pi
 
 Press **F6** to focus the address bar from regular web content. Use **Ctrl+D** on Windows or **⌘D** on macOS to add a favorite. Add **Shift** and use **O** instead of **D** to open the list.
 
-To launch a link in a specific closed profile, run `cargo run --locked -p rustriva -- --profile 2 --open https://example.org/`. The launcher refuses a busy profile. It leaves system defaults unchanged.
+To launch a link in a specific profile, run `cargo run --locked -p rustriva -- --profile 2 --open https://example.org/`. On Windows, an already open profile in the same Windows account can accept the link. On macOS, close that profile before using this command. Rustriva does not register itself as a default browser or change system associations.
+
+On eligible addresses, Settings can save a new `.txt` copy of a small public plain-text response after you choose a destination. The request sends no browser cookies. File downloads initiated by a web page remain disabled.
 
 Regular profiles are separate from Edge. Edge Sync, account linking, live migration and extension installation are unavailable.
 

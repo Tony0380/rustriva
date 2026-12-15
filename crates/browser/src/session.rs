@@ -32,6 +32,24 @@ pub struct Session {
     next: u32,
 }
 
+pub struct ClosedTab {
+    address: Option<String>,
+    pinned: bool,
+    group: Option<Group>,
+    index: usize,
+    replacement: Option<u32>,
+}
+
+impl ClosedTab {
+    pub fn remap_group(&mut self, from: u32, to: u32) {
+        if let Some(group) = &mut self.group
+            && group.id == from
+        {
+            group.id = to;
+        }
+    }
+}
+
 impl Workspace {
     fn select(&mut self, index: usize) {
         self.selected = index;
@@ -45,11 +63,45 @@ impl Workspace {
     fn visible_neighbor(&self, index: usize, hiding: Option<u32>) -> Option<usize> {
         (index + 1..self.tabs.len())
             .chain((0..index).rev())
-            .find(|&i| {
-                self.tabs[i].group.is_none_or(|id| {
-                    hiding != Some(id) && !self.groups.iter().any(|g| g.id == id && g.collapsed)
-                })
-            })
+            .find(|&i| self.is_visible(i, hiding))
+    }
+
+    fn is_visible(&self, index: usize, hiding: Option<u32>) -> bool {
+        self.tabs[index].group.is_none_or(|id| {
+            hiding != Some(id) && !self.groups.iter().any(|g| g.id == id && g.collapsed)
+        })
+    }
+
+    fn blank_start_tab(tab: &Tab) -> bool {
+        tab.address.is_none() && !tab.pinned && tab.group.is_none()
+    }
+
+    fn reopen_position(&self, closed: &ClosedTab, group: Option<u32>) -> usize {
+        let pinned = self.tabs.partition_point(|tab| tab.pinned);
+        if closed.pinned {
+            return closed.index.min(pinned);
+        }
+        let index = closed.index.clamp(pinned, self.tabs.len());
+        if let Some(id) = group
+            && let Some(start) = self.tabs.iter().position(|tab| tab.group == Some(id))
+        {
+            let count = self.tabs[start..]
+                .iter()
+                .take_while(|tab| tab.group == Some(id))
+                .count();
+            return index.clamp(start, start + count);
+        }
+        if index > 0
+            && let Some(id) = self.tabs.get(index).and_then(|tab| tab.group)
+            && self.tabs[index - 1].group == Some(id)
+        {
+            return index
+                + self.tabs[index..]
+                    .iter()
+                    .take_while(|tab| tab.group == Some(id))
+                    .count();
+        }
+        index
     }
 
     fn prune_groups(&mut self) {
@@ -327,6 +379,55 @@ impl Session {
         Ok(id)
     }
 
+    pub fn start_on_blank(&mut self) -> Result<(), String> {
+        if Workspace::blank_start_tab(self.tab()) {
+            return Ok(());
+        }
+        let space = &mut self.spaces[self.current];
+        if let Some(index) = space.tabs.iter().rposition(Workspace::blank_start_tab) {
+            space.select(index);
+            return Ok(());
+        }
+        self.add()
+    }
+
+    /// Create a distinct unloaded occurrence next to the source in its run.
+    pub fn duplicate_tab(&mut self, id: u32) -> Result<(), String> {
+        let index = self.index(id)?;
+        if self.count() >= MAX_TABS {
+            return Err("Tab limit reached.".into());
+        }
+        let issued = self.issue()?;
+        let space = &mut self.spaces[self.current];
+        let source = &space.tabs[index];
+        let duplicate = Tab {
+            id: issued,
+            title: String::new(),
+            address: source.address.clone(),
+            pinned: source.pinned,
+            group: source.group,
+        };
+        space.tabs.insert(index + 1, duplicate);
+        space.select(index + 1);
+        Ok(())
+    }
+
+    pub fn cycle_tab(&mut self, forward: bool) {
+        let space = &mut self.spaces[self.current];
+        let len = space.tabs.len();
+        let start = space.selected;
+        let mut indexes = (1..len).map(|step| {
+            if forward {
+                (start + step) % len
+            } else {
+                (start + len - step) % len
+            }
+        });
+        if let Some(index) = indexes.find(|&i| space.is_visible(i, None)) {
+            space.select(index);
+        }
+    }
+
     pub fn set_pinned(&mut self, id: u32, pinned: bool) -> Result<(), String> {
         let index = self.index(id)?;
         let space = &mut self.spaces[self.current];
@@ -422,6 +523,80 @@ impl Session {
         }
         space.groups[index].collapsed = collapsed;
         Ok(())
+    }
+
+    pub fn close_for_reopen(&mut self, id: u32) -> Result<ClosedTab, String> {
+        let index = self.index(id)?;
+        let space = self.space();
+        let tab = &space.tabs[index];
+        let mut closed = ClosedTab {
+            address: tab.address.clone(),
+            pinned: tab.pinned,
+            group: space
+                .groups
+                .iter()
+                .find(|g| Some(g.id) == tab.group)
+                .cloned(),
+            index,
+            replacement: None,
+        };
+        let last = space.tabs.len() == 1;
+        self.close(id)?;
+        if last {
+            closed.replacement = Some(self.tab().id);
+        }
+        Ok(closed)
+    }
+
+    /// Restore the record with a fresh ID. If its group disappeared, return
+    /// the reissued group IDs so older closure records can follow the group.
+    pub fn reopen_tab(&mut self, closed: &ClosedTab) -> Result<Option<(u32, u32)>, String> {
+        let space = self.space();
+        let replace = space.tabs.len() == 1
+            && closed.replacement == Some(self.tab().id)
+            && Workspace::blank_start_tab(self.tab());
+        if !replace && self.count() >= MAX_TABS {
+            return Err("Tab limit reached.".into());
+        }
+        let recreated = closed
+            .group
+            .as_ref()
+            .filter(|group| space.groups.iter().all(|g| g.id != group.id));
+        self.next
+            .checked_add(1 + u32::from(recreated.is_some()))
+            .ok_or("Session ID limit reached.")?;
+        let id = self.issue()?;
+        let remap = if let Some(group) = recreated {
+            let from = group.id;
+            let mut group = group.clone();
+            group.id = self.issue()?;
+            let to = group.id;
+            group.collapsed = false;
+            self.spaces[self.current].groups.push(group);
+            Some((from, to))
+        } else {
+            None
+        };
+        let group = remap
+            .map(|(_, to)| to)
+            .or_else(|| closed.group.as_ref().map(|g| g.id));
+        let space = &mut self.spaces[self.current];
+        if replace {
+            space.tabs.clear();
+        }
+        let index = space.reopen_position(closed, group);
+        space.tabs.insert(
+            index,
+            Tab {
+                id,
+                title: String::new(),
+                address: closed.address.clone(),
+                pinned: closed.pinned,
+                group,
+            },
+        );
+        space.select(index);
+        Ok(remap)
     }
 
     pub fn close(&mut self, id: u32) -> Result<(), String> {
@@ -530,6 +705,56 @@ mod tests {
         }
         let before = s.book();
         assert!(s.add().is_err() && s.create("More".into()).is_err());
+        assert!(s.book() == before);
+    }
+
+    #[test]
+    fn blank_start_reuses_an_ordinary_blank_and_preserves_groups_and_other_workspaces() {
+        let mut s = Session::from_book(Book::default());
+        s.get_mut(2).unwrap().address = Some("https://example.test/".into());
+        let blank = s.add_address(None).unwrap();
+        let grouped = s.add_address(None).unwrap();
+        s.group_tab(grouped, "Notes".into(), "red".into()).unwrap();
+        s.select(2).unwrap();
+        let group = s.space().groups[0].id;
+        s.collapse_group(group, true).unwrap();
+        let active = s.space().id;
+        s.create("Study".into()).unwrap();
+        s.switch(active).unwrap();
+        let mut expected = s.book();
+        expected.layouts[0].selected = 1;
+        s.start_on_blank().unwrap();
+        assert_eq!(s.tab().id, blank);
+        assert!(s.book() == expected);
+    }
+
+    #[test]
+    fn reopen_leaves_existing_runs_in_order_and_checks_both_ids_before_mutating() {
+        let mut s = Session::from_book(Book::default());
+        let a = s.tab().id;
+        let b = s.add_address(None).unwrap();
+        let c = s.add_address(None).unwrap();
+        s.group_tab(b, "Other".into(), "blue".into()).unwrap();
+        let other = s.space().groups[0].id;
+        s.assign_group(c, Some(other)).unwrap();
+        s.group_tab(a, "Notes".into(), "red".into()).unwrap();
+        let original = s.space().groups[1].id;
+        let d = s.add_address(None).unwrap();
+        s.move_tab(d, 0).unwrap();
+        let closed = s.close_for_reopen(a).unwrap();
+        s.move_tab(d, 2).unwrap();
+        let remap = s.reopen_tab(&closed).unwrap().unwrap();
+        assert_eq!(remap.0, original);
+        assert_eq!(s.tab().group, Some(remap.1));
+        let order: Vec<_> = s.space().tabs.iter().map(|tab| tab.id).collect();
+        assert_eq!(order, [b, c, s.tab().id, d]);
+
+        let mut s = Session::from_book(Book::default());
+        s.group_tab(2, "Notes".into(), "red".into()).unwrap();
+        let closed = s.close_for_reopen(2).unwrap();
+        s.next = u32::MAX - 1;
+        let before = s.book();
+        assert!(s.reopen_tab(&closed).is_err());
         assert!(s.book() == before);
     }
 }

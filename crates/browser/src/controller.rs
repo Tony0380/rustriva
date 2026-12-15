@@ -1,17 +1,50 @@
 //! One regular desktop, one writer, one ordered projection. The event loop
 //! serializes native readiness checks, durable edits and projection readback.
-use crate::{options::address, saved::Book, session::Session};
+use crate::{
+    options::address,
+    saved::Book,
+    session::{ClosedTab, Session},
+};
+use rustriva_desktop::settings::StartupMode;
 use rustriva_store::{Commit, Desktop, DesktopStore, MAX_WINDOWS, Receipt, StoreError};
 use std::path::{Path, PathBuf};
+
+#[path = "daily_commands.rs"]
+mod daily_commands;
+pub use daily_commands::submitted_address;
 
 const INVALID: &str = "Invalid saved desktop.";
 const PENDING: &str = "Resolve the previous desktop save first.";
 const UNKNOWN: &str = "Unknown desktop window.";
+const CLOSED_LIMIT: usize = 32;
+
+pub enum TabCommand {
+    Duplicate { tab: u32 },
+    Close { tab: u32 },
+    ReopenClosed,
+    Next,
+    Previous,
+}
+
+struct ClosedEntry {
+    window: u32,
+    workspace: u32,
+    tab: ClosedTab,
+}
+
+enum ClosedChange {
+    Record(ClosedEntry),
+    Reopen {
+        index: usize,
+        group: Option<(u32, u32)>,
+    },
+}
 
 struct Write {
     intent: u128,
     // Revision is the expected predecessor until the write succeeds.
     candidate: Desktop,
+    closed: Option<ClosedChange>,
 }
 
 enum State {
@@ -30,6 +63,7 @@ pub struct Controller {
     store: Option<DesktopStore>,
     desktop: Desktop,
     state: State,
+    closed: Vec<ClosedEntry>,
     #[cfg(test)]
     fault: Option<tests::Fault>,
 }
@@ -46,12 +80,22 @@ impl Controller {
         Self::open_with_seed(dir, profile, || Ok(seed))
     }
 
+    #[cfg(test)]
     pub fn open_with_seed(
         dir: &Path,
         profile: u128,
         seed: impl FnOnce() -> Result<Book, String>,
     ) -> Result<Self, String> {
-        let mut store = DesktopStore::open(dir, profile).map_err(problem)?;
+        let store = DesktopStore::open(dir, profile).map_err(problem)?;
+        Self::from_store(dir, profile, store, seed)
+    }
+
+    pub fn from_store(
+        dir: &Path,
+        profile: u128,
+        mut store: DesktopStore,
+        seed: impl FnOnce() -> Result<Book, String>,
+    ) -> Result<Self, String> {
         let desktop = match store.load().map_err(problem)? {
             Some(desktop) => {
                 desktop.validate().map_err(problem)?;
@@ -80,6 +124,7 @@ impl Controller {
             store: Some(store),
             desktop,
             state: State::Saved,
+            closed: Vec::new(),
             #[cfg(test)]
             fault: None,
         })
@@ -125,12 +170,52 @@ impl Controller {
     }
 
     fn save(&mut self, candidate: Desktop) -> Result<(), String> {
+        self.save_with_closed(candidate, None)
+    }
+
+    fn save_with_closed(
+        &mut self,
+        candidate: Desktop,
+        closed: Option<ClosedChange>,
+    ) -> Result<(), String> {
         candidate.validate().map_err(problem)?;
         self.write(Write {
             intent: intent()?,
             candidate,
+            closed,
         })
         .map(|_| ())
+    }
+
+    fn finish_closed(&mut self, change: Option<ClosedChange>) {
+        match change {
+            Some(ClosedChange::Record(entry)) => {
+                if self.closed.len() == CLOSED_LIMIT {
+                    self.closed.remove(0);
+                }
+                self.closed.push(entry);
+            }
+            Some(ClosedChange::Reopen { index, group }) => {
+                let entry = self.closed.remove(index);
+                if let Some((from, to)) = group {
+                    for other in &mut self.closed {
+                        if other.window == entry.window && other.workspace == entry.workspace {
+                            other.tab.remap_group(from, to);
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+        self.closed.retain(|entry| {
+            self.desktop.windows.iter().any(|(window, book)| {
+                *window == entry.window
+                    && book
+                        .layouts
+                        .iter()
+                        .any(|layout| layout.id == entry.workspace)
+            })
+        });
     }
 
     fn write(&mut self, write: Write) -> Result<Receipt, String> {
@@ -149,6 +234,7 @@ impl Controller {
                 self.desktop = write.candidate;
                 self.desktop.revision = receipt.revision;
                 self.state = State::Saved;
+                self.finish_closed(write.closed);
                 Ok(receipt)
             }
             // A retry can have a much older revision than the current graph.
@@ -214,14 +300,22 @@ impl Controller {
         }
         self.desktop = latest;
         let previous = std::mem::replace(&mut self.state, State::Saved);
-        if receipt.is_none()
-            && let State::Uncertain(Some(write)) = previous
-        {
-            if write.candidate.revision != self.revision() {
-                return Err("The desktop changed. Review it before trying again.".into());
+        if let State::Uncertain(Some(write)) = previous {
+            match receipt {
+                Some(_) => {
+                    self.finish_closed(write.closed);
+                    return Ok(());
+                }
+                None if write.candidate.revision == self.revision() => {
+                    return self.write(write).map(|_| ());
+                }
+                None => {
+                    self.finish_closed(None);
+                    return Err("The desktop changed. Review it before trying again.".into());
+                }
             }
-            self.write(write)?;
         }
+        self.finish_closed(None);
         Ok(())
     }
 
@@ -256,6 +350,90 @@ impl Controller {
             high_water: self.desktop.high_water,
             windows,
         })
+    }
+
+    /// Run once before projecting a regular profile. The saved graph contains
+    /// unloaded placeholders in either startup mode.
+    pub fn startup(&mut self, base: u64, mode: StartupMode) -> Result<(), String> {
+        self.ready(base)?;
+        if mode == StartupMode::RestorePlaceholders {
+            return Ok(());
+        }
+        let window = self.index(self.active())?;
+        let book = &self.windows()[window].1;
+        let mut session = Session::from_book(book.clone());
+        session.start_on_blank()?;
+        let updated = session.book();
+        if updated == *book {
+            return Ok(());
+        }
+        let mut next = self.desktop.clone();
+        next.windows[window].1 = updated;
+        self.save(next)
+    }
+
+    fn last_closed(&self, window: u32, workspace: u32) -> Option<usize> {
+        self.closed
+            .iter()
+            .rposition(|entry| entry.window == window && entry.workspace == workspace)
+    }
+
+    pub fn can_reopen_tab(&self, window: u32, workspace: u32) -> bool {
+        let Ok(index) = self.index(window) else {
+            return false;
+        };
+        let book = &self.windows()[index].1;
+        self.ready(self.revision()).is_ok()
+            && book.layouts[book.active].id == workspace
+            && self.last_closed(window, workspace).is_some()
+    }
+
+    /// Bind one decision to a revision, window and currently selected
+    /// workspace. Publish the book and its closure record together.
+    pub fn tab_command(
+        &mut self,
+        base: u64,
+        window: u32,
+        workspace: u32,
+        command: TabCommand,
+    ) -> Result<(), String> {
+        self.ready(base)?;
+        let index = self.index(window)?;
+        let book = &self.windows()[index].1;
+        let mut session = Session::from_book(book.clone());
+        if session.space().id != workspace {
+            return Err("Workspace changed. Select it again.".into());
+        }
+        let closed = match command {
+            TabCommand::Duplicate { tab } => {
+                session.duplicate_tab(tab)?;
+                None
+            }
+            TabCommand::Close { tab } => Some(ClosedChange::Record(ClosedEntry {
+                window,
+                workspace,
+                tab: session.close_for_reopen(tab)?,
+            })),
+            TabCommand::ReopenClosed => {
+                let index = self
+                    .last_closed(window, workspace)
+                    .ok_or("No recently closed tab in this workspace.")?;
+                let group = session.reopen_tab(&self.closed[index].tab)?;
+                Some(ClosedChange::Reopen { index, group })
+            }
+            TabCommand::Next | TabCommand::Previous => {
+                session.cycle_tab(matches!(command, TabCommand::Next));
+                None
+            }
+        };
+        let updated = session.book();
+        if updated == *book {
+            return Ok(());
+        }
+        let mut next = self.desktop.clone();
+        next.windows[index].1 = updated;
+        next.active = window;
+        self.save_with_closed(next, closed)
     }
 
     pub fn create(&mut self) -> Result<u32, String> {
@@ -382,7 +560,7 @@ impl Controller {
     }
 }
 
-fn problem(error: StoreError) -> String {
+pub(crate) fn problem(error: StoreError) -> String {
     match error {
         StoreError::ProfileInUse => "The desktop profile is already in use.",
         StoreError::OutcomeUnknown => "Desktop save outcome unknown. Check the saved desktop.",

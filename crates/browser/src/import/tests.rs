@@ -46,6 +46,99 @@ fn apply(handle: &Value, duplicate: bool) -> Job {
 }
 
 #[test]
+fn an_export_with_no_importable_items_replaces_the_preview_without_issuing_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Imports");
+    let empty = dir.path().join("excluded.html");
+    std::fs::write(
+        &empty,
+        r#"<!DOCTYPE NETSCAPE-Bookmark-file-1><dl><dt><a href="file:///unused">Excluded</a></dl>"#,
+    )
+    .unwrap();
+    let mut flow = Flow::new(path.clone(), PROFILE);
+    let previous = flow.dispatch(Job::Files(fixtures()));
+    let view = flow.dispatch(Job::Files(vec![empty]));
+    assert_eq!(view["kind"], "preview");
+    assert_eq!(view["summary"]["skipped"], 1);
+    assert_eq!(view["summary"]["favorites"], 0);
+    assert_eq!(view["token"], Value::Null);
+    assert!(flow.pending.is_none());
+    assert_eq!(
+        flow.dispatch(apply(&previous["token"], false))["error"],
+        "stale"
+    );
+    assert!(!path.exists());
+}
+
+#[test]
+fn a_second_window_must_review_again_after_the_first_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Imports");
+    let mut first = Flow::new(path.clone(), PROFILE);
+    let mut second = Flow::new(path, PROFILE);
+    let first_preview = first.dispatch(Job::Files(fixtures()));
+    let second_preview = second.dispatch(Job::Files(fixtures()));
+    assert_eq!(first_preview["duplicate"], false);
+    assert_eq!(second_preview["duplicate"], false);
+    assert_eq!(
+        first.dispatch(apply(&first_preview["token"], false))["kind"],
+        "applied"
+    );
+    let before = first.destination().unwrap().status().unwrap();
+    assert_eq!(
+        second.dispatch(apply(&second_preview["token"], false))["error"],
+        "stale"
+    );
+    assert_eq!(first.destination().unwrap().status().unwrap(), before);
+
+    let fresh = second.dispatch(Job::Files(fixtures()));
+    assert_eq!(fresh["duplicate"], true);
+    assert_eq!(
+        second.dispatch(apply(&fresh["token"], false))["error"],
+        "stale"
+    );
+    assert_eq!(first.destination().unwrap().status().unwrap(), before);
+}
+
+#[test]
+fn each_file_kind_is_previewed_and_applied_only_in_the_reviewing_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let first_path = dir.path().join("Profile 1").join("Imports");
+    let second_path = dir.path().join("Profile 2").join("Imports");
+    let mut first = Flow::new(first_path.clone(), PROFILE);
+    let mut second = Flow::new(second_path.clone(), 2);
+    let files = fixtures();
+    let favorites = first.dispatch(Job::Files(vec![files[0].clone()]));
+    let session = second.dispatch(Job::Files(vec![files[1].clone()]));
+    assert_eq!(favorites["summary"]["has_favorites"], true);
+    assert_eq!(favorites["summary"]["has_session"], false);
+    assert_eq!(session["summary"]["has_favorites"], false);
+    assert_eq!(session["summary"]["has_session"], true);
+    assert!(!first_path.exists() && !second_path.exists());
+    assert_eq!(
+        second.dispatch(apply(&favorites["token"], false))["error"],
+        "stale"
+    );
+    assert!(!second_path.exists());
+    assert_eq!(
+        first.dispatch(apply(&favorites["token"], false))["kind"],
+        "applied"
+    );
+    assert!(!second_path.exists());
+    let session = second.dispatch(Job::Files(vec![files[1].clone()]));
+    assert_eq!(
+        second.dispatch(apply(&session["token"], false))["kind"],
+        "applied"
+    );
+    let first = first.destination().unwrap().history().unwrap()[0];
+    let second = second.destination().unwrap().history().unwrap()[0];
+    assert_eq!(first.profile, PROFILE);
+    assert_eq!(second.profile, 2);
+    assert_eq!((first.counts.favorites, first.counts.tabs), (4, 0));
+    assert_eq!((second.counts.favorites, second.counts.tabs), (0, 4));
+}
+
+#[test]
 fn preview_is_inert_and_the_approved_bytes_survive_a_file_change() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Imports");

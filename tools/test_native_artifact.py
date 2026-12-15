@@ -1,10 +1,12 @@
 """Offline checks for the native artifact verifier. No executable files are launched."""
 
+from contextlib import redirect_stderr
 import importlib.util
+import io
 import os
 from pathlib import Path
 import struct
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, SubprocessError, TimeoutExpired
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -75,7 +77,10 @@ class NativeArtifactTest(unittest.TestCase):
         }
         results = [CompletedProcess([], code, out.encode(), err.encode())
                    for code, out, err in outputs.values()]
+        progress = io.StringIO()
         with (tempfile.TemporaryDirectory() as directory,
+              patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}),
+              redirect_stderr(progress),
               patch.object(check, "run", side_effect=results) as run):
             source = Path(directory) / "synthetic-inspector"
             source.write_bytes(b"synthetic")
@@ -87,6 +92,73 @@ class NativeArtifactTest(unittest.TestCase):
             ["session", "canary-name.json"], ["favorites", "canary-missing.html"],
         ])
         self.assertFalse(run.call_args.args[1].exists())
+        self.assertEqual(progress.getvalue().splitlines(), [
+            f"Native artifact check stage={name}" for name in (
+                "scratch-create", "inspector-copy", "fixtures", "inspector-favorites",
+                "inspector-session", "inspector-malformed", "inspector-missing",
+                "inspector-recheck", "scratch-cleanup",
+            )
+        ])
+
+    def test_stage_classifies_exceptions_without_logging_their_contents(self):
+        private = "private-canary"
+        failures = (
+            (FileNotFoundError(private), "not-found"),
+            (PermissionError(private), "permission"),
+            (TimeoutError(private), "timeout"),
+            (TimeoutExpired([private], 15, private, private), "timeout"),
+            (SubprocessError(private), "process"),
+            (ValueError(private), "format"),
+            (OSError(private), "io"),
+        )
+        for error, category in failures:
+            with self.subTest(category=category):
+                stderr = io.StringIO()
+                with (patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}),
+                      redirect_stderr(stderr),
+                      self.assertRaises(check.CheckFailed) as raised):
+                    with check.stage("metadata"):
+                        raise error
+                self.assertEqual(str(raised.exception), f"stage=metadata category={category}")
+                self.assertEqual(stderr.getvalue(), "Native artifact check stage=metadata\n")
+
+    def test_copy_digest_mismatch_stops_before_any_child_is_launched(self):
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(check, "run") as run,
+              self.assertRaisesRegex(check.CheckFailed, r"stage=inspector-copy category=validation")):
+            source = Path(directory) / "synthetic-inspector"
+            source.write_bytes(b"synthetic")
+            check.check_inspector(source, "0" * 64)
+        run.assert_not_called()
+
+    def test_inspector_timeout_reports_the_case_and_still_removes_scratch(self):
+        results = (
+            CompletedProcess([], 0, b"folders=3 favorites=4 skipped_links=1\n", b""),
+            TimeoutExpired(["private-command"], 15, b"private-stdout", b"private-stderr"),
+        )
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(check, "run", side_effect=results) as run,
+              self.assertRaises(check.CheckFailed) as raised):
+            source = Path(directory) / "synthetic-inspector"
+            source.write_bytes(b"synthetic")
+            check.check_inspector(source, check.digest(source))
+        self.assertEqual(str(raised.exception), "stage=inspector-session category=timeout")
+        self.assertEqual(run.call_count, 2)
+        self.assertFalse(run.call_args.args[1].exists())
+
+    def test_cleanup_error_blocks_a_successful_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "synthetic-inspector"
+            source.write_bytes(b"synthetic")
+            with (tempfile.TemporaryDirectory() as work,
+                  patch.object(check.tempfile, "TemporaryDirectory") as scratch,
+                  patch.object(check, "check_case", return_value={}) as case,
+                  self.assertRaises(check.CheckFailed) as raised):
+                scratch.return_value.name = work
+                scratch.return_value.cleanup.side_effect = PermissionError("private-path")
+                check.check_inspector(source, check.digest(source))
+            self.assertEqual(case.call_count, 4)
+            self.assertEqual(str(raised.exception), "stage=scratch-cleanup category=permission")
 
     def test_ci_rejects_mismatched_host_toolchain_and_revision(self):
         env = {"GITHUB_ACTIONS": "true", "RUNNER_ARCH": "ARM64", "RUSTUP_TOOLCHAIN": "1.100.1",

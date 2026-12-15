@@ -1,7 +1,11 @@
 //! A single UI thread serializes commits for each profile. Native callbacks
 //! carry a process-local generation, never a saved window or tab ID alone.
 use super::*;
-use crate::controller::Controller as Desktop;
+use crate::{
+    controller::{Controller as Desktop, TabCommand, submitted_address},
+    daily,
+};
+use rustriva_store::{DesktopStore, daily_preferences::DailyPreferences};
 use std::{
     collections::{BTreeMap, HashSet},
     path::Path,
@@ -9,6 +13,8 @@ use std::{
 use tao::event_loop::EventLoopWindowTarget;
 use tempfile::TempDir;
 
+mod daily_settings;
+mod daily_transfer;
 mod favorites;
 mod features;
 pub(super) mod recovery;
@@ -19,11 +25,15 @@ type Target = EventLoopWindowTarget<Message>;
 type Result<T = ()> = std::result::Result<T, String>;
 
 struct ProfileWindows {
+    // Drop the relay before giving up the graph's writer lock.
+    #[cfg(windows)]
+    link: Option<crate::link_activation::Listener>,
     control: Desktop,
     favorites_identity: Option<u128>,
     favorites: Option<rustriva_store::favorites::Favorites>,
     history: Option<rustriva_store::history::History>,
     directory: PathBuf,
+    daily: Option<DailyPreferences>,
     // OS close suspends a saved window. Only confirmed Forget removes it.
     suspended: HashSet<u32>,
 }
@@ -41,6 +51,7 @@ struct Browser {
     test_port: Option<u16>,
     import_fixture: Option<u16>,
     updates: updates::Updates,
+    text_save: Option<daily_transfer::TextSave>,
 }
 
 pub(super) fn regular(profile: u8, policy: Policy, external: Option<String>) -> Result {
@@ -72,15 +83,20 @@ fn run(root: PathBuf, profile: u8, test: &mut Scenario) -> Result {
         test_port: test.port(),
         import_fixture: test.import_port(),
         updates,
+        text_save: None,
     };
     let start = Instant::now();
     if profile == 0 {
         browser.temporary_window(&events, Role::Private, "en", None)?;
     } else {
-        browser.attach(profile)?;
+        let startup = test.startup();
+        if !browser.attach(profile, startup.as_deref())? {
+            return Ok(());
+        }
         test.recovered(start.elapsed());
         browser.project(&events, profile, true)?;
-        if let Some(url) = test.startup() {
+        browser.register_link_listener(profile);
+        if let Some(url) = startup {
             browser.launch(&events, profile, &url)?;
         }
     }
@@ -96,6 +112,21 @@ fn run(root: PathBuf, profile: u8, test: &mut Scenario) -> Result {
                 browser.route(target, key, *event, test)
             }
             Event::UserEvent(Message::Update(event)) => browser.update_event(event).map(|()| false),
+            Event::UserEvent(Message::TextSave(key, outcome)) => {
+                browser.finish_text_save(key, outcome);
+                Ok(false)
+            }
+            #[cfg(windows)]
+            Event::UserEvent(Message::LinkActivation(request)) => {
+                request.handle(browser.policy.external(), |profile, url| {
+                    let group = browser.profiles.get(&profile).ok_or(FAILED)?;
+                    if group.link.is_none() {
+                        return Err(FAILED.into());
+                    }
+                    browser.launch(target, profile, url)
+                });
+                Ok(false)
+            }
             Event::WindowEvent {
                 window_id, event, ..
             } => {
@@ -135,7 +166,7 @@ fn run(root: PathBuf, profile: u8, test: &mut Scenario) -> Result {
         }
         let now = Instant::now();
         if test.port().is_some() && now >= deadline {
-            result = Err("Desktop verification timed out.".into());
+            result = Err(test.deadline_error());
             *flow = ControlFlow::Exit;
             return;
         }
@@ -153,6 +184,7 @@ fn run(root: PathBuf, profile: u8, test: &mut Scenario) -> Result {
             .min()
             .map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
     });
+    drop(browser.text_save.take());
     browser.hosts.clear();
     for dir in browser.temporary.values() {
         if let Err(error) = privacy::remove(dir.path()) {
@@ -163,13 +195,13 @@ fn run(root: PathBuf, profile: u8, test: &mut Scenario) -> Result {
 }
 
 impl Browser {
-    fn attach(&mut self, profile: u8) -> Result {
+    fn attach(&mut self, profile: u8, startup: Option<&str>) -> Result<bool> {
         if !matches!(profile, 1 | 2) {
             return Err(FAILED.into());
         }
         let owner = Role::Regular(profile).profile()?;
         if self.profiles.contains_key(&profile) {
-            return Ok(());
+            return Ok(true);
         }
         let base = if profile == 1 {
             self.root.clone()
@@ -180,7 +212,23 @@ impl Browser {
         // A crash between creating the schema and committing revision one
         // must not suppress the legacy seed on the next launch.
         std::fs::create_dir_all(&graph).map_err(|_| FAILED)?;
-        let control = Desktop::open_with_seed(&graph, owner, || {
+        let store = match DesktopStore::open(&graph, owner) {
+            Ok(store) => store,
+            #[cfg(windows)]
+            Err(rustriva_store::StoreError::ProfileInUse)
+                if self.test_port.is_none() && self.policy.external() =>
+            {
+                if let Some(url) = startup {
+                    crate::link_activation::forward(&graph, profile, url)?;
+                    return Ok(false);
+                }
+                return Err(crate::controller::problem(
+                    rustriva_store::StoreError::ProfileInUse,
+                ));
+            }
+            Err(error) => return Err(crate::controller::problem(error)),
+        };
+        let mut control = Desktop::from_store(&graph, owner, store, || {
             if profile == 1
                 && base
                     .join("profile.sqlite")
@@ -192,18 +240,57 @@ impl Browser {
                 Ok(Book::default())
             }
         })?;
+        let daily = DailyPreferences::load(&base, owner).ok();
+        if startup.is_none()
+            && let Some(settings) = &daily
+            && let Err(error) =
+                control.startup(control.revision(), daily::startup(self.policy, settings))
+        {
+            // The optional startup choice must not discard a recoverable graph.
+            match control.state() {
+                "dirty" => control.rollback()?,
+                "uncertain" => control.repair()?,
+                _ => {}
+            }
+            eprintln!("Rustriva: Startup choice was not applied. {error}");
+        }
         self.profiles.insert(
             profile,
             ProfileWindows {
+                #[cfg(windows)]
+                link: None,
                 control,
                 favorites: None,
                 favorites_identity: None,
                 history: None,
                 directory: base,
+                daily,
                 suspended: HashSet::new(),
             },
         );
-        Ok(())
+        Ok(true)
+    }
+
+    fn register_link_listener(&mut self, profile: u8) {
+        #[cfg(not(windows))]
+        let _ = profile;
+        #[cfg(windows)]
+        if self.test_port.is_none()
+            && let Some(group) = self.profiles.get_mut(&profile)
+            && group.link.is_none()
+        {
+            let events = self.events.clone();
+            match crate::link_activation::Listener::start(
+                &group.directory.join("Desktop-0.4"),
+                profile,
+                move |request| {
+                    let _ = events.send_event(Message::LinkActivation(request));
+                },
+            ) {
+                Ok(link) => group.link = Some(link),
+                Err(_) => eprintln!("Rustriva: Cannot accept links in the open profile."),
+            }
+        }
     }
 
     fn build(
@@ -275,6 +362,13 @@ impl Browser {
             import_fixture: self.import_fixture,
             import_dialog: false,
             about_open: false,
+            daily: if let Role::Regular(profile) = role {
+                Some(self.daily_view(profile)?)
+            } else {
+                None
+            },
+            daily_open: false,
+            can_reopen_tab: false,
         };
         if self.test_port.is_none() {
             host.window.set_visible(true);
@@ -355,6 +449,7 @@ impl Browser {
                     }
                     if state != "applied" {
                         let _ = h.close_about();
+                        let _ = h.close_daily();
                     }
                     h.intent = h.intent.saturating_add(1);
                     h.persistence = state;
@@ -377,6 +472,17 @@ impl Browser {
         }
         let books = group.control.windows().to_vec();
         let dir = group.directory.clone();
+        let reopen: BTreeMap<_, _> = books
+            .iter()
+            .map(|(id, book)| {
+                (
+                    *id,
+                    group
+                        .control
+                        .can_reopen_tab(*id, book.layouts[book.active].id),
+                )
+            })
+            .collect();
         let list = Value::Array(
             books
                 .iter()
@@ -423,8 +529,13 @@ impl Browser {
             if h.window_list != list {
                 h.controller.invalidate();
             }
-            if h.window_list != list || changed || h.persistence != "applied" {
+            if h.window_list != list
+                || changed
+                || h.persistence != "applied"
+                || h.can_reopen_tab != reopen[id]
+            {
                 h.window_list = list.clone();
+                h.can_reopen_tab = reopen[id];
                 h.activation.invalidate();
                 h.intent = h.intent.checked_add(1).ok_or(FAILED)?;
                 h.persistence = "applied";
@@ -524,6 +635,7 @@ impl Browser {
                         .suspended
                         .insert(id);
                 }
+                self.cancel_text_save(key);
                 self.hosts.remove(&key);
                 if let Role::Regular(p) = role
                     && self.hosts.values().any(|other| other.role == role)
@@ -623,6 +735,9 @@ impl Browser {
             if h.about_open && raw.contains(":updates") {
                 return self.about_command(key, "updates-close");
             }
+            if h.daily_open && (raw.contains(":daily") || raw.contains("\"daily\":")) {
+                return h.show_daily(Some("save"));
+            }
             h.notice("staleAction");
             return Ok(());
         };
@@ -671,6 +786,23 @@ impl Browser {
             h.render();
             return Ok(());
         }
+        if raw == "daily-text-save" {
+            return self.start_text_save(key, p);
+        }
+        if raw == "daily-text-cancel" {
+            self.cancel_text_save(key);
+            return Ok(());
+        }
+        match daily::Command::parse(raw) {
+            Ok(Some(command)) => return self.daily_command(key, p, command),
+            Err(error) if h.daily_open => return h.show_daily(Some(error)),
+            Err(_) => return Ok(()),
+            Ok(None) => {}
+        }
+        let compact = matches!(serde_json::from_str::<Edit>(raw), Ok(Edit::Compact { .. }));
+        if h.daily_open && !compact {
+            return Ok(());
+        }
         if raw == "updates" || raw.starts_with("updates-") {
             return self.about_command(key, raw);
         }
@@ -708,14 +840,21 @@ impl Browser {
             let other = other.parse().map_err(|_| FAILED)?;
             // Finish saves before changing profiles. Never redirect a dirty edit.
             self.flush(key)?;
-            self.attach(other)?;
-            return self.project(target, other, true);
+            self.attach(other, None)?;
+            self.project(target, other, true)?;
+            self.register_link_listener(other);
+            return Ok(());
         }
         match raw {
             "window-repair" => {
+                // Repair can give up the writer lock while opening a fresh
+                // connection. Do not retain the old owner's pipe in that gap.
+                #[cfg(windows)]
+                drop(self.profiles.get_mut(&p).ok_or(FAILED)?.link.take());
                 let resolved = self.control(p)?.repair();
                 if self.control(p)?.state() == "saved" {
                     self.project(target, p, true)?;
+                    self.register_link_listener(p);
                 }
                 return resolved;
             }
@@ -764,11 +903,39 @@ impl Browser {
                 .transfer(id, dest.parse().map_err(|_| FAILED)?, tab)?;
             return self.project(target, p, true);
         }
-        if self.policy.compact().is_some()
-            && matches!(serde_json::from_str::<Edit>(raw), Ok(Edit::Compact { .. }))
-        {
+        if self.policy.compact().is_some() && compact {
+            if self.hosts[&key].daily_open {
+                return self.hosts[&key].show_daily(Some("denied"));
+            }
             self.hosts[&key].notice("policyDenied");
             return Ok(());
+        }
+        let action = serde_json::from_str::<Action>(raw).ok();
+        let tab = self.hosts[&key].session.tab().id;
+        let command = match (raw, &action) {
+            (_, Some(Action::CloseTab { id })) => Some(TabCommand::Close { tab: *id }),
+            ("daily-tab-duplicate", _) => Some(TabCommand::Duplicate { tab }),
+            ("daily-tab-reopen", _) => Some(TabCommand::ReopenClosed),
+            ("daily-tab-next", _) => Some(TabCommand::Next),
+            ("daily-tab-previous", _) => Some(TabCommand::Previous),
+            _ => None,
+        };
+        if let Some(command) = command {
+            let space = self.hosts[&key].session.space().id;
+            let control = self.control(p)?;
+            control.tab_command(control.revision(), id, space, command)?;
+            return self.project(target, p, false);
+        }
+        if let Some(Action::Navigate { url }) = action {
+            let provider = self.profiles[&p]
+                .daily
+                .as_ref()
+                .map_or(rustriva_desktop::settings::SearchProvider::Off, |saved| {
+                    daily::search(self.policy, saved)
+                });
+            let url = submitted_address(&url, provider)?;
+            self.host_mut(key)?.action(Action::Navigate { url })?;
+            return self.save(key);
         }
         // Validate structural edits in a detached session. Never tear down
         // live tabs for a speculative deletion that could fail to commit.
@@ -785,6 +952,9 @@ impl Browser {
                 *book = next;
                 control.commit(revision, candidate, id)?;
                 self.project(target, p, false)?;
+            }
+            if self.hosts[&key].daily_open {
+                self.hosts[&key].show_daily(None)?;
             }
             Ok(())
         } else {

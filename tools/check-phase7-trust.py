@@ -7,6 +7,7 @@ import hashlib
 import importlib.util
 from pathlib import Path
 import platform
+import runpy
 import secrets
 import subprocess
 import sys
@@ -17,6 +18,7 @@ import threading
 spec = importlib.util.spec_from_file_location("profiles", Path(__file__).with_name("check-profiles.py"))
 profiles = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(profiles)
+desktop = runpy.run_path(str(Path(__file__).with_name("check-desktop.py")))
 isolation = profiles.isolation
 require = isolation.require
 
@@ -248,6 +250,8 @@ class Site(profiles.Site):
         if self.sequence.first_cookie_mismatch:
             route, stage, observed = self.sequence.first_cookie_mismatch
             print(f"First cookie mismatch: route={route} stage={stage} observed={observed}")
+        if marker := desktop["fixture_stage_error"](result.stderr):
+            print("Native fixture: " + marker)
         for error in (b"Desktop verification timed out.", b"Desktop toolbar check failed.",
                       b"AppKit did not move focus into the address bar.",
                       b"AppKit fixture window did not become key.",
