@@ -1,7 +1,8 @@
 """Verify native content zoom and explicit loopback search in both locales."""
 
 import argparse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections import Counter
+from http.server import ThreadingHTTPServer
 import importlib.util
 import os
 from pathlib import Path
@@ -9,14 +10,15 @@ import re
 import subprocess
 import sys
 import tempfile
-from threading import Thread
+from threading import Lock, Thread
 from urllib.parse import urlencode
 from urllib.request import build_opener, ProxyHandler
 
 
-spec = importlib.util.spec_from_file_location('isolation', Path(__file__).with_name('check-isolation.py'))
-isolation = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(isolation)
+spec = importlib.util.spec_from_file_location('profiles', Path(__file__).with_name('check-profiles.py'))
+profiles = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(profiles)
+isolation = profiles.isolation
 PAGE = (b'<!doctype html><meta charset="utf-8"><title>Daily content fixture</title>'
         b'<link rel="icon" href="data:,"><p>Daily content fixture</p>')
 SEARCHES = tuple(
@@ -26,6 +28,8 @@ SEARCHES = tuple(
         ('bing', 'traccia sintetica + caff\u00e8 & lotto=2'),
     )
 )
+ROUTES = {'/control': 'control', '/daily-content': 'content', SEARCHES[0]: 'search_en', SEARCHES[1]: 'search_it'}
+EXPECTED = ('control', 'content', 'search_en', 'search_it', 'control')
 RECEIPT = re.compile(rb"PASS: daily content (en|it) width=(\d{3,4})/(\d{3,4})/(\d{3,4}) search=explicit")
 STAGE = re.compile(rb"Rustriva: Daily content check failed\. stage=(ready|baseline|"
                    rb"(?:zoom|restore)-(?:apply|close|read|ratio)|contrast|density|search-off|search-on|search-receipt)"
@@ -35,36 +39,55 @@ STAGE = re.compile(rb"Rustriva: Daily content check failed\. stage=(ready|baseli
 class Listener(ThreadingHTTPServer):
     daemon_threads = False
 
-    def get_request(self):
-        connection, address = super().get_request()
-        connection.settimeout(5)
-        return connection, address
+    def __init__(self):
+        super().__init__(('127.0.0.1', 0), Handler)
+        self.lock = Lock()
+        self.counts = Counter()
+        self.failures = Counter()
+        self.requests = []
+
+    def record(self, name):
+        with self.lock:
+            self.counts[name] += 1
+
+    def reject(self, name):
+        with self.lock:
+            self.failures[name] += 1
 
     def handle_error(self, request, client_address):
-        self.requests.append('unexpected')
+        self.reject('listener_error')
+
+    def verify(self):
+        order_ok = tuple(self.requests) == EXPECTED
+        size = len(EXPECTED)
+        fields = (*ROUTES.values(), 'started', 'answered', 'empty_eof', 'empty_reset', 'empty_timeout')
+        detail = ' '.join(f'{name}={self.counts[name]}' for name in fields)
+        if self.failures or not order_ok or self.counts['started'] != size or self.counts['answered'] != size:
+            categories = ('credentials', 'origin', 'unexpected_route', 'listener_error', 'initial_io',
+                          'method_or_parse', 'incomplete_request', 'request_io', 'response_io')
+            failures = ' '.join(f'{name}={self.failures[name]}' for name in categories if self.failures[name])
+            raise SystemExit(f'FAIL: daily content listener order_ok={int(order_ok)} {detail} {failures}'.rstrip())
+        print(f'Observed daily content listener {detail}')
 
 
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *_):
-        pass
-
-    def parse_request(self):
-        success = super().parse_request()
-        if not success or self.command != 'GET':
-            self.server.requests.append('unexpected')
-        return success
-
+class Handler(profiles.Fixture):
     def do_GET(self):
-        allowed = ('/control', '/daily-content', *SEARCHES)
-        authenticated = 'Cookie' in self.headers or 'Authorization' in self.headers
-        received = self.path if self.path in allowed and not authenticated else 'unexpected'
-        self.server.requests.append(received)
-        if received == 'unexpected':
-            self.reply(404, b'')
-        elif received == '/control':
-            self.reply(200, b'ok')
-        else:
-            self.reply(200, PAGE)
+        name = ROUTES.get(self.path)
+        self.io_phase = 'response_io'
+        if 'Cookie' in self.headers or 'Authorization' in self.headers:
+            self.server.reject('credentials')
+            return self.reply(400, b'')
+        if self.headers.get_all('Host') != [f'127.0.0.1:{self.server.server_port}']:
+            self.server.reject('origin')
+            return self.reply(400, b'')
+        if name is None:
+            self.server.reject('unexpected_route')
+            return self.reply(404, b'')
+        with self.server.lock:
+            self.server.requests.append(name)
+            self.server.counts[name] += 1
+        self.reply(200, b'ok' if name == 'control' else PAGE)
+        self.server.record('answered')
 
     def reply(self, status, body):
         self.send_response(status)
@@ -83,6 +106,7 @@ def receipts(result):
             if STAGE.fullmatch(line):
                 raise SystemExit(line.decode('ascii'))
         raise SystemExit('FAIL: native daily content fixture exit or output')
+    widths = []
     for language, line in zip((b'en', b'it'), lines):
         match = RECEIPT.fullmatch(line)
         if not match or match[1] != language:
@@ -90,7 +114,8 @@ def receipts(result):
         base, zoom, restored = map(int, match.groups()[1:])
         if not (120 <= base <= 8192 and 77 * base <= 100 * zoom <= 83 * base and abs(restored - base) <= 2):
             raise SystemExit('FAIL: native viewport did not scale and return')
-    return lines
+        widths.append((language.decode('ascii'), base, zoom, restored))
+    return widths
 
 
 def main():
@@ -99,9 +124,8 @@ def main():
     executable = parser.parse_args().executable.resolve(strict=True)
     opener = build_opener(ProxyHandler({}))
     with tempfile.TemporaryDirectory(prefix='rustriva-content-home-') as home, \
-            Listener(('127.0.0.1', 0), Handler) as server:
+            Listener() as server:
         sandbox = isolation.Sandbox(Path(home).resolve())
-        server.requests = []
         port = str(server.server_port)
         worker = Thread(target=server.serve_forever)
         worker.start()
@@ -120,11 +144,11 @@ def main():
             worker.join(timeout=5)
         if os.path.lexists(sandbox.regular) or any(sandbox.scratch.iterdir()):
             raise SystemExit('FAIL: unexpected profile or daily content scratch after exit')
-    lines = receipts(result)
-    if worker.is_alive() or server.requests != ['/control', '/daily-content', *SEARCHES, '/control']:
-        raise SystemExit('FAIL: unexpected, missing or credential-bearing daily content request')
-    for line in lines:
-        print(line.decode('ascii'))
+    for locale, base, zoom, restored in receipts(result):
+        print(f'Observed daily content {locale} width={base}/{zoom}/{restored}')
+    if worker.is_alive():
+        raise SystemExit('FAIL: daily content listener did not stop')
+    server.verify()
     print('PASS: one content load, two explicit synthetic searches, no other page requests')
 
 
