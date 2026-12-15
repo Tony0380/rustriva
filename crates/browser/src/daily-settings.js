@@ -12,6 +12,9 @@
     const defaultButton = byId("daily-default");
     const status = byId("daily-settings-status");
     const density = byId("daily-density");
+    const textSave = byId("daily-text-save");
+    const textCancel = byId("daily-text-cancel");
+    const textStatus = byId("daily-text-status");
     const fields = ["startup", "search", "zoom", "contrast"];
     const routes = new Map([
         ["daily-favorites", "favorites"], ["daily-history", "desktop-history"],
@@ -22,6 +25,7 @@
     let pending;
     let closing = false;
     let nextRoute;
+    let textSaving = false;
 
     const available = () => Boolean(state?.daily?.regular && !temporary() && !needsRepair());
     const offersSetup = daily => Boolean(daily?.regular && !daily.completed && daily.onboardingAvailable !== false);
@@ -67,6 +71,8 @@
         }
 
         defaultButton.disabled = !regular || view.defaultAvailable !== true || managed.includes("default");
+        textSave.disabled = !regular || view.textSaveAvailable !== true || textSaving;
+        textCancel.hidden = !textSaving;
         byId("daily-default-note").textContent = managed.includes("default") ? text.managed
             : defaultButton.disabled ? text.defaultUnavailable : text.defaultNote;
         finish.hidden = !regular || !offersSetup(view) || !offersSetup(state.daily);
@@ -139,6 +145,8 @@
             closing = false;
             body.removeAttribute("aria-busy");
             status.textContent = "";
+            textSaving = false;
+            textStatus.textContent = "";
             hidePanel();
             if (dialog.open) dialog.close();
             const target = focus?.getClientRects().length ? focus : byId("options");
@@ -190,6 +198,18 @@
         raw("daily-default");
     };
     closeButton.onclick = () => close();
+    textSave.onclick = () => { if (!textSave.disabled && !pending && !closing) raw("daily-text-save"); };
+    textCancel.onclick = () => { if (textSaving && !closing) raw("daily-text-cancel"); };
+    window.dailyTextSaveStatus = code => {
+        const messages = labels.daily.textSaveStatus;
+        if (!dialog.open || !Object.hasOwn(messages, code)) return;
+        const focused = document.activeElement;
+        textSaving = code === "saving";
+        textStatus.textContent = messages[code];
+        renderControls();
+        if (focused === textCancel && textCancel.hidden) (textSave.disabled ? closeButton : textSave).focus();
+        if (focused === textSave && textSaving) textCancel.focus();
+    };
 
     for (const key of fields) {
         const control = byId(`daily-${key}`);

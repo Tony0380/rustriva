@@ -3,7 +3,10 @@
 const MAX_URL: usize = 4096;
 
 pub fn address(raw: &str) -> Option<String> {
-    if raw.len() > MAX_URL || raw.chars().any(char::is_whitespace) {
+    if raw.len() > MAX_URL
+        || raw.contains('\\')
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         return None;
     }
     let (_, target) = raw.split_once("://")?;
@@ -268,6 +271,7 @@ mod tests {
             "https://example.test/a b",
             "https://example.test/a\n",
             "https://example.test\\@other.test",
+            "https://example.test\\repaired",
             "https://example.test/NUL\0",
             "file:///test",
             "data:text/html,test",

@@ -48,6 +48,9 @@ enum Message {
     Routed(u64, Box<Message>),
     OpenImport(String),
     Update(windows::updates::Event),
+    TextSave(u64, Result<u64, crate::daily_download::Error>),
+    #[cfg(windows)]
+    LinkActivation(crate::link_activation::Request),
     Shell(String),
     Agent(Action, Reply, Instant),
     Changed(u32),
@@ -175,6 +178,9 @@ struct Host {
     import_fixture: Option<u16>,
     import_dialog: bool,
     about_open: bool,
+    daily: Option<crate::daily::View>,
+    daily_open: bool,
+    can_reopen_tab: bool,
 }
 
 fn regular_directory() -> Result<PathBuf, String> {
@@ -272,7 +278,9 @@ fn branding() -> Result<(Icon, String), String> {
     let html = include_str!("shell.html")
         .replace("/*SHELL_STYLE*/", include_str!("shell.css"))
         .replace("/*DESKTOP_STYLE*/", include_str!("desktop-surfaces.css"))
+        .replace("/*DAILY_STYLE*/", include_str!("daily-settings.css"))
         .replace("/*DESKTOP_CODE*/", include_str!("desktop-surfaces.js"))
+        .replace("/*DAILY_CODE*/", include_str!("daily-settings.js"))
         .replace("/*SHELL_LABELS*/", include_str!("labels.js"))
         .replace("/*SHELL_CODE*/", include_str!("shell.js"))
         .replace("LOGO_BASE64", &STANDARD.encode(buffer.into_inner()));
@@ -442,6 +450,9 @@ fn desktop(options: Options, dir: &std::path::Path, policy: Policy) -> Result<()
         import_fixture,
         import_dialog: false,
         about_open: false,
+        daily: None,
+        daily_open: false,
+        can_reopen_tab: false,
     };
     if options.exit_on_stdin_close {
         let stop = events.create_proxy();
@@ -587,7 +598,11 @@ impl Host {
     }
 
     fn dialog(&self) -> bool {
-        self.import_dialog || self.favorites_dialog || self.desktop_dialog || self.about_open
+        self.import_dialog
+            || self.favorites_dialog
+            || self.desktop_dialog
+            || self.about_open
+            || self.daily_open
     }
     fn can_move_workspace(&self) -> bool {
         self.session.spaces.len() > 1
@@ -702,7 +717,8 @@ impl Host {
    "forward":view.is_some_and(|v|v.can_go_forward().unwrap_or(false)),
    "agent":self.role==Role::Agent,"regular":matches!(self.role, Role::Regular(_)),"language":locale,"labels":messages,
    "intent":(self.intent!=0).then(||self.intent.to_string()),"windowId":self.window_id,"windows":self.window_list,"persistence":self.persistence,
-   "profile":self.role.profile().unwrap_or(0) as u8,"desktop":desktop,
+   "profile":self.role.profile().unwrap_or(0) as u8,"desktop":desktop,"daily": self.daily,
+   "canReopenTab":self.can_reopen_tab,
    "private":self.role==Role::Private,"isolated":self.role==Role::Isolated});
         self.toolbar
             .evaluate_script(&format!("window.render?.({state})"))
@@ -847,6 +863,12 @@ impl Host {
                     use wry::WebViewExtMacOS;
                     self.filter.as_ref().ok_or(FAILED)?.install(&view.manager());
                 }
+            }
+            if let Some(daily) = &self.daily
+                && daily.zoom != 100
+            {
+                view.zoom(f64::from(daily.zoom) / 100.0)
+                    .map_err(|_| FAILED)?;
             }
             view.load_url(&url).map_err(|_| FAILED)?;
             if regular {
@@ -1111,8 +1133,11 @@ impl Host {
             }
             #[cfg(target_os = "macos")]
             Message::FixtureContentFocus(_) | Message::FixtureToolbarFocus(_) => {}
+            #[cfg(windows)]
+            Message::LinkActivation(_) => {}
             Message::ReaderResult { .. }
             | Message::Update(_)
+            | Message::TextSave(..)
             | Message::Visited(..)
             | Message::Quit(_)
             | Message::Routed(_, _) => {}

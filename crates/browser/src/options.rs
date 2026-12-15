@@ -66,7 +66,7 @@ impl Options {
                 if flag == "--profile" && matches!(id.as_str(), "1" | "2") && open == "--open" =>
             {
                 external = Some(
-                    address(url)
+                    crate::link_activation::address(url)
                         .ok_or("Expected one absolute HTTP(S) address without credentials.")?,
                 );
                 Some(if id == "1" { 1 } else { 2 })

@@ -102,17 +102,21 @@ def check(executable, server, home):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
-    exe = parser.parse_args().executable.resolve(strict=True)
-    with Listener() as server, tempfile.TemporaryDirectory(prefix="rustriva-activation-") as home:
-        worker = threading.Thread(target=server.serve_forever)
-        worker.start()
-        try:
-            check(exe, server, home)
-        finally:
-            server.shutdown()
-            worker.join(timeout=5)
-    require(server.events == ["control", "page", "page", "control"],
-            "unexpected request, missing control or cookie")
+    parser.add_argument("--runs", type=int, choices=range(1, 4), default=1)
+    options = parser.parse_args()
+    exe = options.executable.resolve(strict=True)
+    for run in range(1, options.runs + 1):
+        with Listener() as server, tempfile.TemporaryDirectory(prefix="rustriva-activation-") as home:
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                check(exe, server, home)
+            finally:
+                server.shutdown()
+                worker.join(timeout=5)
+        require(server.events == ["control", "page", "page", "control"],
+                "unexpected request, missing control or cookie")
+        print(f"PASS: independent 50-tab desktop trial {run}/{options.runs}")
     if sys.platform == "darwin":
         print("PASS: synthetic AppKit F6 from the content first responder to the focused address bar")
     print("PASS: profile 2, two explicit opens, favorites, two windows, moved workspace, "

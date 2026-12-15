@@ -459,6 +459,10 @@ impl Browser {
     }
 
     pub(super) fn update_schedule(&mut self, now: Instant) -> Option<Instant> {
+        use rustriva_trust::policy::{Context, Operation};
+        self.policy
+            .check(Context::Regular, Operation::Updates)
+            .ok()?;
         let next = self.updates.next?;
         if next > now {
             return Some(next);
@@ -479,9 +483,28 @@ impl Browser {
     }
 
     pub(super) fn about_command(&mut self, key: u64, command: &str) -> Result {
+        use rustriva_trust::policy::{Context, Operation};
         let host = self.host_mut(key)?;
         if command == "updates-close" {
             return host.close_about();
+        }
+        let accesses_installer = matches!(
+            command,
+            "updates-download" | "updates-save" | "updates-show" | "updates-open"
+        );
+        if !matches!(host.role, Role::Regular(_))
+            || host
+                .policy
+                .check(Context::Regular, Operation::Updates)
+                .is_err()
+            || (accesses_installer
+                && host
+                    .policy
+                    .check(Context::Regular, Operation::Downloads)
+                    .is_err())
+        {
+            host.notice("policyDenied");
+            return Ok(());
         }
         if command == "updates" {
             if host.about_open || host.dialog() || host.persistence != "applied" {

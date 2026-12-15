@@ -210,6 +210,15 @@
     </div>
     <div class="daily-row daily-system">
       <div>
+        <h3 data-daily-copy="textSaveTitle"></h3>
+        <p id="daily-text-note" data-daily-copy="textSaveNote"></p>
+        <p id="daily-text-status" role="status" aria-atomic="true"></p>
+      </div>
+      <button id="daily-text-save" type="button" disabled aria-describedby="daily-text-note" data-daily-copy="textSave"></button>
+      <button id="daily-text-cancel" type="button" hidden data-daily-copy="textCancel"></button>
+    </div>
+    <div class="daily-row daily-system">
+      <div>
         <h3 data-daily-copy="defaultTitle"></h3>
         <p id="daily-default-note"></p>
       </div>

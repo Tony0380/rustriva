@@ -73,5 +73,47 @@
     get("updates-dismiss").click();
     await wait(() => !about.open);
     check(state.tabs.length === 3 && loaded());
+
+    const daily = get("daily-settings-dialog");
+    const tabIds = () => state.tabs.map(tab => tab.id).join(",");
+    const before = tabIds();
+    const active = state.active;
+    const openDaily = () => {
+        get("url").value = "rustriva://settings";
+        get("location").requestSubmit();
+    };
+    const choose = async (id, value, confirmed) => {
+        const field = get(id);
+        check(!field.disabled);
+        field.value = value;
+        field.dispatchEvent(new Event("change", { bubbles: true }));
+        await wait(() => confirmed() && !get("daily-settings-body").hasAttribute("aria-busy"));
+    };
+    const language = state.language;
+    for (const locale of [language, language === "it" ? "en" : "it"]) {
+        if (state.language !== locale) {
+            raw("language");
+            await wait(() => state.language === locale);
+        }
+        openDaily();
+        await wait(() => daily.open && document.activeElement === get("daily-settings-title"));
+        check(get("daily-settings-title").textContent === (locale === "it" ? "Impostazioni" : "Settings"));
+        check(get("daily-default").disabled && state.daily.startup === "restore");
+        await choose("daily-startup", "new-tab", () => state.daily.startup === "new-tab");
+        await choose("daily-startup", "restore", () => state.daily.startup === "restore");
+        await choose("daily-zoom", "125", () => state.daily.zoom === 125);
+        await choose("daily-zoom", "100", () => state.daily.zoom === 100);
+        await choose("daily-contrast", "true", () => document.documentElement.hasAttribute("data-daily-contrast"));
+        await choose("daily-contrast", "false", () => !document.documentElement.hasAttribute("data-daily-contrast"));
+        await choose("daily-search", "duckduckgo", () => state.daily.search === "duckduckgo");
+        await choose("daily-search", "off", () => state.daily.search === "off");
+        check(before === tabIds() && state.active === active);
+        get("daily-settings-close").click();
+        await wait(() => !daily.open);
+        check(document.activeElement === get("url"));
+    }
+    raw("language");
+    await wait(() => state.language === language);
+    check(before === tabIds() && state.active === active && loaded());
     window.ipc.postMessage("desktop-ok");
 })().catch(() => window.ipc.postMessage("desktop-error"));

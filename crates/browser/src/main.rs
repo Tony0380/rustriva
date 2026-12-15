@@ -4,6 +4,12 @@
 #[cfg(any(windows, target_os = "macos", test))]
 mod controller;
 #[cfg(any(windows, target_os = "macos", test))]
+mod daily;
+#[cfg(any(windows, target_os = "macos", test))]
+mod daily_default;
+#[cfg(any(windows, target_os = "macos", test))]
+mod daily_download;
+#[cfg(any(windows, target_os = "macos", test))]
 mod desktop_features;
 #[cfg(any(windows, target_os = "macos", test))]
 mod engine;
@@ -11,6 +17,8 @@ mod engine;
 mod host;
 #[cfg(any(windows, target_os = "macos", test))]
 mod import;
+#[cfg(any(windows, target_os = "macos", test))]
+mod link_activation;
 #[cfg(windows)]
 mod network;
 #[cfg(any(windows, target_os = "macos", test))]

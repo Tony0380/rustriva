@@ -80,12 +80,22 @@ impl Controller {
         Self::open_with_seed(dir, profile, || Ok(seed))
     }
 
+    #[cfg(test)]
     pub fn open_with_seed(
         dir: &Path,
         profile: u128,
         seed: impl FnOnce() -> Result<Book, String>,
     ) -> Result<Self, String> {
-        let mut store = DesktopStore::open(dir, profile).map_err(problem)?;
+        let store = DesktopStore::open(dir, profile).map_err(problem)?;
+        Self::from_store(dir, profile, store, seed)
+    }
+
+    pub fn from_store(
+        dir: &Path,
+        profile: u128,
+        mut store: DesktopStore,
+        seed: impl FnOnce() -> Result<Book, String>,
+    ) -> Result<Self, String> {
         let desktop = match store.load().map_err(problem)? {
             Some(desktop) => {
                 desktop.validate().map_err(problem)?;
@@ -550,7 +560,7 @@ impl Controller {
     }
 }
 
-fn problem(error: StoreError) -> String {
+pub(crate) fn problem(error: StoreError) -> String {
     match error {
         StoreError::ProfileInUse => "The desktop profile is already in use.",
         StoreError::OutcomeUnknown => "Desktop save outcome unknown. Check the saved desktop.",

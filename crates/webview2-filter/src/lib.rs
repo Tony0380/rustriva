@@ -3,6 +3,7 @@
 
 pub mod accelerators;
 pub mod download;
+pub mod link_activation;
 pub mod navigation;
 pub mod shutdown;
 
