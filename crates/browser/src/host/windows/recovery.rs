@@ -13,7 +13,7 @@ const DESKTOP_STAGES: [&str; 4] = ["favorites", "about", "update-fixture", "sett
 const DESKTOP_FAILURE: &str = "Desktop toolbar check failed.";
 
 fn desktop_assertion(raw: &str) -> Option<u8> {
-    raw.parse().ok().filter(|id| (0..=46).contains(id))
+    raw.parse().ok().filter(|id| (0..=57).contains(id))
 }
 
 pub(super) enum Scenario {

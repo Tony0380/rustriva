@@ -121,6 +121,41 @@ let desktopAssertion = 0;
         get("daily-settings-close").click();
         await wait(43, () => !daily.open);
         await wait(44, () => document.activeElement === get("url"));
+
+        const options = get("options");
+        const settings = get("daily-settings");
+        const settingsTitle = locale === "it" ? "Impostazioni" : "Settings";
+        options.click();
+        check(47, () => options.getAttribute("aria-expanded") === "true"
+            && !get("settings").hidden && !settings.hidden && !settings.disabled
+            && settings.textContent === settingsTitle);
+        settings.click();
+        await wait(48, () => daily.open && document.activeElement === get("daily-settings-title"));
+        check(49, () => get("daily-settings-title").textContent === settingsTitle);
+        get("daily-settings-close").click();
+        await wait(50, () => !daily.open && document.activeElement === options
+            && options.getAttribute("aria-expanded") === "false");
+
+        const lazyCopy = () => !state.live && state.active !== active
+            && state.tabs.slice(0, -1).map(tab => tab.id).join(",") === before
+            && state.tabs.at(-1).id === state.active && state.tabs.at(-1).address === url;
+        const duplicate = get("daily-tab-duplicate");
+        get("actions-" + active).click();
+        check(51, () => !get("tab-actions").hidden && !duplicate.hidden && !duplicate.disabled
+            && duplicate.textContent === (locale === "it" ? "Duplica scheda" : "Duplicate tab"));
+        duplicate.click();
+        await wait(52, lazyCopy);
+        const copyId = state.active;
+        get("close-" + copyId).click();
+        await wait(53, () => tabIds() === before && state.active === active && loaded() && state.canReopenTab);
+        const reopen = get("daily-tab-reopen");
+        get("actions-" + active).click();
+        check(54, () => !get("tab-actions").hidden && !reopen.hidden && !reopen.disabled
+            && reopen.textContent === (locale === "it" ? "Riapri scheda chiusa" : "Reopen closed tab"));
+        key(55, "T", { ...primary, shiftKey: true });
+        await wait(56, () => state.active !== copyId && lazyCopy());
+        get("close-" + state.active).click();
+        await wait(57, () => tabIds() === before && state.active === active && loaded());
     }
     raw("language");
     await wait(45, () => state.language === language);
