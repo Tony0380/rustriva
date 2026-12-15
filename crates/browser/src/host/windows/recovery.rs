@@ -1,6 +1,7 @@
 //! Self-contained checks. The AppKit focus test uses a visible fixture window. The seeding process writes only inside a
 //! fresh empty temporary directory and never receives a profile path.
 use super::*;
+use crate::options::RecoveryCheck;
 use std::{
     io::{self, Write},
     process::{Command, Stdio},
@@ -8,12 +9,16 @@ use std::{
 
 #[cfg(target_os = "macos")]
 mod focus;
+mod modes;
+mod startup;
+
+pub(in crate::host) use modes::daily_modes;
 
 const DESKTOP_STAGES: [&str; 4] = ["favorites", "about", "update-fixture", "settings"];
 const DESKTOP_FAILURE: &str = "Desktop toolbar check failed.";
 
 fn desktop_assertion(raw: &str) -> Option<u8> {
-    raw.parse().ok().filter(|id| (0..=57).contains(id))
+    raw.parse().ok().filter(|id| (0..=84).contains(id))
 }
 
 pub(super) enum Scenario {
@@ -29,6 +34,11 @@ pub(super) enum Scenario {
         stage: Option<&'static str>,
         #[cfg(target_os = "macos")]
         focus: focus::Probe,
+    },
+    DailyModes {
+        port: u16,
+        policy: Policy,
+        probe: modes::Probe,
     },
     Surfaces {
         port: u16,
@@ -49,6 +59,7 @@ pub(super) enum Scenario {
         late: bool,
         projection: Option<Duration>,
     },
+    Startup(Box<startup::Probe>),
     Open {
         port: u16,
         approved: bool,
@@ -64,7 +75,19 @@ fn scratch() -> Result<TempDir> {
         .map_err(|_| FAILED.into())
 }
 
-pub(in crate::host) fn run(port: u16) -> Result {
+pub(in crate::host) fn run(check: RecoveryCheck) -> Result {
+    match check {
+        RecoveryCheck::Restore(port) => restore(port),
+        RecoveryCheck::Startup => startup::run(),
+        RecoveryCheck::StartupStage {
+            port,
+            language,
+            stage,
+        } => startup::run_stage(port, language, stage),
+    }
+}
+
+fn restore(port: u16) -> Result {
     let dir = scratch()?;
     // Terminate the seeding process without destructors at a known committed
     // checkpoint. The separate DATA tests crash inside the SQLite transaction.
@@ -194,16 +217,16 @@ impl Scenario {
             Self::Desktop { started: false, .. } => "first-title",
             Self::Desktop { stage, .. } => stage.unwrap_or("start-controls"),
             Self::Restart { .. } => "restore",
+            Self::Startup(probe) => return probe.deadline_error(),
             _ => "fixture",
         };
         format!("Desktop verification timed out. stage={stage}")
     }
 
     pub(super) fn policy(&self) -> Policy {
-        if let Self::Regular { policy, .. } = self {
-            *policy
-        } else {
-            Policy::default()
+        match self {
+            Self::Regular { policy, .. } | Self::DailyModes { policy, .. } => *policy,
+            _ => Policy::default(),
         }
     }
     pub(super) fn startup(&self) -> Option<String> {
@@ -221,10 +244,12 @@ impl Scenario {
             Self::Regular { .. } => None,
             Self::Restart { port: p, .. }
             | Self::Desktop { port: p, .. }
+            | Self::DailyModes { port: p, .. }
             | Self::Surfaces { port: p, .. }
             | Self::Seed(p)
             | Self::Restore { port: p, .. }
             | Self::Open { port: p, .. } => Some(*p),
+            Self::Startup(probe) => Some(probe.port),
         }
     }
     pub(super) fn import_port(&self) -> Option<u16> {
@@ -247,6 +272,8 @@ impl Scenario {
         match self {
             Self::Restart { seen, .. } if seen.len() == 2 => Ok(()),
             Self::Regular { .. } | Self::Desktop { done: true, .. } => Ok(()),
+            Self::DailyModes { probe, .. } if probe.done() => Ok(()),
+            Self::Startup(probe) => probe.finish(),
             Self::Surfaces {
                 projected: true,
                 done: true,
@@ -289,6 +316,8 @@ impl Scenario {
         };
         match self {
             Self::Regular { .. } => {}
+            Self::DailyModes { probe, .. } => return probe.step(b, target, key, text),
+            Self::Startup(probe) => return probe.intercept(b, key, text),
             Self::Surfaces {
                 started,
                 projected,

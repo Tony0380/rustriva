@@ -307,8 +307,10 @@ pub fn run(options: Options) -> Result<(), String> {
         return Err("Run isolated checks outside a managed session.".into());
     }
     match options.check {
+        Some(Check::ImportRoutes(port)) => return windows::import_routes(port, policy),
         Some(Check::DesktopSeed(port)) => return recovery::desktop_seed(port),
         Some(Check::Desktop(port)) => return recovery::desktop(port),
+        Some(Check::DailyModes(port)) => return recovery::daily_modes(port),
         Some(Check::Surfaces(port)) => return recovery::surfaces(port),
         Some(Check::Profiles { port, visible }) => return privacy::run(port, visible),
         Some(Check::Recovery(port)) => return recovery::run(port),

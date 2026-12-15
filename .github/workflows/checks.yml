@@ -74,6 +74,11 @@ jobs:
         run: ${{ matrix.binary }} --check-shell
       - name: Exercise regular profile activation, favorites and desktop restart
         run: ${{ matrix.python }} -I -B -S -W error tools/check-desktop.py ${{ matrix.binary }} --runs 3
+      - name: Verify native managed and private settings in English and Italian
+        run: ${{ matrix.python }} -I -B -S -W error tools/check-desktop.py ${{ matrix.binary }} --daily-modes
+      - name: Verify first run and cold startup in English and Italian
+        shell: bash
+        run: ${{ matrix.binary }} --check-startup
       - name: Deliver explicit links to a closed and an already open Windows profile
         if: matrix.os == 'windows-2025'
         run: ${{ matrix.python }} -I -B -S -W error tools/check-link-activation.py ${{ matrix.binary }}
@@ -89,6 +94,8 @@ jobs:
         run: ${{ matrix.python }} -I -B -S tools/check-isolation.py ${{ matrix.binary }}
       - name: Confirm, reopen and undo imports without loading documents
         run: ${{ matrix.python }} -I -B -S -W error bench/import_workload.py ${{ matrix.binary }} --runs 1
+      - name: Exercise Setup and Settings import routes in English and Italian
+        run: ${{ matrix.python }} -I -B -S -W error tools/check-import.py ${{ matrix.binary }}
       - name: Check independent profiles and disposable sessions
         run: ${{ matrix.python }} -I -B -S tools/check-profiles.py ${{ matrix.binary }}
       - name: Open one imported occurrence only after explicit confirmation

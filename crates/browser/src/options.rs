@@ -7,14 +7,73 @@ use url::Url;
 pub enum Check {
     Toolbar,
     Desktop(u16),
+    DailyModes(u16),
     Surfaces(u16),
     DesktopSeed(u16),
     Engine(u16),
     Import(u16),
+    ImportRoutes(u16),
     Open(u16),
     Profiles { port: u16, visible: bool },
-    Recovery(u16),
+    Recovery(RecoveryCheck),
     Seed(u16),
+}
+
+#[derive(Clone, Copy)]
+pub enum RecoveryCheck {
+    Restore(u16),
+    Startup,
+    StartupStage {
+        port: u16,
+        language: StartupLanguage,
+        stage: StartupStage,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StartupLanguage {
+    English,
+    Italian,
+}
+
+impl StartupLanguage {
+    pub const ALL: [Self; 2] = [Self::English, Self::Italian];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::Italian => "it",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StartupStage {
+    FirstRun,
+    Dismissed,
+    Restore,
+    NewTab,
+    ReopenNewTab,
+}
+
+impl StartupStage {
+    pub const ALL: [Self; 5] = [
+        Self::FirstRun,
+        Self::Dismissed,
+        Self::Restore,
+        Self::NewTab,
+        Self::ReopenNewTab,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FirstRun => "first-run",
+            Self::Dismissed => "dismissed",
+            Self::Restore => "restore",
+            Self::NewTab => "new-tab",
+            Self::ReopenNewTab => "reopen-new-tab",
+        }
+    }
 }
 
 pub struct Options {
@@ -91,10 +150,32 @@ impl Options {
         }
         let check = match args.as_slice() {
             [flag] if flag == "--check-shell" => Some(Check::Toolbar),
+            [flag] if flag == "--check-startup" => Some(Check::Recovery(RecoveryCheck::Startup)),
+            [flag, port, language, stage] if flag == "--check-startup-stage" => {
+                let port = port
+                    .parse()
+                    .ok()
+                    .filter(|n: &u16| *n != 0)
+                    .ok_or("Expected a nonzero fixture port.")?;
+                let language = StartupLanguage::ALL
+                    .into_iter()
+                    .find(|value| value.as_str() == language)
+                    .ok_or("Expected a supported fixture language.")?;
+                let stage = StartupStage::ALL
+                    .into_iter()
+                    .find(|value| value.as_str() == stage)
+                    .ok_or("Expected a supported startup stage.")?;
+                Some(Check::Recovery(RecoveryCheck::StartupStage {
+                    port,
+                    language,
+                    stage,
+                }))
+            }
             [flag, port]
                 if matches!(
                     flag.as_str(),
                     "--check-desktop"
+                        | "--check-daily-modes"
                         | "--check-desktop-surfaces"
                         | "--check-desktop-seed"
                         | "--check-recovery"
@@ -112,22 +193,29 @@ impl Options {
                 Some(match flag.as_str() {
                     "--check-desktop-seed" => Check::DesktopSeed(port),
                     "--check-desktop" => Check::Desktop(port),
+                    "--check-daily-modes" => Check::DailyModes(port),
                     "--check-desktop-surfaces" => Check::Surfaces(port),
                     "--check-open" => Check::Open(port),
                     "--check-profiles" | "--check-profiles-visible" => Check::Profiles {
                         port,
                         visible: flag == "--check-profiles-visible",
                     },
-                    "--check-recovery" => Check::Recovery(port),
+                    "--check-recovery" => Check::Recovery(RecoveryCheck::Restore(port)),
                     _ => Check::Seed(port),
                 })
             }
-            [flag, port] if flag == "--check-import" => Some(Check::Import(
-                port.parse()
+            [flag, port] if matches!(flag.as_str(), "--check-import" | "--check-import-routes") => {
+                let port = port
+                    .parse()
                     .ok()
                     .filter(|n: &u16| *n != 0)
-                    .ok_or("Expected a nonzero fixture port.")?,
-            )),
+                    .ok_or("Expected a nonzero fixture port.")?;
+                Some(if flag == "--check-import-routes" {
+                    Check::ImportRoutes(port)
+                } else {
+                    Check::Import(port)
+                })
+            }
             [flag, port] if flag == "--check-engine" => Some(Check::Engine(
                 port.parse::<u16>()
                     .ok()
@@ -138,7 +226,7 @@ impl Options {
         };
         if let Some(check) = check {
             let mut sites = BTreeSet::new();
-            if let Check::Engine(port) | Check::Import(port) = check {
+            if let Check::Engine(port) | Check::Import(port) | Check::ImportRoutes(port) = check {
                 sites.insert(format!("http://127.0.0.1:{port}"));
             }
             return Ok(Self {
@@ -313,13 +401,49 @@ mod tests {
         assert!(options.hidden && options.transport.is_none());
         assert!(options.access.allows("http://127.0.0.1:8123/duplicate"));
         assert!(!options.access.allows("https://example.org/"));
+        let routes = parse("--check-import-routes 8123").unwrap();
+        assert!(routes.hidden && routes.profile.is_none() && routes.transport.is_none());
+        assert!(matches!(routes.check, Some(Check::ImportRoutes(8123))));
+        assert!(routes.access.allows("http://127.0.0.1:8123/"));
+        assert!(!routes.access.allows("https://example.org/"));
         for bad in [
             "--check-import 0",
             "--check-import 80 --mcp",
+            "--check-import-routes 0",
+            "--check-import-routes 80 --mcp",
             "--check-engine 0",
             "--check-engine https://example.org",
             "--check-engine 80 --mcp",
             "--check-shell --mcp",
+        ] {
+            assert!(parse(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn startup_checks_take_only_fixed_synthetic_inputs() {
+        let suite = parse("--check-startup").unwrap();
+        assert!(matches!(
+            suite.check,
+            Some(Check::Recovery(RecoveryCheck::Startup))
+        ));
+        assert!(suite.profile.is_none() && suite.transport.is_none());
+        let stage = parse("--check-startup-stage 8123 it new-tab").unwrap();
+        assert!(matches!(
+            stage.check,
+            Some(Check::Recovery(RecoveryCheck::StartupStage {
+                port: 8123,
+                language: StartupLanguage::Italian,
+                stage: StartupStage::NewTab,
+            }))
+        ));
+        for bad in [
+            "--check-startup --mcp",
+            "--profile 1 --check-startup",
+            "--check-startup-stage 0 it first-run",
+            "--check-startup-stage 8123 de first-run",
+            "--check-startup-stage 8123 en path",
+            "--check-startup-stage 8123 en first-run path",
         ] {
             assert!(parse(bad).is_err());
         }
