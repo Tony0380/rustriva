@@ -12,7 +12,7 @@ pub enum Check {
     Engine(u16),
     Import(u16),
     Open(u16),
-    Profiles(u16),
+    Profiles { port: u16, visible: bool },
     Recovery(u16),
     Seed(u16),
 }
@@ -99,6 +99,7 @@ impl Options {
                         | "--check-desktop-seed"
                         | "--check-recovery"
                         | "--check-profiles"
+                        | "--check-profiles-visible"
                         | "--check-open"
                         | "--check-recovery-seed"
                 ) =>
@@ -113,7 +114,10 @@ impl Options {
                     "--check-desktop" => Check::Desktop(port),
                     "--check-desktop-surfaces" => Check::Surfaces(port),
                     "--check-open" => Check::Open(port),
-                    "--check-profiles" => Check::Profiles(port),
+                    "--check-profiles" | "--check-profiles-visible" => Check::Profiles {
+                        port,
+                        visible: flag == "--check-profiles-visible",
+                    },
                     "--check-recovery" => Check::Recovery(port),
                     _ => Check::Seed(port),
                 })

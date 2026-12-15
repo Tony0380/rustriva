@@ -236,11 +236,12 @@ class Sandbox:
         return dirs
 
     @asynccontextmanager
-    async def browser(self, executable, *origins, active=0):
+    async def browser(self, executable, *origins, active=0, visible=False):
         before = self.check(active)
         allowed = [arg for origin in origins for arg in ("--allow-origin", origin)]
+        visibility = [] if visible else ["--hidden"]
         process = await asyncio.create_subprocess_exec(
-            str(executable), "--hidden", "--mcp", *allowed,
+            str(executable), *visibility, "--mcp", *allowed,
             cwd=self.scratch.parent, env=self.env, limit=2**20,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

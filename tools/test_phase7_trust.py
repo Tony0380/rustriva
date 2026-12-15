@@ -3,6 +3,7 @@
 import importlib.util
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 
 spec = importlib.util.spec_from_file_location("trust", Path(__file__).with_name("check-phase7-trust.py"))
@@ -10,10 +11,11 @@ trust = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(trust)
 
 
-def receipt(*, context="secure", bridge="absent", before=None, media=None, after=None):
+def receipt(*, context="secure", bridge="absent", before=None, media=None, after=None,
+            visibility=("visible", "visible")):
     states = ["denied", "prompt", "unsupported", "unsupported", "prompt", "denied"]
     return [",".join([context, bridge, *(before or states), *(media or ["denied", "no-match"]),
-                      *(after or states)])]
+                      *(after or states), *visibility])]
 
 
 class ReceiptTests(unittest.TestCase):
@@ -41,6 +43,13 @@ class ReceiptTests(unittest.TestCase):
         states[0] = "timeout"
         with self.assertRaisesRegex(trust.isolation.IsolationError, "Permission query timed out"):
             trust.parse_receipt(receipt(before=states))
+
+    def test_webkit_gate_requires_visibility_at_both_ends(self):
+        with patch.object(trust.sys, "platform", "darwin"):
+            trust.parse_receipt(receipt())
+            for states in (("visible", "hidden"), ("hidden", "visible")):
+                with self.assertRaisesRegex(trust.isolation.IsolationError, "visibility state"):
+                    trust.parse_receipt(receipt(visibility=states))
 
     def test_rejects_missing_duplicate_and_nonconforming_headers(self):
         for headers in ([], receipt() * 2, ["secure,absent"], receipt(media=["arbitrary", "denied"])):

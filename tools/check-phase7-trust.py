@@ -94,6 +94,15 @@ async function missingDevice(kind) {
     });
 }
 async function trustHeaders() {
+    if (REQUIRE_VISIBLE && document.visibilityState !== 'visible') {
+        await bounded(() => new Promise(resolve => {
+            document.addEventListener('visibilitychange', resolve, {once: true});
+        }));
+        if (document.visibilityState !== 'visible') {
+            return {'X-Rustriva-Trust': 'visibility-timeout'};
+        }
+    }
+    const initialVisibility = document.visibilityState;
     const bridge = typeof window.ipc?.postMessage === 'function' ? 'present' : 'absent';
     const descriptors = [
         {name: 'camera'}, {name: 'microphone'}, {name: 'midi', sysex: true},
@@ -103,21 +112,25 @@ async function trustHeaders() {
     const media = [await missingDevice('video'), await missingDevice('audio')];
     const after = await Promise.all(descriptors.map(permission));
     return {'X-Rustriva-Trust': [isSecureContext ? 'secure' : 'insecure', bridge,
-        ...before, ...media, ...after].join(',')};
+        ...before, ...media, ...after, initialVisibility, document.visibilityState].join(',')};
 }
 """
 
 
 def parse_receipt(headers):
     require(len(headers) == 1, "Expected one trust receipt per audited document")
+    require(headers[0] != "visibility-timeout", "Permission probe did not become visible")
     values = headers[0].split(",")
     count = len(PERMISSIONS)
-    require(len(values) == 2 + count * 2 + 2, "Malformed trust receipt")
+    require(len(values) == 2 + count * 2 + 2 + 2, "Malformed trust receipt")
     require(values[0] == "secure", "Permission probe did not run in a secure context")
     require(values[1] == "absent", "Privileged toolbar IPC binding exposed to a content page")
     before = values[2:2 + count]
     media = values[2 + count:4 + count]
-    after = values[4 + count:]
+    after = values[4 + count:-2]
+    allowed_visibility = {"visible"} if sys.platform == "darwin" else {"visible", "hidden"}
+    require(all(state in allowed_visibility for state in values[-2:]),
+            "Permission probe did not complete in the required visibility state")
     require("timeout" not in before + after, "Permission query timed out")
     require(all(value in {"denied", "prompt", "unsupported"} for value in before + after),
             "Permission was granted or could not be measured")
@@ -156,7 +169,8 @@ class Sequence(profiles.Sequence):
         super().__init__()
         self.audit_paths = cases
         self.scope = scope
-        self.script = AUDIT.replace("MISSING_DEVICE", "rustriva-no-device-" + secrets.token_hex(32))
+        self.script = AUDIT.replace("MISSING_DEVICE", "rustriva-no-device-" + secrets.token_hex(32)).replace(
+            "REQUIRE_VISIBLE", "true" if sys.platform == "darwin" else "false")
         self.diagnostic = diagnostic
         if scope == "regular":
             self.cases = (("/favorite", None, None),) * len(cases)
@@ -225,9 +239,7 @@ class Fixture(profiles.Fixture):
 
     def end_headers(self):
         sequence = self.server.sequence
-        if (sys.platform == "darwin" and self.path in sequence.audit_paths
-                or sequence.scope == "regular" and self.path == "/favorite"
-                and (sys.platform == "darwin" or sequence.documents == 2)):
+        if sequence.scope == "regular" and self.path == "/favorite" and sequence.documents == 2:
             self.send_header("Permissions-Policy", "camera=(), microphone=(), midi=()")
         super().end_headers()
 
@@ -322,7 +334,8 @@ def check_desktop(executable, sandbox):
     print("PASS: native regular desktop control and page policy fixture")
 
     with listener(Site(sandbox, DESKTOP_CASES, scope="profiles")) as site:
-        result = launch(executable, sandbox, "--check-profiles", str(site.server_port), timeout=90)
+        flag = "--check-profiles-visible" if sys.platform == "darwin" else "--check-profiles"
+        result = launch(executable, sandbox, flag, str(site.server_port), timeout=90)
     if result.returncode or site.failed.is_set():
         site.diagnose(result)
     site.receipts.verify()
@@ -343,17 +356,18 @@ async def deny_agent_operations(client):
 
 
 async def check_agent(executable, sandbox, origin):
-    async with sandbox.browser(executable, origin) as client:
+    visible = sys.platform == "darwin"
+    async with sandbox.browser(executable, origin, visible=visible) as client:
         await deny_agent_operations(client)
         await client.call("navigate", url=origin + "/agent")
         await client.page("checked/agent", "")
-    async with sandbox.browser(executable, origin) as client:
+    async with sandbox.browser(executable, origin, visible=visible) as client:
         await isolation.clean_start(client)
         await client.call("navigate", url=origin + "/fresh-agent")
         await client.page("checked/fresh-agent", "")
     sandbox.env["RUSTRIVA_MANAGED_POLICY"] = POLICY
     try:
-        async with sandbox.browser(executable, origin) as client:
+        async with sandbox.browser(executable, origin, visible=visible) as client:
             await deny_agent_operations(client)
             await client.call("navigate", url=origin + "/managed-agent")
             await client.page("checked/managed-agent", "")

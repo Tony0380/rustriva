@@ -1,4 +1,4 @@
-//! Hidden, same-origin storage check. No toolbar, IPC, saved profile or agent.
+//! Disposable same-origin storage check. No toolbar, IPC, saved profile or agent.
 use super::content_builder;
 use std::{
     collections::HashMap,
@@ -47,6 +47,7 @@ struct View {
 struct Fixture<'a> {
     root: &'a Path,
     window: &'a Window,
+    visible: bool,
     origin: String,
     proxy: EventLoopProxy<(Slot, String)>,
     #[cfg(target_os = "macos")]
@@ -102,6 +103,13 @@ impl Fixture<'_> {
         if let std::collections::hash_map::Entry::Vacant(entry) = views.entry(slot) {
             entry.insert(self.open(slot)?);
         }
+        if self.visible {
+            for (owner, view) in views.iter() {
+                view.web.set_visible(*owner == slot).map_err(|_| FAILED)?;
+            }
+            self.window.set_focus();
+            views[&slot].web.focus().map_err(|_| FAILED)?;
+        }
         views[&slot]
             .web
             .load_url(&format!("{}{path}", self.origin))
@@ -146,7 +154,7 @@ impl Fixture<'_> {
     }
 }
 
-fn exercise(root: &Path, port: u16) -> Result<(), String> {
+fn exercise(root: &Path, port: u16, visible: bool) -> Result<(), String> {
     for name in ["first", "second", "private"] {
         let dir = root.join(name);
         fs::create_dir(&dir).map_err(|_| FAILED)?;
@@ -155,13 +163,14 @@ fn exercise(root: &Path, port: u16) -> Result<(), String> {
     }
     let mut events = EventLoopBuilder::with_user_event().build();
     let window = WindowBuilder::new()
-        .with_visible(false)
+        .with_visible(visible)
         .build(&events)
         .map_err(|_| FAILED)?;
     let origin = crate::options::origin(&format!("http://127.0.0.1:{port}/")).ok_or(FAILED)?;
     let fixture = Fixture {
         root,
         window: &window,
+        visible,
         #[cfg(target_os = "macos")]
         filter: rustriva_webkit_filter::Filter::compile(root, &[origin.clone()].into())
             .ok_or(FAILED)?,
@@ -212,7 +221,7 @@ pub(super) fn remove(directory: &Path) -> Result<(), String> {
     Err("Cannot remove the temporary profile directory.".into())
 }
 
-pub(crate) fn run(port: u16) -> Result<(), String> {
+pub(crate) fn run(port: u16, visible: bool) -> Result<(), String> {
     if port == 0
         || std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_some()
         || std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_some()
@@ -223,7 +232,7 @@ pub(crate) fn run(port: u16) -> Result<(), String> {
         .prefix("rustriva-profiles-")
         .tempdir()
         .map_err(|_| FAILED)?;
-    let result = exercise(root.path(), port);
+    let result = exercise(root.path(), port, visible);
     remove(root.path())?;
     result?;
     println!("PASS: native profile probe");

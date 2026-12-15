@@ -358,6 +358,14 @@ impl Scenario {
                 }
                 let h = b.host_mut(key)?;
                 if text == "ready" {
+                    // This synthetic AppKit scenario waits on page state.
+                    // WebKit can defer capture requests while the view is
+                    // hidden, so activate before waiting for the page title.
+                    #[cfg(target_os = "macos")]
+                    {
+                        h.window.set_visible(true);
+                        h.window.set_focus();
+                    }
                     *ready = true;
                     h.send_state()?;
                 }
@@ -374,8 +382,6 @@ impl Scenario {
                         check_controls(h)?;
                         #[cfg(target_os = "macos")]
                         {
-                            h.window.set_visible(true);
-                            h.window.set_focus();
                             h.toolbar
                                 .evaluate_script(
                                     "setTimeout(()=>window.ipc.postMessage('focus-view'),150)",

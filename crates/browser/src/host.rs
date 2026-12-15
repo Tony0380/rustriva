@@ -296,7 +296,7 @@ pub fn run(options: Options) -> Result<(), String> {
         Some(Check::DesktopSeed(port)) => return recovery::desktop_seed(port),
         Some(Check::Desktop(port)) => return recovery::desktop(port),
         Some(Check::Surfaces(port)) => return recovery::surfaces(port),
-        Some(Check::Profiles(port)) => return privacy::run(port),
+        Some(Check::Profiles { port, visible }) => return privacy::run(port, visible),
         Some(Check::Recovery(port)) => return recovery::run(port),
         Some(Check::Seed(port)) => return recovery::seed(port),
         Some(Check::Open(port)) => return recovery::open(port),
