@@ -83,6 +83,12 @@ def check(executable, server, home):
     )
     expected = (b"PASS: profile 2, two explicit opens, favorites, two windows, "
                 b"moved workspace, 50 tabs and restart")
+    if result.returncode:
+        for stage in ("toolbar-ready", "first-title", "start-controls", "favorites", "about",
+                      "update-fixture", "settings", "restore"):
+            marker = f"Desktop verification timed out. stage={stage}"
+            if marker.encode("ascii") in result.stderr:
+                require(False, f"{marker} page_requests={server.events.count('page')}")
     for cause in (b"AppKit did not move focus into the address bar.",
                   b"AppKit fixture window did not become key.",
                   b"AppKit content input did not receive focus.",

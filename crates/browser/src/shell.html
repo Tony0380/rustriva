@@ -327,6 +327,9 @@
 <script>/*SHELL_CODE*/</script>
 <script>/*DESKTOP_CODE*/</script>
 <script>/*DAILY_CODE*/</script>
-<script>raw("ready");</script>
+<script>
+// Readiness belongs to this toolbar, independent of any early projection.
+window.ipc.postMessage("ready");
+</script>
 </body>
 </html>

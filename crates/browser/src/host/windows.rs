@@ -166,7 +166,7 @@ fn run(root: PathBuf, profile: u8, test: &mut Scenario) -> Result {
         }
         let now = Instant::now();
         if test.port().is_some() && now >= deadline {
-            result = Err("Desktop verification timed out.".into());
+            result = Err(test.deadline_error());
             *flow = ControlFlow::Exit;
             return;
         }

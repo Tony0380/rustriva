@@ -19,6 +19,7 @@ pub(super) enum Scenario {
         started: bool,
         ready: bool,
         done: bool,
+        stage: Option<&'static str>,
         #[cfg(target_os = "macos")]
         focus: focus::Probe,
     },
@@ -180,6 +181,17 @@ fn verify_panes(host: &Host) -> Result {
 }
 
 impl Scenario {
+    pub(super) fn deadline_error(&self) -> String {
+        let stage = match self {
+            Self::Desktop { ready: false, .. } => "toolbar-ready",
+            Self::Desktop { started: false, .. } => "first-title",
+            Self::Desktop { stage, .. } => stage.unwrap_or("start-controls"),
+            Self::Restart { .. } => "restore",
+            _ => "fixture",
+        };
+        format!("Desktop verification timed out. stage={stage}")
+    }
+
     pub(super) fn policy(&self) -> Policy {
         if let Self::Regular { policy, .. } = self {
             *policy
@@ -351,10 +363,21 @@ impl Scenario {
                 started,
                 ready,
                 done,
+                stage,
                 #[cfg(target_os = "macos")]
                 focus,
                 ..
             } => {
+                if *started && let Some(next) = text.strip_prefix("desktop-step:") {
+                    *stage = match next {
+                        "favorites" => Some("favorites"),
+                        "about" => Some("about"),
+                        "update-fixture" => Some("update-fixture"),
+                        "settings" => Some("settings"),
+                        _ => return Err(FAILED.into()),
+                    };
+                    return Ok(Some(false));
+                }
                 if text == "desktop-error" {
                     return Err("Desktop toolbar check failed.".into());
                 }
@@ -616,6 +639,7 @@ pub(in crate::host) fn desktop_seed(port: u16) -> Result {
         ready: false,
         started: false,
         done: false,
+        stage: None,
         #[cfg(target_os = "macos")]
         focus: focus::Probe::default(),
     };
@@ -644,6 +668,21 @@ fn desktop_roundtrip(dir: &Path, port: u16) -> Result {
         .output()
         .map_err(|_| FAILED)?;
     if !output.status.success() || output.stdout != b"DESKTOP SAVED\n" {
+        let errors = String::from_utf8_lossy(&output.stderr);
+        for stage in [
+            "toolbar-ready",
+            "first-title",
+            "start-controls",
+            "favorites",
+            "about",
+            "update-fixture",
+            "settings",
+        ] {
+            let timeout = format!("Desktop verification timed out. stage={stage}");
+            if errors.contains(&timeout) {
+                return Err(timeout);
+            }
+        }
         for code in [
             "AppKit did not move focus into the address bar.",
             "AppKit fixture window did not become key.",
@@ -656,7 +695,7 @@ fn desktop_roundtrip(dir: &Path, port: u16) -> Result {
             "Desktop toolbar check failed.",
             "Cannot attach browser keyboard controls.",
         ] {
-            if String::from_utf8_lossy(&output.stderr).contains(code) {
+            if errors.contains(code) {
                 return Err(code.into());
             }
         }

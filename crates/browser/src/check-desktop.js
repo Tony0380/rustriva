@@ -20,6 +20,8 @@
     const ready = () => dialog.open && !get("favorites-close").disabled;
     const loaded = () => state.live && state.tabs.at(-1).id === state.active
         && state.tabs.at(-1).title === "Synthetic favorite";
+    const stage = name => window.ipc.postMessage("desktop-step:" + name);
+    stage("favorites");
     await wait(() => state?.tabs.length === 2 && state.canBookmark && loaded());
     const original = state.active;
     const url = state.tabs.at(-1).address;
@@ -45,6 +47,7 @@
     await wait(() => !dialog.open);
     check(state.tabs.length === 3 && loaded());
 
+    stage("about");
     const about = get("updates-dialog");
     const openAbout = () => {
         get("url").value = "rustriva://settings/help";
@@ -58,6 +61,7 @@
     get("updates-dismiss").click();
     await wait(() => !about.open);
 
+    stage("update-fixture");
     window.ipc.postMessage("updates-fixture");
     await wait(() => window.updatesFixtureReady === true);
     openAbout();
@@ -74,6 +78,7 @@
     await wait(() => !about.open);
     check(state.tabs.length === 3 && loaded());
 
+    stage("settings");
     const daily = get("daily-settings-dialog");
     const tabIds = () => state.tabs.map(tab => tab.id).join(",");
     const before = tabIds();
