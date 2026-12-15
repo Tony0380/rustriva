@@ -99,7 +99,7 @@ def check_windows_icon(path):
     large, small = wintypes.HICON(), wintypes.HICON()
     try:
         extracted = extract(filename, 0, ctypes.byref(large), ctypes.byref(small), 1)
-        require(extracted == 1 and large and small, "Could not load both application icon sizes")
+        require(extracted in (1, 2) and large and small, "Could not load both application icon sizes")
     finally:
         for icon in (large, small):
             if icon:
