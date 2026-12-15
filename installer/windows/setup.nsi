@@ -103,6 +103,8 @@ Section
     File "InstallWorker.exe"
     SetOutPath "$PLUGINSDIR\payload"
     File "payload\*"
+    # Keep the process out of its plugin directory so NSIS can remove it on exit.
+    SetOutPath "$TEMP"
     ClearErrors
     WriteUninstaller "$PLUGINSDIR\Uninstall.exe"
     IfErrors 0 +5
@@ -117,5 +119,6 @@ Section "Uninstall"
     InitPluginsDir
     SetOutPath "$PLUGINSDIR"
     File "InstallWorker.exe"
+    SetOutPath "$TEMP"
     !insertmacro RunWorker uninstall un.
 SectionEnd
