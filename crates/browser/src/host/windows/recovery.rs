@@ -9,6 +9,13 @@ use std::{
 #[cfg(target_os = "macos")]
 mod focus;
 
+const DESKTOP_STAGES: [&str; 4] = ["favorites", "about", "update-fixture", "settings"];
+const DESKTOP_FAILURE: &str = "Desktop toolbar check failed.";
+
+fn desktop_assertion(raw: &str) -> Option<u8> {
+    raw.parse().ok().filter(|id| (0..=46).contains(id))
+}
+
 pub(super) enum Scenario {
     Regular {
         policy: Policy,
@@ -369,17 +376,21 @@ impl Scenario {
                 ..
             } => {
                 if *started && let Some(next) = text.strip_prefix("desktop-step:") {
-                    *stage = match next {
-                        "favorites" => Some("favorites"),
-                        "about" => Some("about"),
-                        "update-fixture" => Some("update-fixture"),
-                        "settings" => Some("settings"),
-                        _ => return Err(FAILED.into()),
-                    };
+                    *stage = DESKTOP_STAGES
+                        .into_iter()
+                        .find(|candidate| *candidate == next);
+                    if stage.is_none() {
+                        return Err(FAILED.into());
+                    }
                     return Ok(Some(false));
                 }
-                if text == "desktop-error" {
-                    return Err("Desktop toolbar check failed.".into());
+                if *started
+                    && let Some(id) = text
+                        .strip_prefix("desktop-error:")
+                        .and_then(desktop_assertion)
+                {
+                    let stage = stage.unwrap_or("start-controls");
+                    return Err(format!("{DESKTOP_FAILURE} stage={stage} assertion={id}"));
                 }
                 if text == "desktop-ok" && *started {
                     verify_desktop(b, target, key)?;
@@ -669,6 +680,16 @@ fn desktop_roundtrip(dir: &Path, port: u16) -> Result {
         .map_err(|_| FAILED)?;
     if !output.status.success() || output.stdout != b"DESKTOP SAVED\n" {
         let errors = String::from_utf8_lossy(&output.stderr);
+        for line in errors.lines() {
+            if let Some((stage, id)) = line
+                .strip_prefix(&format!("Rustriva: {DESKTOP_FAILURE} stage="))
+                .and_then(|line| line.split_once(" assertion="))
+                && (stage == "start-controls" || DESKTOP_STAGES.contains(&stage))
+                && let Some(id) = desktop_assertion(id)
+            {
+                return Err(format!("{DESKTOP_FAILURE} stage={stage} assertion={id}"));
+            }
+        }
         for stage in [
             "toolbar-ready",
             "first-title",
@@ -692,7 +713,7 @@ fn desktop_roundtrip(dir: &Path, port: u16) -> Result {
             "AppKit toolbar did not become first responder.",
             "Web content did not receive focus.",
             "Desktop verification timed out.",
-            "Desktop toolbar check failed.",
+            DESKTOP_FAILURE,
             "Cannot attach browser keyboard controls.",
         ] {
             if errors.contains(code) {

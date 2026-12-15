@@ -79,6 +79,25 @@ class ReceiptTests(unittest.TestCase):
 
 
 class FixtureTests(unittest.TestCase):
+    def test_native_stage_error_accepts_only_fixed_fields(self):
+        classify = trust.desktop["fixture_stage_error"]
+        self.assertEqual(
+            classify(b"Raw stack omitted\nRustriva: Desktop toolbar check failed. stage=settings assertion=44\n"),
+            "Desktop toolbar check failed. stage=settings assertion=44",
+        )
+        self.assertEqual(
+            classify(b"Rustriva: Desktop verification timed out. stage=restore\r\n"),
+            "Desktop verification timed out. stage=restore",
+        )
+        for line in (
+            b"Desktop toolbar check failed. stage=custom assertion=1",
+            b"Desktop toolbar check failed. stage=settings assertion=47",
+            b"Desktop toolbar check failed. stage=settings assertion=44 extra",
+            b"Desktop verification timed out. stage=custom",
+        ):
+            with self.subTest(line=line):
+                self.assertIsNone(classify(line))
+
     def test_audited_page_requires_an_exact_synthetic_device(self):
         sequence = trust.Sequence(trust.DESKTOP_CASES, "profiles")
         page = sequence.observe("/seed-1", []).decode()

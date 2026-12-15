@@ -3,6 +3,7 @@ import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -50,6 +51,26 @@ def require(ok, message):
         raise SystemExit("FAIL: " + message)
 
 
+def fixture_stage_error(stderr):
+    """Return one allowlisted native failure detail without exposing stderr."""
+    for line in stderr.splitlines():
+        line = line.removeprefix(b"Rustriva: ")
+        if re.fullmatch(
+            rb"Desktop verification timed out\. stage="
+            rb"(toolbar-ready|first-title|start-controls|favorites|about|update-fixture|settings|restore)",
+            line,
+        ):
+            return line.decode("ascii")
+        match = re.fullmatch(
+            rb"Desktop toolbar check failed\. stage="
+            rb"(start-controls|favorites|about|update-fixture|settings) assertion=([0-9]{1,2})",
+            line,
+        )
+        if match and int(match[2]) <= 46:
+            return line.decode("ascii")
+    return None
+
+
 def check(executable, server, home):
     port = str(server.server_port)
     origin = "http://127.0.0.1:" + port
@@ -83,12 +104,8 @@ def check(executable, server, home):
     )
     expected = (b"PASS: profile 2, two explicit opens, favorites, two windows, "
                 b"moved workspace, 50 tabs and restart")
-    if result.returncode:
-        for stage in ("toolbar-ready", "first-title", "start-controls", "favorites", "about",
-                      "update-fixture", "settings", "restore"):
-            marker = f"Desktop verification timed out. stage={stage}"
-            if marker.encode("ascii") in result.stderr:
-                require(False, f"{marker} page_requests={server.events.count('page')}")
+    if result.returncode and (marker := fixture_stage_error(result.stderr)):
+        require(False, f"{marker} page_requests={server.events.count('page')}")
     for cause in (b"AppKit did not move focus into the address bar.",
                   b"AppKit fixture window did not become key.",
                   b"AppKit content input did not receive focus.",
