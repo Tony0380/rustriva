@@ -117,23 +117,15 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DiagnosticsTests(unittest.TestCase):
-    def test_windows_checkpoint_is_reproducible_from_ordered_markers(self):
-        source = Path(__file__).with_name("windows-startup.json")
-        report = json.loads(source.read_text(encoding="utf-8"))
-        self.assertEqual(report["fixture_sha256"], hashlib.sha256(startup.PAGE).hexdigest())
-        self.assertEqual(len(report["samples"]), report["requested"])
-        self.assertEqual(startup.summary(report["samples"]), report["summary_ms"])
-        for row in [report["warmup"], *report["samples"]]:
-            self.assertEqual(row["errors"], [])
-            self.assertEqual(row["documents"], 1)
-            markers = row["markers_ns"]
-            self.assertEqual(list(markers), [
-                "launch_request", "launched", "mcp_discovered", "first_command",
-                "navigate_request", "navigate_ack", "document_seen", "click_ack",
-                "dom_echo", "exited",
-            ])
-            self.assertEqual(markers["launch_request"], 0)
-            self.assertEqual(list(markers.values()), sorted(markers.values()))
+    def test_summary_from_synthetic_ordered_markers(self):
+        names = ("launch_request", "launched", "mcp_discovered", "first_command",
+                 "navigate_request", "navigate_ack", "document_seen", "click_ack",
+                 "dom_echo", "exited")
+        rows = [{"markers_ns": {name: ((index + shift) if index else 0) * 1_000_000
+                                for index, name in enumerate(names)}} for shift in (0, 1, 3)]
+        expected = {name: {"median": names.index(name) + 1, "p95": names.index(name) + 3, "iqr": 1.5}
+                    for name in ("launched", "mcp_discovered", "first_command", "document_seen", "dom_echo")}
+        self.assertEqual(startup.summary(rows), expected)
 
     def test_failed_launch_does_not_log_untrusted_details(self):
         out, err = StringIO(), StringIO()

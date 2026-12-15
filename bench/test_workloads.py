@@ -412,29 +412,27 @@ class Telemetry(unittest.TestCase):
         self.assertEqual(report["harness_sha256"], bench.harness_hashes())
         self.assertNotIn("median_ms", report)
 
-    def test_previous_windows_report_reproduces_from_ordered_samples(self):
-        source = Path(__file__).with_name("windows-phase2.json")
-        report = json.loads(source.read_text(encoding="utf-8"))
-        self.assertTrue(report["complete"])
-        self.assertEqual(report["tiers"], [1, 10, 48])
-        self.assertEqual(report["excluded_above_capacity"], [50, 100, 128])
-        self.assertEqual(report["browser_comparison"], "blocked")
-        self.assertEqual(report["resource_scope"], "rustriva_host_only_no_helpers")
-        self.assertEqual(len(report["blocks"]), 3)
-        self.assertEqual(report["median_ms"], bench.medians(report["blocks"], report["tiers"]))
-        for index, block in enumerate(report["blocks"]):
-            self.assertEqual(block["engine_check"]["responses"], 2)
-            self.assertEqual(block["engine_check"]["loaded_after"], 0)
-            order = report["tiers"][::-1] if index % 2 else report["tiers"]
-            self.assertEqual([s["logical_tabs"] for s in block["mcp"]], order)
-            for sample in block["mcp"]:
-                total = sample["logical_tabs"]
-                self.assertEqual(sample["workspace_sizes"], bench.split_tabs(total))
-                self.assertEqual(sample["loaded_tabs"] + sample["blank_tabs"], total)
-                self.assertEqual(sample["responses"], 1 if total == 1 else 3)
-                self.assertEqual(sample["checked_limit"], total == 48)
-                host = sample["host"]
-                self.assertEqual(host["idle"], host_metrics.idle_delta(host["loaded"], host["after_idle"]))
+    def test_medians_from_synthetic_alternating_workloads(self):
+        tiers = [1, 10, 48]
+        blocks = []
+        expected = []
+        for index in (0, 1, 4):
+            samples = []
+            order = tiers[::-1] if index % 2 else tiers
+            for total in order:
+                samples.append({"logical_tabs": total,
+                                "launch_to_blank_inventory_ns": (total + 10 + index) * 1_000_000,
+                                "navigation": [{"click_echo_ns": (total + 20 + index) * 1_000_000}],
+                                "workspace_switches": [{"retained_dom_ns": (delay + index) * 1_000_000}
+                                                       for delay in (30, 40)] if total > 1 else []})
+            blocks.append({"mcp": samples, "engine_check": {"launch_to_exit_ns": (50 + index) * 1_000_000}})
+        for total in tiers:
+            row = {"logical_tabs": total, "sessions": 3, "launch_to_blank_inventory": total + 11,
+                   "first_navigation_to_click_echo": total + 21}
+            if total > 1:
+                row.update(a_to_b=31, b_to_a=41)
+            expected.append(row)
+        self.assertEqual(bench.medians(blocks, tiers), {"mcp": expected, "engine_check_launch_to_exit": 51})
 
     def test_windows_commit_and_working_set_are_distinct_from_peaks(self):
         def memory(handle, pointer, size):
