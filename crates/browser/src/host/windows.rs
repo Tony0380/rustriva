@@ -17,6 +17,7 @@ mod daily_settings;
 mod daily_transfer;
 mod favorites;
 mod features;
+mod import_check;
 pub(super) mod recovery;
 pub(super) mod updates;
 use recovery::Scenario;
@@ -64,10 +65,25 @@ pub(super) fn regular(profile: u8, policy: Policy, external: Option<String>) -> 
 }
 
 fn run(root: PathBuf, profile: u8, test: &mut Scenario) -> Result {
+    run_desktop(root, profile, test, None)
+}
+
+pub(super) fn import_routes(port: u16, policy: Policy) -> Result {
+    import_check::run(port, policy)
+}
+
+fn run_desktop(
+    root: PathBuf,
+    profile: u8,
+    test: &mut Scenario,
+    mut import_check: Option<&mut import_check::Probe>,
+) -> Result {
     let (logo, html) = branding()?;
     let mut events = EventLoopBuilder::<Message>::with_user_event().build();
+    let import_port = import_check.as_ref().map(|probe| probe.port);
+    let test_port = import_port.or_else(|| test.port());
     let updates = updates::Updates::new(
-        profile != 0 && test.port().is_none() && !test.policy().managed(),
+        profile != 0 && test_port.is_none() && !test.policy().managed(),
         &root,
     );
     let mut browser = Browser {
@@ -80,8 +96,8 @@ fn run(root: PathBuf, profile: u8, test: &mut Scenario) -> Result {
         events: events.create_proxy(),
         logo,
         html,
-        test_port: test.port(),
-        import_fixture: test.import_port(),
+        test_port,
+        import_fixture: import_port.or_else(|| test.import_port()),
         updates,
         text_save: None,
     };
@@ -109,7 +125,14 @@ fn run(root: PathBuf, profile: u8, test: &mut Scenario) -> Result {
         }
         let status = match event {
             Event::UserEvent(Message::Routed(key, event)) if browser.hosts.contains_key(&key) => {
-                browser.route(target, key, *event, test)
+                match import_check
+                    .as_mut()
+                    .map_or(Ok(None), |probe| probe.observe(&mut browser, key, &event))
+                {
+                    Ok(Some(done)) => Ok(done),
+                    Ok(None) => browser.route(target, key, *event, test),
+                    Err(error) => Err(error),
+                }
             }
             Event::UserEvent(Message::Update(event)) => browser.update_event(event).map(|()| false),
             Event::UserEvent(Message::TextSave(key, outcome)) => {
@@ -148,7 +171,7 @@ fn run(root: PathBuf, profile: u8, test: &mut Scenario) -> Result {
                 *flow = ControlFlow::Exit;
                 return;
             }
-            Err(error) if test.port().is_some() => {
+            Err(error) if test_port.is_some() => {
                 result = Err(error);
                 *flow = ControlFlow::Exit;
                 return;
@@ -165,8 +188,10 @@ fn run(root: PathBuf, profile: u8, test: &mut Scenario) -> Result {
             Ok(false) => {}
         }
         let now = Instant::now();
-        if test.port().is_some() && now >= deadline {
-            result = Err(test.deadline_error());
+        if test_port.is_some() && now >= deadline {
+            result = Err(import_check
+                .as_ref()
+                .map_or_else(|| test.deadline_error(), |probe| probe.error("timeout")));
             *flow = ControlFlow::Exit;
             return;
         }
@@ -175,7 +200,7 @@ fn run(root: PathBuf, profile: u8, test: &mut Scenario) -> Result {
             browser.refresh();
         }
         let next_update = browser.update_schedule(now);
-        let next_browser_read = (test.port().is_some()
+        let next_browser_read = (test_port.is_some()
             || browser.hosts.values().any(|h| h.visible.is_some()))
         .then_some(next_read);
         *flow = next_update

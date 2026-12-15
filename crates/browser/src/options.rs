@@ -12,6 +12,7 @@ pub enum Check {
     DesktopSeed(u16),
     Engine(u16),
     Import(u16),
+    ImportRoutes(u16),
     Open(u16),
     Profiles { port: u16, visible: bool },
     Recovery(u16),
@@ -125,12 +126,18 @@ impl Options {
                     _ => Check::Seed(port),
                 })
             }
-            [flag, port] if flag == "--check-import" => Some(Check::Import(
-                port.parse()
+            [flag, port] if matches!(flag.as_str(), "--check-import" | "--check-import-routes") => {
+                let port = port
+                    .parse()
                     .ok()
                     .filter(|n: &u16| *n != 0)
-                    .ok_or("Expected a nonzero fixture port.")?,
-            )),
+                    .ok_or("Expected a nonzero fixture port.")?;
+                Some(if flag == "--check-import-routes" {
+                    Check::ImportRoutes(port)
+                } else {
+                    Check::Import(port)
+                })
+            }
             [flag, port] if flag == "--check-engine" => Some(Check::Engine(
                 port.parse::<u16>()
                     .ok()
@@ -141,7 +148,7 @@ impl Options {
         };
         if let Some(check) = check {
             let mut sites = BTreeSet::new();
-            if let Check::Engine(port) | Check::Import(port) = check {
+            if let Check::Engine(port) | Check::Import(port) | Check::ImportRoutes(port) = check {
                 sites.insert(format!("http://127.0.0.1:{port}"));
             }
             return Ok(Self {
@@ -316,9 +323,16 @@ mod tests {
         assert!(options.hidden && options.transport.is_none());
         assert!(options.access.allows("http://127.0.0.1:8123/duplicate"));
         assert!(!options.access.allows("https://example.org/"));
+        let routes = parse("--check-import-routes 8123").unwrap();
+        assert!(routes.hidden && routes.profile.is_none() && routes.transport.is_none());
+        assert!(matches!(routes.check, Some(Check::ImportRoutes(8123))));
+        assert!(routes.access.allows("http://127.0.0.1:8123/"));
+        assert!(!routes.access.allows("https://example.org/"));
         for bad in [
             "--check-import 0",
             "--check-import 80 --mcp",
+            "--check-import-routes 0",
+            "--check-import-routes 80 --mcp",
             "--check-engine 0",
             "--check-engine https://example.org",
             "--check-engine 80 --mcp",
