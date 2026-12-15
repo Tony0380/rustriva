@@ -44,12 +44,25 @@ struct View {
     _context: WebContext,
 }
 
+enum Receipt {
+    Document(Slot, String),
+    #[cfg(windows)]
+    Retired(Slot, bool),
+}
+
+enum Progress {
+    #[cfg(windows)]
+    WaitingForRetirement,
+    Next,
+    Complete,
+}
+
 struct Fixture<'a> {
     root: &'a Path,
     window: &'a Window,
     visible: bool,
     origin: String,
-    proxy: EventLoopProxy<(Slot, String)>,
+    proxy: EventLoopProxy<Receipt>,
     #[cfg(target_os = "macos")]
     filter: rustriva_webkit_filter::Filter,
 }
@@ -76,7 +89,7 @@ impl Fixture<'_> {
             .with_navigation_handler(move |url| allowed.contains(&url))
             .with_document_title_changed_handler(move |title| {
                 if title == "mismatch" || title.starts_with("checked/") {
-                    let _ = proxy.send_event((slot, title));
+                    let _ = proxy.send_event(Receipt::Document(slot, title));
                 }
             })
             .build_as_child(self.window)
@@ -121,36 +134,77 @@ impl Fixture<'_> {
         views: &mut HashMap<Slot, View>,
         step: usize,
         (sender, title): (Slot, String),
-    ) -> Result<bool, String> {
+        #[cfg(windows)] pending: &mut HashMap<Slot, rustriva_webview2_filter::shutdown::Retirement>,
+    ) -> Result<Progress, String> {
         let (slot, path) = STEPS[step];
+        let view = views.get(&slot).ok_or(FAILED)?;
         if sender != slot
             || title != format!("checked{path}")
-            || views[&slot].web.url().map_err(|_| FAILED)? != format!("{}{path}", self.origin)
+            || view.web.url().map_err(|_| FAILED)? != format!("{}{path}", self.origin)
         {
             return Err(FAILED.into());
         }
         match path {
             "/read-private" => {
                 // Reopen the private view on the SAME, still intact root.
+                #[cfg(target_os = "macos")]
                 views.remove(&Private);
-                // A normal Windows context must retain its data across view
-                // recreation before testing deletion of the same directory.
                 #[cfg(windows)]
-                views.remove(&Second);
+                {
+                    // Closing a controller begins asynchronous WebView2
+                    // shutdown. Wait for the runtime to release both roots.
+                    self.retire(views, pending, Private)?;
+                    self.retire(views, pending, Second)?;
+                    return Ok(Progress::WaitingForRetirement);
+                }
             }
             "/fresh-private" => {
-                views.remove(&Second);
-                let directory = self.root.join("second");
-                remove(&directory)?;
-                fs::create_dir(directory).map_err(|_| FAILED)?;
+                #[cfg(target_os = "macos")]
+                {
+                    views.remove(&Second);
+                    self.replace_second()?;
+                }
+                #[cfg(windows)]
+                {
+                    self.retire(views, pending, Second)?;
+                    return Ok(Progress::WaitingForRetirement);
+                }
             }
             _ => {}
         }
+        self.next(views, step)
+    }
+
+    fn next(&self, views: &mut HashMap<Slot, View>, step: usize) -> Result<Progress, String> {
         if step + 1 == STEPS.len() {
-            return Ok(true);
+            return Ok(Progress::Complete);
         }
         self.load(views, step + 1)?;
-        Ok(false)
+        Ok(Progress::Next)
+    }
+
+    fn replace_second(&self) -> Result<(), String> {
+        let directory = self.root.join("second");
+        remove(&directory)?;
+        fs::create_dir(directory).map_err(|_| FAILED.into())
+    }
+
+    #[cfg(windows)]
+    fn retire(
+        &self,
+        views: &mut HashMap<Slot, View>,
+        pending: &mut HashMap<Slot, rustriva_webview2_filter::shutdown::Retirement>,
+        slot: Slot,
+    ) -> Result<(), String> {
+        let view = views.remove(&slot).ok_or(FAILED)?;
+        let proxy = self.proxy.clone();
+        let watch =
+            rustriva_webview2_filter::shutdown::Retirement::watch(&view.web, move |normal| {
+                let _ = proxy.send_event(Receipt::Retired(slot, normal));
+            })
+            .map_err(|_| FAILED)?;
+        pending.insert(slot, watch);
+        Ok(())
     }
 }
 
@@ -178,6 +232,8 @@ fn exercise(root: &Path, port: u16, visible: bool) -> Result<(), String> {
         proxy: events.create_proxy(),
     };
     let mut views = HashMap::new();
+    #[cfg(windows)]
+    let mut pending = HashMap::new();
     let mut step = 0;
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut result = Err("Profile isolation check closed early.".into());
@@ -191,8 +247,33 @@ fn exercise(root: &Path, port: u16, visible: bool) -> Result<(), String> {
             result = Err("Profile isolation check timed out.".into());
             *control = ControlFlow::Exit;
         } else if let Event::UserEvent(receipt) = event {
-            match fixture.advance(&mut views, step, receipt) {
-                Ok(false) => step += 1,
+            let outcome = match receipt {
+                Receipt::Document(slot, title) => fixture.advance(
+                    &mut views,
+                    step,
+                    (slot, title),
+                    #[cfg(windows)]
+                    &mut pending,
+                ),
+                #[cfg(windows)]
+                Receipt::Retired(slot, normal) => {
+                    if pending.remove(&slot).is_none() || !normal {
+                        Err("The synthetic WebView2 profile did not shut down cleanly.".into())
+                    } else if !pending.is_empty() {
+                        Ok(Progress::WaitingForRetirement)
+                    } else if STEPS[step].1 == "/fresh-private" {
+                        fixture
+                            .replace_second()
+                            .and_then(|()| fixture.next(&mut views, step))
+                    } else {
+                        fixture.next(&mut views, step)
+                    }
+                }
+            };
+            match outcome {
+                #[cfg(windows)]
+                Ok(Progress::WaitingForRetirement) => {}
+                Ok(Progress::Next) => step += 1,
                 outcome => {
                     result = outcome.map(|_| ());
                     *control = ControlFlow::Exit;

@@ -122,6 +122,23 @@ class Profiles(unittest.TestCase):
         with self.assertRaisesRegex(Rejected, "Unexpected cookie header"):
             sequence.verify(process())
 
+    def test_cookie_diagnostic_distinguishes_storage_loss_from_a_foreign_marker(self):
+        for observed in ("absent", "other-fixture-profile", "unexpected-header"):
+            sequence = profiles.Sequence()
+            exchanges = iter(requests(sequence))
+            for path, cookies in exchanges:
+                if path == "/retain-2":
+                    break
+                sequence.observe(path, cookies)
+            received = {
+                "absent": [],
+                "other-fixture-profile": cookie(sequence.markers[0]),
+                "unexpected-header": ["unrelated=synthetic"],
+            }[observed]
+            with self.subTest(observed=observed), self.assertRaises(Rejected):
+                sequence.observe("/retain-2", received)
+            self.assertEqual(sequence.first_cookie_mismatch, ("/retain-2", "document", observed))
+
     def test_replay_skipped_receipts_and_no_traffic_fail(self):
         sequence = profiles.Sequence()
         for path, expected in requests(sequence):

@@ -3,6 +3,7 @@
 
 pub mod accelerators;
 pub mod navigation;
+pub mod shutdown;
 
 use webview2_com::{
     CoTaskMemPWSTR,

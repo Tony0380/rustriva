@@ -2,13 +2,15 @@
 
 ## Windows x64
 
-1. Sign in to GitHub with access to the private Rustriva repository. Download the Windows x64 ZIP and `SHA256SUMS.txt` from the Releases page. Compare the ZIP hash with `Get-FileHash -Algorithm SHA256 <zip-path>` in PowerShell.
+1. Download the Windows x64 ZIP and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Tony0380/rustriva/releases). Compare the ZIP hash with `Get-FileHash -Algorithm SHA256 "<zip-path>"` in PowerShell.
 2. Extract the entire ZIP into a new folder. Double-click `rustriva.exe`. No compiler or terminal is required to launch it. Windows needs the [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/). The runtime is installed separately.
 3. Use a disposable browsing session to try tabs, workspaces, favorites and the import preview. The executable is unsigned and organizational application policies may block it. Keep those policies enabled.
 
 ## macOS arm64
 
-Use the Mac instructions only when your release lists a verified macOS asset. The development app targets macOS 14 or later on Apple silicon and uses the bundled system WKWebView. Native preview archives use an ad hoc seal without Developer ID or notarization. Organizational or Gatekeeper policies may restrict launch.
+1. Download the macOS arm64 ZIP and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Tony0380/rustriva/releases). Compare the ZIP hash with `shasum -a 256 "<zip-path>"` in Terminal.
+2. Double-click the ZIP in Finder to extract it. Open `Rustriva.app` from the extracted folder. The app needs Apple silicon and macOS 14 or later. It uses the system WKWebView.
+3. Use a disposable browsing session to try the same features. The app uses an ad hoc signature and has no Developer ID signature or notarization. Gatekeeper or organizational policies may restrict launch. Keep those policies enabled.
 
 ## Update, back up and remove
 

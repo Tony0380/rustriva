@@ -1,4 +1,4 @@
-"""Build a private Apple silicon preview and test the exact archive contents."""
+"""Build an Apple silicon Developer Preview and test the exact archive contents."""
 
 import hashlib
 import json
@@ -106,7 +106,8 @@ def main():
         run(binary, "--check-shell", timeout=65)
         run(sys.executable, "-I", "-B", "-S", "tools/smoke-browser.py", binary, timeout=320)
         for script in ("tools/check-isolation.py", "tools/check-profiles.py", "tools/check-open.py",
-                       "tools/check-desktop.py", "tools/check-desktop-surfaces.py"):
+                       "tools/check-desktop.py", "tools/check-desktop-surfaces.py",
+                       "tools/check-phase7-trust.py"):
             run(sys.executable, "-I", "-B", "-S", script, binary, timeout=320)
         run(sys.executable, "-I", "-B", "-S", "-W", "error", "bench/import_workload.py",
             binary, "--runs", "3", "--output", PACKAGE.parent / "macos-arm64-imports.json", timeout=190)

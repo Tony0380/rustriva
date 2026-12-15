@@ -52,8 +52,6 @@ DESKTOP_ONLY = (
 )
 PERMISSIONS = ("camera", "microphone", "midi-sysex", "hid", "usb", "serial")
 HEADER = "X-Rustriva-Trust"
-STAGES = {"start", "storage", "storage-error", "script-error", "query-before",
-          "video", "audio", "query-after", "receipt", "receipt-error"}
 
 # The selected ID does not come from enumerateDevices and is never read back.
 # No unconstrained request, stream processing, device chooser or payload is used.
@@ -165,13 +163,12 @@ class Receipts:
 
 
 class Sequence(profiles.Sequence):
-    def __init__(self, cases, scope, diagnostic=False):
+    def __init__(self, cases, scope):
         super().__init__()
         self.audit_paths = cases
         self.scope = scope
         self.script = AUDIT.replace("MISSING_DEVICE", "rustriva-no-device-" + secrets.token_hex(32)).replace(
             "REQUIRE_VISIBLE", "true" if sys.platform == "darwin" else "false")
-        self.diagnostic = diagnostic
         if scope == "regular":
             self.cases = (("/favorite", None, None),) * len(cases)
         elif scope == "agent":
@@ -193,44 +190,11 @@ class Sequence(profiles.Sequence):
             # The native desktop scenario waits for this title before using the page.
             page = page.replace("'checked' + location.pathname", "'Synthetic favorite'")
             page += '<input aria-label="Test control">'
-        if self.diagnostic:
-            page = page.replace("<script>", """<script>
-async function trace(stage) {
-    try {
-        await fetch('/trace/' + stage + '/' + document.visibilityState,
-                    {mode: 'same-origin', credentials: 'same-origin'});
-    } catch {}
-}
-window.addEventListener('error', () => trace('script-error'));
-</script><script>
-""", 1)
-            page = page.replace("const before = await Promise.all", "await trace('query-before');\n    const before = await Promise.all")
-            page = page.replace("const media = [await missingDevice('video'), await missingDevice('audio')];",
-                                "await trace('video');\n    const video = await missingDevice('video');\n"
-                                "    await trace('audio');\n    const media = [video, await missingDevice('audio')];")
-            page = page.replace("const after = await Promise.all", "await trace('query-after');\n    const after = await Promise.all")
-            page = page.replace("return {'X-Rustriva-Trust':", "await trace('receipt');\n    return {'X-Rustriva-Trust':")
-            page = page.replace("if (!matches(before)) return false;",
-                                "await trace('start');\n    if (!matches(before)) { await trace('storage-error'); return false; }")
-            page = page.replace("const reply = await fetch", "await trace('storage');\n    const reply = await fetch")
-            page = page.replace("check().catch(() => false)", "check().catch(async () => { await trace('receipt-error'); return false; })")
         return page.replace(anchor, "{credentials: 'same-origin', headers: await trustHeaders()}").encode()
 
 
 class Fixture(profiles.Fixture):
     def do_GET(self):
-        if self.path.startswith("/trace/") and self.server.sequence.diagnostic:
-            parts = self.path.split("/")
-            if (len(parts) != 4 or parts[2] not in STAGES or parts[3] not in {"hidden", "visible"}
-                    or self.headers.get_all("Host") != [f"127.0.0.1:{self.server.server_port}"]):
-                self.server.reject("unexpected_trace")
-                self.send_error(400)
-                return
-            print(f"Trust checkpoint: {parts[2]} visibility={parts[3]}", flush=True)
-            self.send_response(204)
-            self.end_headers()
-            self.server.record("answered")
-            return
         if self.path.startswith("/verified/"):
             with self.server.lock:
                 path = self.server.sequence.receipt_path(self.path.removeprefix("/verified"))
@@ -245,11 +209,11 @@ class Fixture(profiles.Fixture):
 
 
 class Site(profiles.Site):
-    def __init__(self, sandbox, cases, *, scope, diagnostic=False):
+    def __init__(self, sandbox, cases, *, scope):
         super().__init__(sandbox)
         self.RequestHandlerClass = Fixture
         self.receipts = Receipts(cases)
-        self.sequence = Sequence(cases, scope, diagnostic)
+        self.sequence = Sequence(cases, scope)
         self.origin = f"http://127.0.0.1:{self.server_port}"
 
     def check_tree(self, path):
@@ -413,8 +377,6 @@ def binary_sha256(executable):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
-    parser.add_argument("--diagnose-regular", action="store_true",
-                        help="trace the regular fixture only, without issuing qualification evidence")
     args = parser.parse_args()
     executable = args.executable.resolve()
     require(sys.platform in ("win32", "darwin"), "Expected Windows or macOS")
@@ -423,16 +385,6 @@ def main():
     print(f"Native target {sys.platform} {platform.machine()} sha256={digest}")
     with tempfile.TemporaryDirectory(prefix="rustriva-trust-") as directory:
         sandbox = isolation.Sandbox(Path(directory).resolve())
-        if args.diagnose_regular:
-            with listener(Site(sandbox, REGULAR_CASES, scope="regular", diagnostic=True)) as site:
-                result = launch(executable, sandbox, "--check-desktop", str(site.server_port), timeout=70)
-            site.diagnose(result)
-            require(not site.failed.is_set(), "Unexpected trace or fixture request")
-            site.receipts.verify()
-            require(result.returncode == 0 and result.stdout.splitlines() == [REGULAR],
-                    "Native regular desktop control did not complete")
-            print("DIAGNOSTIC ONLY: regular fixture completed")
-            return
         verify_cli_modes(executable, sandbox)
         check_desktop(executable, sandbox)
         verify_agent(executable, sandbox)

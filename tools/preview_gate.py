@@ -1,4 +1,4 @@
-"""Fail-closed identity and evidence checks for private preview promotion."""
+"""Fail-closed identity and evidence checks for Developer Preview promotion."""
 
 import hashlib
 import json

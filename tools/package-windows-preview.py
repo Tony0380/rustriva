@@ -1,4 +1,4 @@
-"""Package and exercise the exact Windows x64 binaries for a private preview."""
+"""Package and exercise the exact Windows x64 binaries for a Developer Preview."""
 
 import hashlib
 import json
@@ -63,7 +63,8 @@ def main():
             sys.exit("Inspector failed to read the synthetic export.")
         for script in ("tools/smoke-browser.py", "tools/check-isolation.py",
                        "tools/check-profiles.py", "tools/check-open.py", "tools/check-desktop.py",
-                       "tools/check-desktop-surfaces.py", "tools/check-package-launch.py"):
+                       "tools/check-desktop-surfaces.py", "tools/check-package-launch.py",
+                       "tools/check-phase7-trust.py"):
             print(check(sys.executable, "-I", "-B", "-S", script, browser,
                         timeout=320).decode("utf-8").strip())
         check(sys.executable, "-I", "-B", "-S", "-W", "error", "bench/import_workload.py",
