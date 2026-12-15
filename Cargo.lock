@@ -2202,6 +2202,7 @@ name = "rustriva"
 version = "0.8.1"
 dependencies = [
  "base64 0.22.1",
+ "find-msvc-tools",
  "getrandom 0.4.4",
  "image",
  "rfd",

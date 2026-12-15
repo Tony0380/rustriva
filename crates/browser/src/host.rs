@@ -43,6 +43,8 @@ use wry::{
 const BAR: u32 = 94;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const FAILED: &str = "The native browser operation failed.";
+#[cfg(windows)]
+const APPLICATION_ICON: u16 = 1;
 type Reply = Sender<Result<Value, String>>;
 enum Message {
     Routed(u64, Box<Message>),
@@ -274,8 +276,15 @@ fn branding() -> Result<(Icon, String), String> {
     let mut buffer = Cursor::new(Vec::new());
     logo.write_to(&mut buffer, image::ImageFormat::Png)
         .map_err(|_| FAILED)?;
-    let icon = Icon::from_rgba(logo.to_rgba8().into_raw(), logo.width(), logo.height())
-        .map_err(|_| FAILED)?;
+    let logo_icon = || Icon::from_rgba(logo.to_rgba8().into_raw(), logo.width(), logo.height());
+    #[cfg(windows)]
+    let icon = {
+        use tao::platform::windows::IconExtWindows;
+        Icon::from_resource(APPLICATION_ICON, None).or_else(|_| logo_icon())
+    };
+    #[cfg(target_os = "macos")]
+    let icon = logo_icon();
+    let icon = icon.map_err(|_| FAILED)?;
     let html = include_str!("shell.html")
         .replace("/*SHELL_STYLE*/", include_str!("shell.css"))
         .replace("/*DESKTOP_STYLE*/", include_str!("desktop-surfaces.css"))
@@ -286,6 +295,22 @@ fn branding() -> Result<(Icon, String), String> {
         .replace("/*SHELL_CODE*/", include_str!("shell.js"))
         .replace("LOGO_BASE64", &STANDARD.encode(buffer.into_inner()));
     Ok((icon, html))
+}
+
+#[cfg(windows)]
+fn set_window_icons(window: &Window, scale_factor: f64) {
+    use tao::platform::windows::{IconExtWindows, WindowExtWindows};
+
+    let load = |logical_size: u32| {
+        let size = LogicalSize::new(logical_size, logical_size).to_physical::<u32>(scale_factor);
+        Icon::from_resource(APPLICATION_ICON, Some(size))
+    };
+    if let Ok(icon) = load(16) {
+        window.set_window_icon(Some(icon));
+    }
+    if let Ok(icon) = load(32) {
+        window.set_taskbar_icon(Some(icon));
+    }
 }
 
 pub fn run(options: Options) -> Result<(), String> {
@@ -416,6 +441,8 @@ fn desktop(options: Options, dir: &std::path::Path, policy: Policy) -> Result<()
         .with_min_inner_size(LogicalSize::new(560, 360))
         .build(&events)
         .map_err(|_| "Cannot create desktop window.")?;
+    #[cfg(windows)]
+    set_window_icons(&window, window.scale_factor());
     let mut context = WebContext::new(Some(dir.join("WebView")));
     let route = Route {
         events: events.create_proxy(),
@@ -514,9 +541,13 @@ fn desktop(options: Options, dir: &std::path::Path, policy: Policy) -> Result<()
                 return;
             }
             Event::WindowEvent {
-                event: WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. },
+                event: WindowEvent::Resized(_),
                 ..
             } => host.layout(),
+            Event::WindowEvent {
+                event: WindowEvent::ScaleFactorChanged { scale_factor, .. },
+                ..
+            } => host.scale_changed(scale_factor),
             Event::UserEvent(event) if probe.is_some() => {
                 match probe.as_mut().unwrap().step(&mut host, dir, event) {
                     Ok(false) => {}
@@ -636,6 +667,12 @@ impl Host {
     fn can_move_tab(&self) -> bool {
         self.session.space().tabs.len() > 1 && !self.views.contains_key(&self.session.tab().id)
     }
+    fn scale_changed(&self, _scale_factor: f64) {
+        #[cfg(windows)]
+        set_window_icons(&self.window, _scale_factor);
+        self.layout();
+    }
+
     fn layout(&self) {
         let visible = !self.dialog();
         let expanded = !visible || self.visible.is_none() || self.features.vertical;

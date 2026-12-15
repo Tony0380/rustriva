@@ -351,6 +351,8 @@ impl Browser {
             .with_min_inner_size(LogicalSize::new(560, 360))
             .build(target)
             .map_err(|_| "Cannot create desktop window.")?;
+        #[cfg(windows)]
+        set_window_icons(&window, window.scale_factor());
         let mut context = WebContext::new(Some(dir.join("WebView")));
         let toolbar = toolbar(&window, &mut context, &route, &self.html, role, disposable)?;
         let access = match self.test_port {
@@ -675,7 +677,8 @@ impl Browser {
                 }
                 return Ok(self.hosts.is_empty());
             }
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => h.layout(),
+            WindowEvent::Resized(_) => h.layout(),
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => h.scale_changed(scale_factor),
             WindowEvent::Focused(false) => {
                 h.activation.invalidate();
                 h.controller.invalidate()
