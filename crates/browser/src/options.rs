@@ -15,8 +15,65 @@ pub enum Check {
     ImportRoutes(u16),
     Open(u16),
     Profiles { port: u16, visible: bool },
-    Recovery(u16),
+    Recovery(RecoveryCheck),
     Seed(u16),
+}
+
+#[derive(Clone, Copy)]
+pub enum RecoveryCheck {
+    Restore(u16),
+    Startup,
+    StartupStage {
+        port: u16,
+        language: StartupLanguage,
+        stage: StartupStage,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StartupLanguage {
+    English,
+    Italian,
+}
+
+impl StartupLanguage {
+    pub const ALL: [Self; 2] = [Self::English, Self::Italian];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::Italian => "it",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StartupStage {
+    FirstRun,
+    Dismissed,
+    Restore,
+    NewTab,
+    ReopenNewTab,
+}
+
+impl StartupStage {
+    pub const ALL: [Self; 5] = [
+        Self::FirstRun,
+        Self::Dismissed,
+        Self::Restore,
+        Self::NewTab,
+        Self::ReopenNewTab,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FirstRun => "first-run",
+            Self::Dismissed => "dismissed",
+            Self::Restore => "restore",
+            Self::NewTab => "new-tab",
+            Self::ReopenNewTab => "reopen-new-tab",
+        }
+    }
 }
 
 pub struct Options {
@@ -93,6 +150,27 @@ impl Options {
         }
         let check = match args.as_slice() {
             [flag] if flag == "--check-shell" => Some(Check::Toolbar),
+            [flag] if flag == "--check-startup" => Some(Check::Recovery(RecoveryCheck::Startup)),
+            [flag, port, language, stage] if flag == "--check-startup-stage" => {
+                let port = port
+                    .parse()
+                    .ok()
+                    .filter(|n: &u16| *n != 0)
+                    .ok_or("Expected a nonzero fixture port.")?;
+                let language = StartupLanguage::ALL
+                    .into_iter()
+                    .find(|value| value.as_str() == language)
+                    .ok_or("Expected a supported fixture language.")?;
+                let stage = StartupStage::ALL
+                    .into_iter()
+                    .find(|value| value.as_str() == stage)
+                    .ok_or("Expected a supported startup stage.")?;
+                Some(Check::Recovery(RecoveryCheck::StartupStage {
+                    port,
+                    language,
+                    stage,
+                }))
+            }
             [flag, port]
                 if matches!(
                     flag.as_str(),
@@ -122,7 +200,7 @@ impl Options {
                         port,
                         visible: flag == "--check-profiles-visible",
                     },
-                    "--check-recovery" => Check::Recovery(port),
+                    "--check-recovery" => Check::Recovery(RecoveryCheck::Restore(port)),
                     _ => Check::Seed(port),
                 })
             }
@@ -337,6 +415,35 @@ mod tests {
             "--check-engine https://example.org",
             "--check-engine 80 --mcp",
             "--check-shell --mcp",
+        ] {
+            assert!(parse(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn startup_checks_take_only_fixed_synthetic_inputs() {
+        let suite = parse("--check-startup").unwrap();
+        assert!(matches!(
+            suite.check,
+            Some(Check::Recovery(RecoveryCheck::Startup))
+        ));
+        assert!(suite.profile.is_none() && suite.transport.is_none());
+        let stage = parse("--check-startup-stage 8123 it new-tab").unwrap();
+        assert!(matches!(
+            stage.check,
+            Some(Check::Recovery(RecoveryCheck::StartupStage {
+                port: 8123,
+                language: StartupLanguage::Italian,
+                stage: StartupStage::NewTab,
+            }))
+        ));
+        for bad in [
+            "--check-startup --mcp",
+            "--profile 1 --check-startup",
+            "--check-startup-stage 0 it first-run",
+            "--check-startup-stage 8123 de first-run",
+            "--check-startup-stage 8123 en path",
+            "--check-startup-stage 8123 en first-run path",
         ] {
             assert!(parse(bad).is_err());
         }

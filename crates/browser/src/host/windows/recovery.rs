@@ -1,6 +1,7 @@
 //! Self-contained checks. The AppKit focus test uses a visible fixture window. The seeding process writes only inside a
 //! fresh empty temporary directory and never receives a profile path.
 use super::*;
+use crate::options::RecoveryCheck;
 use std::{
     io::{self, Write},
     process::{Command, Stdio},
@@ -9,6 +10,7 @@ use std::{
 #[cfg(target_os = "macos")]
 mod focus;
 mod modes;
+mod startup;
 
 pub(in crate::host) use modes::daily_modes;
 
@@ -57,6 +59,7 @@ pub(super) enum Scenario {
         late: bool,
         projection: Option<Duration>,
     },
+    Startup(Box<startup::Probe>),
     Open {
         port: u16,
         approved: bool,
@@ -72,7 +75,19 @@ fn scratch() -> Result<TempDir> {
         .map_err(|_| FAILED.into())
 }
 
-pub(in crate::host) fn run(port: u16) -> Result {
+pub(in crate::host) fn run(check: RecoveryCheck) -> Result {
+    match check {
+        RecoveryCheck::Restore(port) => restore(port),
+        RecoveryCheck::Startup => startup::run(),
+        RecoveryCheck::StartupStage {
+            port,
+            language,
+            stage,
+        } => startup::run_stage(port, language, stage),
+    }
+}
+
+fn restore(port: u16) -> Result {
     let dir = scratch()?;
     // Terminate the seeding process without destructors at a known committed
     // checkpoint. The separate DATA tests crash inside the SQLite transaction.
@@ -202,6 +217,7 @@ impl Scenario {
             Self::Desktop { started: false, .. } => "first-title",
             Self::Desktop { stage, .. } => stage.unwrap_or("start-controls"),
             Self::Restart { .. } => "restore",
+            Self::Startup(probe) => return probe.deadline_error(),
             _ => "fixture",
         };
         format!("Desktop verification timed out. stage={stage}")
@@ -233,6 +249,7 @@ impl Scenario {
             | Self::Seed(p)
             | Self::Restore { port: p, .. }
             | Self::Open { port: p, .. } => Some(*p),
+            Self::Startup(probe) => Some(probe.port),
         }
     }
     pub(super) fn import_port(&self) -> Option<u16> {
@@ -256,6 +273,7 @@ impl Scenario {
             Self::Restart { seen, .. } if seen.len() == 2 => Ok(()),
             Self::Regular { .. } | Self::Desktop { done: true, .. } => Ok(()),
             Self::DailyModes { probe, .. } if probe.done() => Ok(()),
+            Self::Startup(probe) => probe.finish(),
             Self::Surfaces {
                 projected: true,
                 done: true,
@@ -299,6 +317,7 @@ impl Scenario {
         match self {
             Self::Regular { .. } => {}
             Self::DailyModes { probe, .. } => return probe.step(b, target, key, text),
+            Self::Startup(probe) => return probe.intercept(b, key, text),
             Self::Surfaces {
                 started,
                 projected,
