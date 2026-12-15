@@ -93,6 +93,19 @@ class Profiles(unittest.TestCase):
                 probe.handle()
         server.record.assert_called_with("started")
 
+    def test_isolation_distinguishes_empty_connections_and_cookie_failures(self):
+        with isolation.site() as target:
+            with socket.create_connection(("127.0.0.1", target.server_port), timeout=5) as conn:
+                conn.shutdown(socket.SHUT_WR)
+                self.assertEqual(conn.recv(4096), b"")
+            self.assertFalse(target.violation.is_set())
+            with socket.create_connection(("127.0.0.1", target.server_port), timeout=5) as conn:
+                conn.sendall(b"HEAD /page HTTP/1.0\r\n\r\n")
+                self.assertIn(b"501", conn.recv(4096))
+            target.observe("/page", ["unexpected=synthetic"])
+            self.assertTrue(target.violation.is_set())
+            self.assertEqual(target.failures, {"foreign_cookie": 1, "method_or_parse": 1})
+
     def test_partial_and_extra_requests_fail_even_with_valid_receipt_counts(self):
         for extra in (b"G", b"GET /favicon.ico HTTP/1.0\r\n\r\n", b"HEAD / HTTP/1.0\r\n\r\n"):
             with self.subTest(extra=extra), tempfile.TemporaryDirectory() as work:

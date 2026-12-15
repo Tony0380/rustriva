@@ -93,10 +93,24 @@ class Fixture(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def log_error(self, message, *_):
+        if message.startswith("Request timed out"):
+            self.server.reject("partial_request_timeout")
+
+    def handle(self):
+        # WebViews can abandon speculative sockets without sending an HTTP
+        # request. Errors after the first byte still fail the fixture.
+        try:
+            first = self.rfile.peek(1)
+        except (ConnectionAbortedError, ConnectionResetError, TimeoutError):
+            return
+        if first:
+            super().handle()
+
     def parse_request(self):
         parsed = super().parse_request()
         if not parsed or self.command != "GET":
-            self.server.violation.set()
+            self.server.reject("method_or_parse")
         return parsed
 
     def do_GET(self):
@@ -124,7 +138,7 @@ class Fixture(BaseHTTPRequestHandler):
             return
         else:
             if not (self.server.target and self.path in PROOFS) and self.path != "/favicon.ico":
-                self.server.violation.set()
+                self.server.reject("unexpected_route")
             self.send_response(204)
             self.end_headers()
             return
@@ -152,8 +166,13 @@ class Site(ThreadingHTTPServer):
         with self.lock:
             self.requests[path] += 1
             self.cookies[path] += int(bool(cookies))
-            if cookies and cookies != ["rustriva_probe=" + B]:
-                self.violation.set()
+        if cookies and cookies != ["rustriva_probe=" + B]:
+            self.reject("foreign_cookie")
+
+    def reject(self, reason):
+        with self.lock:
+            self.failures[reason] += 1
+            self.violation.set()
 
     def counts(self, path=None):
         with self.lock:
@@ -168,7 +187,7 @@ class Site(ThreadingHTTPServer):
 
     def handle_error(self, *_):
         # Never print a request or a traceback, even on a fixture failure.
-        self.violation.set()
+        self.reject("socket_error" if isinstance(sys.exc_info()[1], OSError) else "listener_error")
 
 
 @contextmanager
@@ -180,6 +199,7 @@ def site(target=None):
             target.source = server.origin
         server.violation = threading.Event()
         server.lock = threading.Lock()
+        server.failures = Counter()
         server.reset_counts()
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -393,6 +413,11 @@ def measure(executable, sandbox, source, target, *, permitted):
 
 
 def verify(source, target, *, permitted):
+    for role, listener in (("source", source), ("destination", target)):
+        with listener.lock:
+            if listener.failures:
+                details = " ".join(f"{reason}={count}" for reason, count in sorted(listener.failures.items()))
+                print(f"{role} fixture violations: {details}")
     require(not source.violation.is_set() and not target.violation.is_set(),
             "Foreign cookie, unexpected request or fixture error")
     require(source.counts("/bounce") == (1, 1), "Redirect was not exercised")
