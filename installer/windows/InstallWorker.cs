@@ -56,7 +56,7 @@ internal sealed class InstallWorker
     [STAThread]
     private static int Main(string[] args)
     {
-        if (args.Length != 1 || (args[0] != "install" && args[0] != "uninstall"))
+        if (args.Length != 1 || (args[0] != "install" && args[0] != "uninstall" && args[0] != "launch"))
             return 12;
 
         try
@@ -80,6 +80,8 @@ internal sealed class InstallWorker
                 {
                     var worker = new InstallWorker();
                     worker.RequireBrowserClosed();
+                    if (args[0] == "launch")
+                        return worker.Launch();
                     return args[0] == "install" ? worker.Install() : worker.Uninstall();
                 }
                 finally
@@ -249,11 +251,39 @@ internal sealed class InstallWorker
                 RemoveEmptyDirectory(Path.GetDirectoryName(shortcut));
             DeleteFile(stagedUninstaller);
             DeleteFile(uninstaller); // NSIS runs its uninstaller from a temporary copy.
+            if (BuildInfo.TestId.Length != 0)
+                DeleteFile(Path.Combine(root, ".test-open-request"));
             if (registration != null)
                 Registry.CurrentUser.DeleteSubKey(registryPath, false);
             RemoveEmptyRoot();
             return 0;
         }
+    }
+
+    private int Launch()
+    {
+        CheckInstallPaths();
+        if (ReadShortcutVersion(shortcut) != new Version(BuildInfo.Version))
+            throw new Conflict();
+        string release = Path.Combine(versions, BuildInfo.Version);
+        VerifyPayload(release);
+        if (BuildInfo.TestId.Length != 0)
+        {
+            string requested = Path.Combine(root, ".test-open-request");
+            CheckPath(requested);
+            File.WriteAllText(requested, "Rustriva open requested\n", Encoding.ASCII);
+            return 0;
+        }
+
+        using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
+            if (new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+                throw new Conflict();
+        using (Process.Start(new ProcessStartInfo(Path.Combine(release, Browser))
+        {
+            WorkingDirectory = release,
+            UseShellExecute = false,
+        })) {}
+        return 0;
     }
 
     private void CheckInstallPaths()

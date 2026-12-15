@@ -282,6 +282,7 @@ def exercise(archive, expected_sha, nsis_zip, upgrade_archive, upgrade_sha, runt
             call(old_setup, environment)
             before = verify(archive, base)
             link_before = shortcut.read_bytes()
+            require(not (root / ".test-open-request").exists(), "Silent setup requested browser launch.")
             print("PASS install, byte identity, marker, shortcut, ARP and same-version retry", flush=True)
 
             # Readers may inspect the existing shortcut, but ReplaceFile cannot commit it.
@@ -300,6 +301,7 @@ def exercise(archive, expected_sha, nsis_zip, upgrade_archive, upgrade_sha, runt
                     read_build(archive)["binaries"]["rustriva.exe"], "Upgrade changed the retained binary.")
             call(old_setup, environment, expected=10)
             verify(upgrade_archive, version)
+            require(not (root / ".test-open-request").exists(), "An unattended upgrade requested launch.")
             print("PASS side-by-side upgrade, prior binary preservation and downgrade guard", flush=True)
 
             uninstaller = root / "Uninstall.exe"

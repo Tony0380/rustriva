@@ -97,13 +97,16 @@ def compiler(work, nsis_zip):
     return makensis
 
 
-def build_installer(archive, expected_sha, output, nsis_zip=None, test_id=""):
+def build_installer(archive, expected_sha, output, nsis_zip=None, test_id="", test_language=None):
     if sys.platform != "win32" or platform.machine().lower() not in ("amd64", "x86_64"):
         raise ValueError("Run the installer build on Windows x64.")
     if not SHA256.fullmatch(expected_sha):
         raise ValueError("Provide the lowercase SHA-256 of the qualified Windows ZIP.")
     if test_id and not re.fullmatch(r"[a-f0-9]{32}", test_id):
         raise ValueError("A test ID must contain 32 lowercase hexadecimal digits.")
+    if test_language is not None and (not test_id or test_language not in ("en", "it")):
+        raise ValueError("Choose en or it for an isolated test installer.")
+    output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     name = SETUP if not test_id else "Rustriva-Windows-x64-TEST-Setup.exe"
     setup = output / name
@@ -133,9 +136,20 @@ def build_installer(archive, expected_sha, output, nsis_zip=None, test_id=""):
              SOURCES / "InstallWorker.cs"],
             cwd=work, timeout=60, check=True,
         )
-        shutil.copyfile(SOURCES / "setup.nsi", work / "setup.nsi")
         subprocess.run(
-            [makensis, "/NOCONFIG", "/WX", "/V2", f"/DPRODUCT_VERSION={version}",
+            [csc, "/nologo", "/warnaserror+", "/optimize+", "/platform:x64", "/target:exe",
+             "/out:InstallerArtwork.exe", "/reference:System.Drawing.dll",
+             SOURCES / "InstallerArtwork.cs"],
+            cwd=work, timeout=60, check=True,
+        )
+        subprocess.run([work / "InstallerArtwork.exe", ROOT / "assets" / "rustriva.png"],
+                       cwd=work, timeout=30, check=True)
+        shutil.copyfile(SOURCES / "setup.nsi", work / "setup.nsi")
+        locale = {"en": 1033, "it": 1040}.get(test_language)
+        language = [f"/DTEST_UI_LANGUAGE={locale}"] if locale is not None else []
+        subprocess.run(
+            [makensis, "/NOCONFIG", "/WX", "/V2", "/INPUTCHARSET", "UTF8", *language,
+             f"/DPRODUCT_VERSION={version}",
              f"/DSETUP_NAME={name}", "setup.nsi"],
             cwd=work, timeout=120, check=True,
         )
@@ -151,9 +165,11 @@ def main():
     parser.add_argument("--output-dir", type=Path, default=ROOT / "target")
     parser.add_argument("--nsis-zip", type=Path, help="use a local copy of the exact pinned NSIS ZIP")
     parser.add_argument("--test-id", help="build an isolated test installer under a distinct filename")
+    parser.add_argument("--test-language", choices=("en", "it"), help="force the isolated setup UI language")
     args = parser.parse_args()
     try:
-        build_installer(args.archive, args.sha256, args.output_dir, args.nsis_zip, args.test_id or "")
+        build_installer(args.archive, args.sha256, args.output_dir, args.nsis_zip,
+                        args.test_id or "", args.test_language)
     except (OSError, ValueError, subprocess.SubprocessError, zipfile.BadZipFile) as error:
         parser.exit(1, f"Installer build failed: {error}\n")
 
