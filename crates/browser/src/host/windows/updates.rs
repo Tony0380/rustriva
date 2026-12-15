@@ -481,14 +481,7 @@ impl Browser {
     pub(super) fn about_command(&mut self, key: u64, command: &str) -> Result {
         let host = self.host_mut(key)?;
         if command == "updates-close" {
-            if host.about_open {
-                host.about_open = false;
-                host.layout();
-                host.toolbar
-                    .evaluate_script("window.renderUpdates?.(null)")
-                    .map_err(|_| super::FAILED)?;
-            }
-            return Ok(());
+            return host.close_about();
         }
         if command == "updates" {
             if host.about_open || host.dialog() || host.persistence != "applied" {
@@ -578,6 +571,19 @@ impl Browser {
         for host in self.hosts.values().filter(|host| host.about_open) {
             host.toolbar
                 .evaluate_script(&script)
+                .map_err(|_| super::FAILED)?;
+        }
+        Ok(())
+    }
+}
+
+impl super::super::Host {
+    pub(super) fn close_about(&mut self) -> Result {
+        if self.about_open {
+            self.about_open = false;
+            self.layout();
+            self.toolbar
+                .evaluate_script("window.renderUpdates?.(null)")
                 .map_err(|_| super::FAILED)?;
         }
         Ok(())

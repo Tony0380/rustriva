@@ -353,6 +353,9 @@ impl Browser {
                     if state != "applied" && h.desktop_dialog {
                         let _ = h.close_desktop_feature();
                     }
+                    if state != "applied" {
+                        let _ = h.close_about();
+                    }
                     h.intent = h.intent.saturating_add(1);
                     h.persistence = state;
                     h.render()
@@ -398,6 +401,7 @@ impl Browser {
                 if h.desktop_dialog {
                     h.close_desktop_feature()?;
                 }
+                h.close_about()?;
                 h.controller.invalidate();
                 let mut next = Session::from_book(book.clone());
                 h.views.retain(|&id, _| {
