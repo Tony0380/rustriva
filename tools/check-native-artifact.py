@@ -1,5 +1,6 @@
 """Verify the development browser and run the release inspector outside the checkout."""
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -29,6 +30,28 @@ class CheckFailed(Exception):
 def require(condition, message):
     if not condition:
         raise CheckFailed(message)
+
+
+@contextmanager
+def stage(name):
+    """Report only fixed stages, categories and validation messages."""
+    try:
+        if os.getenv("GITHUB_ACTIONS") == "true":
+            print(f"Native artifact check stage={name}", file=sys.stderr, flush=True)
+        yield
+    except CheckFailed as error:
+        raise CheckFailed(f"stage={name} category=validation: {error}") from None
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        categories = (
+            ((TimeoutError, subprocess.TimeoutExpired), "timeout"),
+            (FileNotFoundError, "not-found"),
+            (PermissionError, "permission"),
+            (subprocess.SubprocessError, "process"),
+            (ValueError, "format"),
+            (OSError, "io"),
+        )
+        category = next(label for kind, label in categories if isinstance(error, kind))
+        raise CheckFailed(f"stage={name} category={category}") from None
 
 
 def executable_header(header, host):
@@ -83,8 +106,7 @@ def identity(host):
         require(os.getenv("GITHUB_SHA") == revision, "CI revision mismatch")
         require(os.getenv("RUNNER_ARCH") == runner_arch, "Runner architecture mismatch")
         require(os.getenv("RUSTUP_TOOLCHAIN") == version[1], "CI toolchain mismatch")
-    return {"head": revision, "rustc": version[1], "target": host,
-            "lock_sha256": digest(ROOT / "Cargo.lock")}
+    return {"head": revision, "rustc": version[1], "target": host}
 
 
 def check_case(exe, mode, filename, expected, *, failure=False):
@@ -99,42 +121,63 @@ def check_case(exe, mode, filename, expected, *, failure=False):
 
 
 def check_inspector(source, checksum):
-    with tempfile.TemporaryDirectory(prefix="rustriva-inspect-") as directory:
-        work = Path(directory).resolve()
-        require(not work.is_relative_to(ROOT), "Expected an external temporary directory")
-        exe = work / source.name
-        shutil.copy(source, exe)
-        require(digest(exe) == checksum, "Inspector copy mismatch")
-        for filename in ("favorites.html", "session-v1.json"):
-            shutil.copyfile(ROOT / "fixtures" / filename, work / filename)
-        (work / "canary-name.json").write_bytes(b'{"version":1,"windows":"canary-value"}')
-        cases = {
-            "favorites": check_case(exe, "favorites", "favorites.html",
-                                    "folders=3 favorites=4 skipped_links=1"),
-            "session": check_case(exe, "session", "session-v1.json",
-                                  "windows=2 labeled_windows=1 groups=1 tabs=4 pinned=1"),
-            "malformed": check_case(exe, "session", "canary-name.json",
-                                    "Expected a valid Rustriva session file.", failure=True),
-            "missing": check_case(exe, "favorites", "canary-missing.html",
-                                  "Could not open the input file.", failure=True),
-        }
-        require(digest(exe) == checksum, "Inspector changed during execution")
-        return cases
+    with stage("scratch-create"):
+        scratch = tempfile.TemporaryDirectory(prefix="rustriva-inspect-")
+    try:
+        with stage("inspector-copy"):
+            work = Path(scratch.name).resolve()
+            require(not work.is_relative_to(ROOT), "Expected an external temporary directory")
+            exe = work / source.name
+            shutil.copy(source, exe)
+            require(digest(exe) == checksum, "Inspector copy mismatch")
+        with stage("fixtures"):
+            for filename in ("favorites.html", "session-v1.json"):
+                shutil.copyfile(ROOT / "fixtures" / filename, work / filename)
+            (work / "canary-name.json").write_bytes(b'{"version":1,"windows":"canary-value"}')
+
+        checks = (
+            ("favorites", "favorites", "favorites.html",
+             "folders=3 favorites=4 skipped_links=1", False),
+            ("session", "session", "session-v1.json",
+             "windows=2 labeled_windows=1 groups=1 tabs=4 pinned=1", False),
+            ("malformed", "session", "canary-name.json",
+             "Expected a valid Rustriva session file.", True),
+            ("missing", "favorites", "canary-missing.html",
+             "Could not open the input file.", True),
+        )
+        cases = {}
+        for name, mode, filename, expected, failure in checks:
+            with stage(f"inspector-{name}"):
+                cases[name] = check_case(exe, mode, filename, expected, failure=failure)
+        with stage("inspector-recheck"):
+            require(digest(exe) == checksum, "Inspector changed during execution")
+    finally:
+        with stage("scratch-cleanup"):
+            scratch.cleanup()
+    return cases
 
 
 def main(args):
-    require(len(args) == 2 and args[0] in HOSTS, "Expected native Rust target and browser path")
-    host, browser = args
-    report = identity(host)
-    suffix = ".exe" if host == WINDOWS else ""
-    binary = ROOT / "target" / "debug" / ("rustriva" + suffix)
-    inspector = ROOT / "target" / "release" / ("rustriva-inspect" + suffix)
-    require(Path(browser).resolve() == binary and inspector.resolve() == inspector,
-            "Expected standard local build outputs")
-    report["browser_debug_sha256"] = digest(binary, host)
-    report["inspector_release_sha256"] = digest(inspector, host)
+    with stage("arguments"):
+        require(len(args) == 2 and args[0] in HOSTS, "Expected native Rust target and browser path")
+        host, browser = args
+    with stage("metadata"):
+        report = identity(host)
+    with stage("lock-digest"):
+        report["lock_sha256"] = digest(ROOT / "Cargo.lock")
+    with stage("build-paths"):
+        suffix = ".exe" if host == WINDOWS else ""
+        binary = ROOT / "target" / "debug" / ("rustriva" + suffix)
+        inspector = ROOT / "target" / "release" / ("rustriva-inspect" + suffix)
+        require(Path(browser).resolve() == binary and inspector.resolve() == inspector,
+                "Expected standard local build outputs")
+    with stage("browser-digest"):
+        report["browser_debug_sha256"] = digest(binary, host)
+    with stage("inspector-digest"):
+        report["inspector_release_sha256"] = digest(inspector, host)
     report["inspector"] = check_inspector(inspector, report["inspector_release_sha256"])
-    print(json.dumps(report, sort_keys=True))
+    with stage("report"):
+        print(json.dumps(report, sort_keys=True))
 
 
 if __name__ == "__main__":
@@ -142,5 +185,3 @@ if __name__ == "__main__":
         main(sys.argv[1:])
     except CheckFailed as error:
         sys.exit(f"FAIL: {error}")
-    except (OSError, ValueError, subprocess.SubprocessError, shutil.Error):
-        sys.exit("FAIL: native artifact check could not run")
