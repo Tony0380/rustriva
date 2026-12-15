@@ -15,9 +15,17 @@ class Listener(ThreadingHTTPServer):
     daemon_threads = False
     allow_reuse_address = False
 
-    def __init__(self):
+    def __init__(self, *, socket_timeout=None):
         self.events = []
+        self.connections = 0
+        self.socket_timeout = socket_timeout
         super().__init__(("127.0.0.1", 0), Handler)
+
+    def get_request(self):
+        connection, address = super().get_request()
+        self.connections += 1
+        connection.settimeout(self.socket_timeout)
+        return connection, address
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -71,16 +79,16 @@ def fixture_stage_error(stderr):
     return None
 
 
+def control(server):
+    opener = build_opener(ProxyHandler({}))
+    with opener.open(f"http://127.0.0.1:{server.server_port}/control", timeout=5) as response:
+        require(response.read() == b"ok", "listener unavailable")
+
+
 def check(executable, server, home):
     port = str(server.server_port)
     origin = "http://127.0.0.1:" + port
-    opener = build_opener(ProxyHandler({}))
-
-    def control():
-        with opener.open(origin + "/control", timeout=5) as response:
-            require(response.read() == b"ok", "listener unavailable")
-
-    control()
+    control(server)
     env = dict(os.environ, HOME=home, USERPROFILE=home, LOCALAPPDATA=home, APPDATA=home)
     require("RUSTRIVA_MANAGED_POLICY" not in env, "use a dedicated unmanaged test environment")
     for policy, message in [
@@ -119,27 +127,60 @@ def check(executable, server, home):
             raise SystemExit("FAIL: " + cause.decode("ascii"))
     require(result.returncode == 0 and result.stdout.strip() == expected,
             f"desktop scenario exit {result.returncode} after {server.events.count('page')} page requests")
-    control()
+    control(server)
+
+
+def check_modes(executable, server, home):
+    control(server)
+    env = dict(os.environ, HOME=home, USERPROFILE=home, LOCALAPPDATA=home, APPDATA=home)
+    require("RUSTRIVA_MANAGED_POLICY" not in env, "use a dedicated unmanaged test environment")
+    result = subprocess.run(
+        [executable, "--check-daily-modes", str(server.server_port)], env=env,
+        capture_output=True, stdin=subprocess.DEVNULL, timeout=55,
+    )
+    expected = b"PASS: managed and private daily modes in EN and IT"
+    if result.returncode:
+        for line in result.stderr.splitlines():
+            marker = line.removeprefix(b"Rustriva: ")
+            if re.fullmatch(rb"Daily modes check failed\. stage=(managed|private)-(en|it)", marker):
+                require(False, marker.decode("ascii"))
+    require(result.returncode == 0 and result.stdout.strip() == expected,
+            f"daily modes scenario exit {result.returncode}")
+    control(server)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
     parser.add_argument("--runs", type=int, choices=range(1, 4), default=1)
+    parser.add_argument("--daily-modes", action="store_true")
     options = parser.parse_args()
     exe = options.executable.resolve(strict=True)
     for run in range(1, options.runs + 1):
-        with Listener() as server, tempfile.TemporaryDirectory(prefix="rustriva-activation-") as home:
+        with Listener(socket_timeout=5 if options.daily_modes else None) as server, \
+                tempfile.TemporaryDirectory(prefix="rustriva-activation-") as home:
             worker = threading.Thread(target=server.serve_forever)
             worker.start()
             try:
-                check(exe, server, home)
+                if options.daily_modes:
+                    check_modes(exe, server, home)
+                else:
+                    check(exe, server, home)
             finally:
                 server.shutdown()
                 worker.join(timeout=5)
+        require(not worker.is_alive(), "fixture listener did not stop")
+        if options.daily_modes:
+            require(server.events == ["control", "control"] and server.connections == 2,
+                    "unexpected connection to the daily modes listener")
+            print("PASS: managed and private daily modes in EN and IT")
+            print("PASS: two controls, zero browser TCP connections to the fixture listener")
+            continue
         require(server.events == ["control", "page", "page", "control"],
                 "unexpected request, missing control or cookie")
         print(f"PASS: independent 50-tab desktop trial {run}/{options.runs}")
+    if options.daily_modes:
+        return
     if sys.platform == "darwin":
         print("PASS: synthetic AppKit F6 from the content first responder to the focused address bar")
     print("PASS: profile 2, two explicit opens, favorites, two windows, moved workspace, "

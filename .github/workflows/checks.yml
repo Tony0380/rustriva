@@ -74,6 +74,8 @@ jobs:
         run: ${{ matrix.binary }} --check-shell
       - name: Exercise regular profile activation, favorites and desktop restart
         run: ${{ matrix.python }} -I -B -S -W error tools/check-desktop.py ${{ matrix.binary }} --runs 3
+      - name: Verify native managed and private settings in English and Italian
+        run: ${{ matrix.python }} -I -B -S -W error tools/check-desktop.py ${{ matrix.binary }} --daily-modes
       - name: Deliver explicit links to a closed and an already open Windows profile
         if: matrix.os == 'windows-2025'
         run: ${{ matrix.python }} -I -B -S -W error tools/check-link-activation.py ${{ matrix.binary }}

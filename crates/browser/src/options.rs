@@ -7,6 +7,7 @@ use url::Url;
 pub enum Check {
     Toolbar,
     Desktop(u16),
+    DailyModes(u16),
     Surfaces(u16),
     DesktopSeed(u16),
     Engine(u16),
@@ -95,6 +96,7 @@ impl Options {
                 if matches!(
                     flag.as_str(),
                     "--check-desktop"
+                        | "--check-daily-modes"
                         | "--check-desktop-surfaces"
                         | "--check-desktop-seed"
                         | "--check-recovery"
@@ -112,6 +114,7 @@ impl Options {
                 Some(match flag.as_str() {
                     "--check-desktop-seed" => Check::DesktopSeed(port),
                     "--check-desktop" => Check::Desktop(port),
+                    "--check-daily-modes" => Check::DailyModes(port),
                     "--check-desktop-surfaces" => Check::Surfaces(port),
                     "--check-open" => Check::Open(port),
                     "--check-profiles" | "--check-profiles-visible" => Check::Profiles {

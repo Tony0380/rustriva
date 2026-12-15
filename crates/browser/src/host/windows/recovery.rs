@@ -8,6 +8,9 @@ use std::{
 
 #[cfg(target_os = "macos")]
 mod focus;
+mod modes;
+
+pub(in crate::host) use modes::daily_modes;
 
 const DESKTOP_STAGES: [&str; 4] = ["favorites", "about", "update-fixture", "settings"];
 const DESKTOP_FAILURE: &str = "Desktop toolbar check failed.";
@@ -29,6 +32,11 @@ pub(super) enum Scenario {
         stage: Option<&'static str>,
         #[cfg(target_os = "macos")]
         focus: focus::Probe,
+    },
+    DailyModes {
+        port: u16,
+        policy: Policy,
+        probe: modes::Probe,
     },
     Surfaces {
         port: u16,
@@ -200,10 +208,9 @@ impl Scenario {
     }
 
     pub(super) fn policy(&self) -> Policy {
-        if let Self::Regular { policy, .. } = self {
-            *policy
-        } else {
-            Policy::default()
+        match self {
+            Self::Regular { policy, .. } | Self::DailyModes { policy, .. } => *policy,
+            _ => Policy::default(),
         }
     }
     pub(super) fn startup(&self) -> Option<String> {
@@ -221,6 +228,7 @@ impl Scenario {
             Self::Regular { .. } => None,
             Self::Restart { port: p, .. }
             | Self::Desktop { port: p, .. }
+            | Self::DailyModes { port: p, .. }
             | Self::Surfaces { port: p, .. }
             | Self::Seed(p)
             | Self::Restore { port: p, .. }
@@ -247,6 +255,7 @@ impl Scenario {
         match self {
             Self::Restart { seen, .. } if seen.len() == 2 => Ok(()),
             Self::Regular { .. } | Self::Desktop { done: true, .. } => Ok(()),
+            Self::DailyModes { probe, .. } if probe.done() => Ok(()),
             Self::Surfaces {
                 projected: true,
                 done: true,
@@ -289,6 +298,7 @@ impl Scenario {
         };
         match self {
             Self::Regular { .. } => {}
+            Self::DailyModes { probe, .. } => return probe.step(b, target, key, text),
             Self::Surfaces {
                 started,
                 projected,
