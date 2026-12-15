@@ -79,6 +79,10 @@ jobs:
       - name: Verify first run and cold startup in English and Italian
         shell: bash
         run: ${{ matrix.binary }} --check-startup
+      - name: Switch between loaded workspaces and windows without moving documents
+        run: ${{ matrix.python }} -I -B -S -W error tools/check-live-workspaces.py ${{ matrix.binary }}
+      - name: Verify content viewport scaling and consented synthetic search
+        run: ${{ matrix.python }} -I -B -S -W error tools/check-daily-content.py ${{ matrix.binary }}
       - name: Deliver explicit links to a closed and an already open Windows profile
         if: matrix.os == 'windows-2025'
         run: ${{ matrix.python }} -I -B -S -W error tools/check-link-activation.py ${{ matrix.binary }}

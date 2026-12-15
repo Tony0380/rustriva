@@ -51,6 +51,7 @@ struct Browser {
     html: String,
     test_port: Option<u16>,
     import_fixture: Option<u16>,
+    search_fixture: Option<u16>,
     updates: updates::Updates,
     text_save: Option<daily_transfer::TextSave>,
 }
@@ -98,6 +99,7 @@ fn run_desktop(
         html,
         test_port,
         import_fixture: import_port.or_else(|| test.import_port()),
+        search_fixture: test.search_port(),
         updates,
         text_save: None,
     };
@@ -959,6 +961,11 @@ impl Browser {
                     daily::search(self.policy, saved)
                 });
             let url = submitted_address(&url, provider)?;
+            let url = if let Some(port) = self.search_fixture {
+                recovery::search_target(port, url)?
+            } else {
+                url
+            };
             self.host_mut(key)?.action(Action::Navigate { url })?;
             return self.save(key);
         }
