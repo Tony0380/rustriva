@@ -24,8 +24,14 @@ let desktopAssertion = 0;
     const loaded = () => state.live && state.tabs.at(-1).id === state.active
         && state.tabs.at(-1).title === "Synthetic favorite";
     const stage = name => window.ipc.postMessage("desktop-step:" + name);
+    const switchLanguage = async (id, locale) => {
+        if (state.language !== locale) get("language").click();
+        await wait(id, () => state.language === locale && document.documentElement.lang === locale);
+    };
     stage("favorites");
     await wait(1, () => state?.tabs.length === 2 && state.canBookmark && loaded());
+    const language = state.language;
+    const otherLanguage = language === "it" ? "en" : "it";
     const original = state.active;
     const url = state.tabs.at(-1).address;
     key(2, "d", primary);
@@ -34,7 +40,9 @@ let desktopAssertion = 0;
     check(5, () => list.querySelector('bdi[dir="ltr"]').textContent === url && state.tabs.length === 2);
     list.querySelector(".favorite-open").click();
     await wait(6, () => !dialog.open && state.tabs.length === 3 && loaded());
-    check(7, () => state.active !== original && state.tabs[1].id === original && state.tabs.at(-1).address === url);
+    check(7, () => /^http:\/\/127\.0\.0\.1:\d+\/favorite$/.test(url)
+        && new Set(state.tabs.map(tab => tab.id)).size === 3
+        && state.tabs[1].id === original && state.tabs.at(-1).address === url);
     key(8, "O", { ...primary, shiftKey: true });
     await wait(9, () => ready() && list.childElementCount === 1);
     list.querySelector(".favorite-rename").click();
@@ -44,10 +52,52 @@ let desktopAssertion = 0;
     get("favorite-title").value = "Renamed favorite";
     get("favorite-save").click();
     await wait(11, () => ready() && list.querySelector("bdi")?.textContent === "Renamed favorite");
-    list.querySelector(".favorite-remove").click();
-    await wait(12, () => document.activeElement === get("favorites-close") && !get("favorite-confirm").hidden);
+
+    const favoriteCopy = {
+        en: {
+            title: "Favorites", open: "Open in new tab", rename: "Rename favorite",
+            remove: "Delete favorite", question: "Delete this favorite?", confirm: "Delete",
+            cancel: "Cancel", empty: "No favorites yet.",
+        },
+        it: {
+            title: "Preferiti", open: "Apri in nuova scheda", rename: "Rinomina preferito",
+            remove: "Elimina preferito", question: "Eliminare questo preferito?", confirm: "Elimina",
+            cancel: "Annulla", empty: "Nessun preferito.",
+        },
+    };
+    const verifyFavorite = (id, copy) => check(id, () => ready() && state.profile === 2
+        && get("favorites-title").textContent === copy.title
+        && list.childElementCount === 1 && !list.hidden
+        && list.querySelector("bdi")?.textContent === "Renamed favorite"
+        && list.querySelector('bdi[dir="ltr"]')?.textContent === url
+        && list.querySelector(".favorite-open")?.textContent === copy.open
+        && list.querySelector(".favorite-rename")?.getAttribute("aria-label") === copy.rename
+        && list.querySelector(".favorite-remove")?.getAttribute("aria-label") === copy.remove);
+    const confirmFavorite = async (id, copy) => {
+        list.querySelector(".favorite-remove").click();
+        await wait(id, () => document.activeElement === get("favorites-close") && !get("favorite-confirm").hidden);
+        check(id, () => get("favorites-title").textContent === copy.question
+            && get("favorite-confirm").textContent === copy.confirm
+            && get("favorites-close").textContent === copy.cancel);
+    };
+    // Reopen via the native favorite list after each switch while the saved row exists.
+    for (const locale of [language, otherLanguage]) {
+        const copy = favoriteCopy[locale];
+        verifyFavorite(58, copy);
+        await confirmFavorite(12, copy);
+        get("favorites-close").click();
+        verifyFavorite(59, copy);
+        key(60, "Escape");
+        await wait(61, () => !dialog.open);
+        await switchLanguage(62, locale === language ? otherLanguage : language);
+        key(63, "O", { ...primary, shiftKey: true });
+        await wait(64, ready);
+    }
+    verifyFavorite(65, favoriteCopy[language]);
+    await confirmFavorite(12, favoriteCopy[language]);
     get("favorite-confirm").click();
     await wait(13, () => ready() && !list.childElementCount && !get("favorites-empty").hidden);
+    check(66, () => get("favorites-empty").textContent === favoriteCopy[language].empty);
     key(14, "Escape");
     await wait(15, () => !dialog.open);
     check(16, () => state.tabs.length === 3 && loaded());
@@ -88,6 +138,86 @@ let desktopAssertion = 0;
     const tabIds = () => state.tabs.map(tab => tab.id).join(",");
     const before = tabIds();
     const active = state.active;
+    const [blank, first, second] = state.tabs.map(tab => tab.id);
+    const selected = id => state.active === id
+        && document.querySelector("#tabs .choose[aria-pressed='true']")?.id === "tab-" + id;
+    const shown = ids => [...document.querySelectorAll("#tabs .choose")].map(tab => tab.id).join(",")
+        === ids.map(id => "tab-" + id).join(",");
+    const samePages = () => state.tabs.length === 3 && state.tabs[0].id === blank
+        && state.tabs.slice(1).every(tab => tab.address === url);
+    const checkGroup = async locale => {
+        const italian = locale === "it";
+        const name = "Fixture pages";
+        const color = italian ? "Verde" : "Green";
+        const toggleLabel = collapsed => (collapsed
+            ? (italian ? "Espandi gruppo" : "Expand group")
+            : (italian ? "Comprimi gruppo" : "Collapse group")) + " · " + name + " · " + color;
+        const actions = id => get("actions-" + id).click();
+
+        get("tab-" + first).click();
+        await wait(67, () => selected(first) && state.live);
+        actions(first);
+        check(68, () => !get("tab-actions").hidden && !get("new-group").hidden
+            && get("new-group").textContent === (italian ? "Nuovo gruppo" : "New group"));
+        get("new-group").click();
+        get("name").value = name;
+        get("colors").querySelector('[value="green"]').checked = true;
+        get("creator").requestSubmit();
+        await wait(69, () => state.groups.length === 1);
+        const group = state.groups[0].id;
+        const toggle = () => get("group-" + group);
+        const grouped = (order, collapsed, selection) => {
+            const [head] = state.groups;
+            return state.groups.length === 1 && head.id === group && head.name === name
+                && head.color === "green" && head.collapsed === collapsed
+                && samePages() && state.tabs[0].group === null
+                && state.tabs.slice(1).every(tab => tab.group === group)
+                && tabIds() === [blank, ...order].join(",")
+                && shown(collapsed ? [blank] : [blank, ...order]) && selected(selection)
+                && toggle()?.textContent === name && toggle().getAttribute("aria-expanded") === String(!collapsed)
+                && toggle().getAttribute("aria-label") === toggleLabel(collapsed);
+        };
+        check(70, () => tabIds() === before && selected(first) && state.tabs[1].group === group
+            && state.tabs[2].group === null && toggle()?.getAttribute("aria-label") === toggleLabel(false));
+        get("tab-" + second).click();
+        await wait(71, () => selected(second) && loaded());
+        actions(second);
+        const assign = get("assign");
+        check(72, () => !assign.hidden && assign.getAttribute("aria-label") === (italian ? "Aggiungi al gruppo" : "Add to group")
+            && [...assign.options].some(option => option.value === String(group) && option.textContent === name + " · " + color));
+        assign.value = String(group);
+        assign.dispatchEvent(new Event("change", { bubbles: true }));
+        await wait(73, () => grouped([first, second], false, second) && loaded());
+
+        actions(second);
+        check(74, () => get("pin").disabled && !get("move-left").disabled);
+        get("move-left").click();
+        await wait(75, () => grouped([second, first], false, second) && state.live);
+        actions(second);
+        check(76, () => get("move-left").disabled && !get("move-right").disabled);
+        get("move-right").click();
+        await wait(77, () => grouped([first, second], false, second) && loaded());
+
+        toggle().click();
+        await wait(78, () => grouped([first, second], true, blank) && !state.live);
+        toggle().click();
+        await wait(79, () => grouped([first, second], false, blank) && !state.live);
+        get("tab-" + first).click();
+        await wait(80, () => grouped([first, second], false, first) && state.live);
+
+        actions(first);
+        check(81, () => !get("ungroup").hidden
+            && get("ungroup").textContent === (italian ? "Rimuovi dal gruppo" : "Remove from group"));
+        get("ungroup").click();
+        await wait(82, () => tabIds() === before && selected(first) && state.tabs[1].group === null
+            && state.tabs[2].group === group);
+        get("tab-" + second).click();
+        await wait(83, () => selected(second) && loaded());
+        actions(second);
+        get("ungroup").click();
+        await wait(84, () => state.groups.length === 0 && state.tabs.every(tab => tab.group === null)
+            && !toggle() && tabIds() === before && shown([blank, first, second]) && selected(active) && loaded());
+    };
     const openDaily = () => {
         get("url").value = "rustriva://settings";
         get("location").requestSubmit();
@@ -99,12 +229,8 @@ let desktopAssertion = 0;
         field.dispatchEvent(new Event("change", { bubbles: true }));
         await wait(assertion, () => confirmed() && !get("daily-settings-body").hasAttribute("aria-busy"));
     };
-    const language = state.language;
-    for (const locale of [language, language === "it" ? "en" : "it"]) {
-        if (state.language !== locale) {
-            raw("language");
-            await wait(30, () => state.language === locale);
-        }
+    for (const locale of [language, otherLanguage]) {
+        await switchLanguage(30, locale);
         openDaily();
         await wait(31, () => daily.open && document.activeElement === get("daily-settings-title"));
         check(32, () => get("daily-settings-title").textContent === (locale === "it" ? "Impostazioni" : "Settings"));
@@ -156,9 +282,10 @@ let desktopAssertion = 0;
         await wait(56, () => state.active !== copyId && lazyCopy());
         get("close-" + state.active).click();
         await wait(57, () => tabIds() === before && state.active === active && loaded());
+
+        await checkGroup(locale);
     }
-    raw("language");
-    await wait(45, () => state.language === language);
+    await switchLanguage(45, language);
     check(46, () => before === tabIds() && state.active === active && loaded());
     window.ipc.postMessage("desktop-ok");
 })().catch(() => window.ipc.postMessage("desktop-error:" + desktopAssertion));
