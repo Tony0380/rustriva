@@ -239,6 +239,7 @@ def shutdown_state(process, stdin, stderr, instance, phase):
 async def close_browser(process, stderr, instance):
     process.stdin.close()
     stdin = asyncio.create_task(process.stdin.wait_closed())
+    tasks = [stdin, stderr]
     try:
         try:
             status = await asyncio.wait_for(process.wait(), 10)
@@ -247,27 +248,24 @@ async def close_browser(process, stderr, instance):
             # finish. Capture both states before any forced cleanup.
             observed = shutdown_state(process, stdin, stderr, instance, "wait")
             smoke.kill(process)
-            cleanup = "wait-completed"
-            try:
-                await asyncio.wait_for(process.wait(), 5)
-            except asyncio.TimeoutError:
-                cleanup = "wait-timeout"
-            except OSError:
-                cleanup = "wait-error"
+            reaper = asyncio.create_task(process.wait())
+            tasks.append(reaper)
+            await asyncio.wait(tasks, timeout=5)
+            cleanup = {"pending": "wait-timeout", "error": "wait-error", "closed": "wait-completed"}[stream_state(reaper)]
             raise IsolationError(f"{observed} cleanup={cleanup}") from None
 
-        try:
-            diagnostics = await asyncio.wait_for(asyncio.shield(stderr), 5)
-        except (asyncio.TimeoutError, OSError):
-            raise IsolationError(shutdown_state(process, stdin, stderr, instance, "stderr")) from None
+        await asyncio.wait(tasks, timeout=5)
+        for phase, task in (("stdin", stdin), ("stderr", stderr)):
+            require(stream_state(task) == "closed", shutdown_state(process, stdin, stderr, instance, phase))
+        diagnostics = stderr.result()
         require(A.encode() not in diagnostics and B.encode() not in diagnostics,
                 "Storage marker in browser diagnostics")
         require(status == 0, shutdown_state(process, stdin, stderr, instance, "exit"))
     finally:
-        for task in (stdin, stderr):
+        for task in tasks:
             if not task.done():
                 task.cancel()
-        await asyncio.gather(stdin, stderr, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class Sandbox:
