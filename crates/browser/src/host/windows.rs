@@ -12,6 +12,7 @@ use tempfile::TempDir;
 mod favorites;
 mod features;
 pub(super) mod recovery;
+pub(super) mod updates;
 use recovery::Scenario;
 
 type Target = EventLoopWindowTarget<Message>;
@@ -39,6 +40,7 @@ struct Browser {
     html: String,
     test_port: Option<u16>,
     import_fixture: Option<u16>,
+    updates: updates::Updates,
 }
 
 pub(super) fn regular(profile: u8, policy: Policy, external: Option<String>) -> Result {
@@ -53,6 +55,10 @@ pub(super) fn regular(profile: u8, policy: Policy, external: Option<String>) -> 
 fn run(root: PathBuf, profile: u8, test: &mut Scenario) -> Result {
     let (logo, html) = branding()?;
     let mut events = EventLoopBuilder::<Message>::with_user_event().build();
+    let updates = updates::Updates::new(
+        profile != 0 && test.port().is_none() && !test.policy().managed(),
+        &root,
+    );
     let mut browser = Browser {
         hosts: BTreeMap::new(),
         profiles: BTreeMap::new(),
@@ -65,6 +71,7 @@ fn run(root: PathBuf, profile: u8, test: &mut Scenario) -> Result {
         html,
         test_port: test.port(),
         import_fixture: test.import_port(),
+        updates,
     };
     let start = Instant::now();
     if profile == 0 {
@@ -88,6 +95,7 @@ fn run(root: PathBuf, profile: u8, test: &mut Scenario) -> Result {
             Event::UserEvent(Message::Routed(key, event)) if browser.hosts.contains_key(&key) => {
                 browser.route(target, key, *event, test)
             }
+            Event::UserEvent(Message::Update(event)) => browser.update_event(event).map(|()| false),
             Event::WindowEvent {
                 window_id, event, ..
             } => {
@@ -135,11 +143,15 @@ fn run(root: PathBuf, profile: u8, test: &mut Scenario) -> Result {
             next_read = now + Duration::from_millis(450);
             browser.refresh();
         }
-        *flow = if test.port().is_some() || browser.hosts.values().any(|h| h.visible.is_some()) {
-            ControlFlow::WaitUntil(next_read)
-        } else {
-            ControlFlow::Wait
-        };
+        let next_update = browser.update_schedule(now);
+        let next_browser_read = (test.port().is_some()
+            || browser.hosts.values().any(|h| h.visible.is_some()))
+        .then_some(next_read);
+        *flow = next_update
+            .into_iter()
+            .chain(next_browser_read)
+            .min()
+            .map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
     });
     browser.hosts.clear();
     for dir in browser.temporary.values() {
@@ -262,6 +274,7 @@ impl Browser {
             import_path: dir.join("Imports"),
             import_fixture: self.import_fixture,
             import_dialog: false,
+            about_open: false,
         };
         if self.test_port.is_none() {
             host.window.set_visible(true);
@@ -603,6 +616,9 @@ impl Browser {
             if h.desktop_dialog || raw.contains("\"desktop\":") {
                 h.close_desktop_feature()?;
             }
+            if h.about_open && raw.contains(":updates") {
+                return self.about_command(key, "updates-close");
+            }
             h.notice("staleAction");
             return Ok(());
         };
@@ -649,6 +665,12 @@ impl Browser {
         }
         if raw == "ready" {
             h.render();
+            return Ok(());
+        }
+        if raw == "updates" || raw.starts_with("updates-") {
+            return self.about_command(key, raw);
+        }
+        if h.about_open {
             return Ok(());
         }
         if let Some(command) = crate::desktop_features::Command::parse(raw).map_err(|_| FAILED)? {

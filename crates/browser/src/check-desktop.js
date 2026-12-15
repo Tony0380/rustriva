@@ -44,5 +44,34 @@
     key("Escape");
     await wait(() => !dialog.open);
     check(state.tabs.length === 3 && loaded());
+
+    const about = get("updates-dialog");
+    const openAbout = () => {
+        get("url").value = "rustriva://settings/help";
+        get("location").requestSubmit();
+    };
+    openAbout();
+    await wait(() => about.open && updatesView?.status === "blocked");
+    const version = get("updates-version").textContent;
+    check(/^\d+\.\d+\.\d+$/.test(version) && state.canBookmark);
+    check(state.tabs.length === 3 && state.tabs.at(-1).address === url);
+    get("updates-dismiss").click();
+    await wait(() => !about.open);
+
+    window.ipc.postMessage("updates-fixture");
+    await wait(() => window.updatesFixtureReady === true);
+    openAbout();
+    await wait(() => about.open && updatesView?.status === "available");
+    const [major, minor, patch] = version.split(".");
+    const nextVersion = `${major}.${minor}.${Number(patch) + 1}`;
+    check(get("updates-version").textContent === version);
+    check(get("updates-detail").textContent.includes(nextVersion));
+    get("updates-primary").click();
+    await wait(() => updatesView?.status === "ready");
+    check(/\.(exe|dmg)$/.test(get("updates-file").textContent));
+    check(get("updates-version").textContent === version);
+    get("updates-dismiss").click();
+    await wait(() => !about.open);
+    check(state.tabs.length === 3 && loaded());
     window.ipc.postMessage("desktop-ok");
 })().catch(() => window.ipc.postMessage("desktop-error"));

@@ -806,9 +806,10 @@ window.renderFavorites = view => {
 const updatesCopy = {
     en: {
         help: "Help", about: "About Rustriva", version: "Version", check: "Check for updates",
-        retry: "Try again", download: "Download update", save: "Save verified installer",
+        retry: "Try again", download: "Download update", save: "Save as…", reveal: "Show in folder",
+        open: "Open installer", openDisk: "Open disk image", cancelDownload: "Cancel download",
         periodic: "Check for updates automatically",
-        periodicDetail: "Rustriva checks for new versions. You choose when to download.",
+        periodicDetail: "Checks use a small amount of data, including on metered networks. You choose when to download.",
         portable: "Portable copy. Automatic checks are available after installation.",
         progress: "Installer download progress",
         status: {
@@ -817,21 +818,26 @@ const updatesCopy = {
             current: ["Rustriva is up to date"],
             available: ["Update available", "Version {version} is ready to download."],
             downloading: ["Downloading update", "Rustriva will verify the installer after the download."],
-            ready: ["Installer verified", "Save the installer. Quit Rustriva, run the installer, then reopen Rustriva."],
+            ready: ["Installer verified", "Open it with your system’s normal security checks. Quit Rustriva before applying the update."],
             saved: ["Installer saved", "Quit Rustriva, run the saved installer, then reopen Rustriva to use the new version."],
+            "handed-off": ["Install the update", "Quit Rustriva before completing setup. Then reopen Rustriva from Start or Applications."],
+            "open-error": ["Installer couldn’t be opened", "Check your system’s security message. You can show the verified file in its folder."],
+            cancelling: ["Cancelling download…"],
             offline: ["Couldn’t reach the update service", "Check your internet connection and try again."],
             busy: ["Another update operation is in progress", "Try again in a moment."],
             untrusted: ["Update couldn’t be verified", "Rustriva blocked this update. Check for updates again to retry."],
             blocked: ["Updates unavailable", "This environment restricts update checks and downloads."],
             error: ["Update couldn’t be completed", "Try again to check for updates."],
             "save-error": ["Installer couldn’t be saved", "Choose another location and try saving the verified installer again."],
+            "preference-error": ["Update setting couldn’t be saved", "Try changing the setting again."],
         },
     },
     it: {
         help: "Aiuto", about: "Informazioni su Rustriva", version: "Versione", check: "Controlla aggiornamenti",
-        retry: "Riprova", download: "Scarica aggiornamento", save: "Salva il programma di installazione",
+        retry: "Riprova", download: "Scarica aggiornamento", save: "Salva con nome…", reveal: "Mostra nella cartella",
+        open: "Apri installer", openDisk: "Apri immagine disco", cancelDownload: "Annulla download",
         periodic: "Controlla automaticamente gli aggiornamenti",
-        periodicDetail: "Rustriva verifica se ci sono nuove versioni. Decidi tu quando scaricarle.",
+        periodicDetail: "Il controllo usa pochi dati, anche sulle connessioni a consumo. Decidi tu quando scaricare.",
         portable: "Copia portatile. I controlli automatici sono disponibili dopo l’installazione.",
         progress: "Avanzamento del download del programma di installazione",
         status: {
@@ -840,14 +846,18 @@ const updatesCopy = {
             current: ["Rustriva è aggiornato"],
             available: ["Aggiornamento disponibile", "La versione {version} è pronta per il download."],
             downloading: ["Download dell’aggiornamento", "Al termine del download, Rustriva verificherà il programma di installazione."],
-            ready: ["Programma di installazione verificato", "Salva il programma di installazione. Chiudi Rustriva, avvia l’installazione e poi riapri Rustriva."],
+            ready: ["Programma di installazione verificato", "Aprilo con i controlli di sicurezza del sistema. Chiudi Rustriva prima di applicare l’aggiornamento."],
             saved: ["Programma di installazione salvato", "Chiudi Rustriva, avvia il programma salvato e poi riapri Rustriva per usare la nuova versione."],
+            "handed-off": ["Installa l’aggiornamento", "Chiudi Rustriva prima di completare l’installazione. Poi riaprilo da Start o Applicazioni."],
+            "open-error": ["Impossibile aprire il programma", "Controlla il messaggio di sicurezza del sistema. Puoi mostrare il file verificato nella sua cartella."],
+            cancelling: ["Annullamento del download…"],
             offline: ["Servizio di aggiornamento irraggiungibile", "Controlla la connessione a Internet e riprova."],
             busy: ["Un’altra operazione di aggiornamento è in corso", "Riprova tra poco."],
             untrusted: ["Impossibile verificare l’aggiornamento", "Rustriva ha bloccato l’aggiornamento. Controlla di nuovo per riprovare."],
             blocked: ["Aggiornamenti non disponibili", "Questo ambiente limita il controllo e il download degli aggiornamenti."],
             error: ["Impossibile completare l’aggiornamento", "Riprova a controllare gli aggiornamenti."],
             "save-error": ["Impossibile salvare il programma di installazione", "Scegli un’altra cartella e prova a salvare di nuovo il programma verificato."],
+            "preference-error": ["Impossibile salvare l’impostazione degli aggiornamenti", "Prova a cambiare di nuovo l’impostazione."],
         },
     },
 };
@@ -856,6 +866,8 @@ const updatesDialog = byId("updates-dialog");
 const updatesBody = byId("updates-body");
 const updatesTitle = byId("updates-title");
 const updatesPrimary = byId("updates-primary");
+const updatesSave = byId("updates-save");
+const updatesReveal = byId("updates-reveal");
 const updatesPeriodic = byId("updates-periodic");
 const updatesAvailable = () => Boolean(state?.regular) && !temporary() && !needsRepair();
 const updatesLabels = () => updatesCopy[state.language] || updatesCopy.en;
@@ -878,6 +890,12 @@ function openUpdates(origin) {
 
 byId("about").onclick = () => openUpdates(byId("about"));
 byId("updates-dismiss").onclick = () => raw("updates-close");
+updatesSave.onclick = () => {
+    if (updatesAvailable() && !updatesSave.hidden) raw("updates-save");
+};
+updatesReveal.onclick = () => {
+    if (updatesAvailable() && !updatesReveal.hidden) raw("updates-show");
+};
 updatesDialog.oncancel = event => {
     event.preventDefault();
     raw("updates-close");
@@ -917,7 +935,7 @@ window.renderUpdates = view => {
     const statusText = byId("updates-status");
     const detailText = byId("updates-detail");
     const note = status === "available" && !available ? "" : detail.replace("{version}", () => available);
-    const shownFile = ["ready", "saved", "save-error"].includes(status) && file;
+    const shownFile = ["ready", "saved", "save-error", "open-error", "handed-off"].includes(status) && file;
     const percentage = status === "downloading" && Number.isInteger(progress) ? Math.min(100, Math.max(0, progress)) : null;
     const active = document.activeElement;
     updatesTitle.textContent = text.about;
@@ -944,13 +962,21 @@ window.renderUpdates = view => {
     const [action, caption, disabled] = {
         checking: ["updates-check", text.check, true],
         available: ["updates-download", text.download],
-        downloading: ["updates-download", text.download, true],
-        ready: ["updates-show", text.save],
-        "save-error": ["updates-show", text.save],
+        downloading: ["updates-cancel", text.cancelDownload],
+        cancelling: ["updates-cancel", text.cancelDownload, true],
+        ready: ["updates-open", file?.endsWith(".dmg") ? text.openDisk : text.open],
+        saved: ["updates-open", file?.endsWith(".dmg") ? text.openDisk : text.open],
+        "open-error": ["updates-show", text.reveal],
+        "handed-off": ["updates-show", text.reveal],
+        "save-error": ["updates-save", text.save],
         idle: ["updates-check", text.check],
         current: ["updates-check", text.check],
     }[status] || ["updates-check", text.retry];
-    updatesPrimary.hidden = status === "blocked" || status === "saved";
+    updatesPrimary.hidden = status === "blocked";
+    updatesSave.hidden = !["ready", "saved"].includes(status);
+    updatesSave.textContent = text.save;
+    updatesReveal.hidden = !["ready", "saved"].includes(status);
+    updatesReveal.textContent = text.reveal;
     updatesPrimary.setAttribute("aria-disabled", String(Boolean(disabled)));
     updatesPrimary.textContent = caption;
     updatesPrimary.onclick = () => {
@@ -959,7 +985,7 @@ window.renderUpdates = view => {
     const dismiss = byId("updates-dismiss");
     dismiss.textContent = labels.close;
     if (!updatesDialog.open) updatesDialog.showModal();
-    else if ((active === updatesPrimary || active === updatesPeriodic) && !active.getClientRects().length) dismiss.focus();
+    else if ([updatesPrimary, updatesSave, updatesReveal, updatesPeriodic].includes(active) && !active.getClientRects().length) dismiss.focus();
     updateUpdatesScroll();
 };
 

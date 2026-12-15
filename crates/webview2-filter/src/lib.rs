@@ -2,6 +2,7 @@
 #![cfg(windows)]
 
 pub mod accelerators;
+pub mod download;
 pub mod navigation;
 pub mod shutdown;
 

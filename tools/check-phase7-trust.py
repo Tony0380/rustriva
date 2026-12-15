@@ -49,6 +49,8 @@ DESKTOP_ONLY = (
     "new-tab-provider", "reader-mode", "translate-page", "site-settings", "clear-site-data",
     "site-sign-out", "link-account", "unlink-account", "settings", "compact", "managed-policy",
     "grant-permission", "revoke-permission", "install-extension", "open-devtools", "download",
+    "updates", "updates-check", "updates-download", "updates-cancel",
+    "updates-open", "updates-show", "updates-save", "updates-periodic-on", "updates-periodic-off",
 )
 PERMISSIONS = ("camera", "microphone", "midi-sysex", "hid", "usb", "serial")
 HEADER = "X-Rustriva-Trust"

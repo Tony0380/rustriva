@@ -121,9 +121,10 @@ fn parse_digest(value: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut parsed = [0; 32];
-    for (byte, digits) in parsed.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
-        let high = char::from(digits[0]).to_digit(16)?;
-        let low = char::from(digits[1]).to_digit(16)?;
+    let (pairs, _) = value.as_bytes().as_chunks::<2>();
+    for (byte, &[high, low]) in parsed.iter_mut().zip(pairs) {
+        let high = char::from(high).to_digit(16)?;
+        let low = char::from(low).to_digit(16)?;
         *byte = ((high << 4) | low) as u8;
     }
     Some(parsed)

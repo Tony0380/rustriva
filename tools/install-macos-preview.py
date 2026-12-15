@@ -165,7 +165,7 @@ def copy_bundle(source, destination, build, contents):
         require(quarantine in run("xattr", destination).splitlines(), "Bundle copy lost quarantine metadata")
 
 
-def exercise(source, build, contents, previous, work):
+def exercise(source, build, contents, previous, work, rollback_report):
     home = work / "synthetic-home"
     applications = home / "Applications"
     profile = home / "Library/Application Support/Rustriva"
@@ -189,6 +189,13 @@ def exercise(source, build, contents, previous, work):
         staged.rename(installed)
         require(verify_bundle(installed, build) == contents and inventory(profile) == before,
                 "Replacement changed candidate files or synthetic profile data")
+        if rollback_report is not None:
+            subprocess.run([
+                sys.executable, "-I", "-B", "-S", "-W", "error",
+                str(Path(__file__).with_name("check-release-rollback.py")),
+                str(old_app / "Contents/MacOS/Rustriva"), str(installed / "Contents/MacOS/Rustriva"),
+                str(rollback_report), "--installed-candidate",
+            ], check=True, timeout=220)
         installed.rename(staged)
         backup.rename(installed)
         require(verify_bundle(installed, old_build) == old_contents and inventory(profile) == before,
@@ -233,7 +240,7 @@ def build_installer(args):
                         "Disk image has no Applications link")
                 require(verify_bundle(volume / APP, build) == contents,
                         "Mounted app differs from the original preview ZIP")
-                exercise(volume / APP, build, contents, previous, work)
+                exercise(volume / APP, build, contents, previous, work, args.rollback_report)
             require(digest(image) == image_sha, "Disk image changed during verification")
             receipt = {
                 "format": "rustriva-macos-installer-v1", "platform": PLATFORM,
@@ -264,10 +271,13 @@ def main():
     parser.add_argument("--archive-sha256", required=True, help="trusted candidate ZIP SHA-256")
     parser.add_argument("--previous-archive", type=Path, help="exact earlier preview ZIP for replacement and rollback")
     parser.add_argument("--previous-archive-sha256", help="trusted earlier ZIP SHA-256")
+    parser.add_argument("--rollback-report", type=Path, help="qualify the installed app on one real synthetic profile")
     parser.add_argument("--output", type=Path, required=True, help=f"path for the new {DMG}")
     args = parser.parse_args()
     if (args.previous_archive is None) != (args.previous_archive_sha256 is None):
         parser.error("--previous-archive and --previous-archive-sha256 must be supplied together")
+    if args.rollback_report is not None and args.previous_archive is None:
+        parser.error("--rollback-report requires the earlier preview")
     if sys.platform != "darwin" or platform.machine() != "arm64":
         parser.exit(1, "Run the DMG builder on native Apple silicon with the macOS command-line tools.\n")
     signal.signal(signal.SIGTERM, interrupted)

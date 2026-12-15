@@ -356,6 +356,18 @@ impl Scenario {
                     *done = true;
                     return Ok(Some(true));
                 }
+                if text == "updates-fixture" && *started {
+                    let host = b.host_mut(key)?;
+                    if host.role != Role::Regular(2) || host.about_open {
+                        return Err(FAILED.into());
+                    }
+                    b.updates.enable_fixture()?;
+                    b.host_mut(key)?
+                        .toolbar
+                        .evaluate_script("window.updatesFixtureReady = true")
+                        .map_err(|_| FAILED)?;
+                    return Ok(Some(false));
+                }
                 let h = b.host_mut(key)?;
                 if text == "ready" {
                     // This synthetic AppKit scenario waits on page state.

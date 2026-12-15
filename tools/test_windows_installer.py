@@ -125,7 +125,7 @@ def shell_folder(folder_id):
     return Path(location.value)
 
 
-def qualify(archive, expected_sha, setup, setup_sha, receipt):
+def qualify(archive, expected_sha, setup, setup_sha, receipt, previous, rollback_report):
     require(all(os.environ.get(name) == value for name, value in {
         "GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted", "RUNNER_OS": "Windows",
     }.items()), "Exact production setup qualification requires a disposable GitHub-hosted Windows runner.")
@@ -168,6 +168,11 @@ def qualify(archive, expected_sha, setup, setup_sha, receipt):
                 require(digest(installed) == binary_sha, "Wrong installed browser SHA-256.")
                 asyncio.run(recovery["check"](str(installed), scratch, harness))
                 require(digest(installed) == binary_sha, "Installed browser changed during recovery.")
+                subprocess.run([
+                    sys.executable, "-I", "-B", "-S", "-W", "error",
+                    str(Path(__file__).with_name("check-release-rollback.py")), str(previous),
+                    str(installed), str(rollback_report), "--installed-candidate",
+                ], check=True, timeout=220)
                 graph = scratch / "home/AppData/Local/Rustriva/Preview-0.2/Desktop-0.4"
                 before = recovery["read_graph"](graph)
             finally:
@@ -337,15 +342,19 @@ def main():
     parser.add_argument("--production-setup", type=Path)
     parser.add_argument("--setup-sha256")
     parser.add_argument("--receipt", type=Path)
+    parser.add_argument("--previous-browser", type=Path)
+    parser.add_argument("--rollback-report", type=Path)
     args = parser.parse_args()
     if sys.platform != "win32" or not os.environ.get("LOCALAPPDATA"):
         parser.exit(1, "The native rehearsal requires Windows.\n")
     if bool(args.upgrade_archive) != bool(args.upgrade_sha256):
         parser.error("--upgrade-archive and --upgrade-sha256 must be provided together")
-    if args.production_setup or args.setup_sha256 or args.receipt:
-        if not (args.production_setup and args.setup_sha256 and args.receipt):
-            parser.error("--production-setup, --setup-sha256 and --receipt must be provided together")
-        qualify(args.archive, args.sha256, args.production_setup.resolve(), args.setup_sha256, args.receipt)
+    production = (args.production_setup, args.setup_sha256, args.receipt, args.previous_browser, args.rollback_report)
+    if any(production):
+        if not all(production):
+            parser.error("Production verification requires setup, digest, predecessor, and both reports")
+        qualify(args.archive, args.sha256, args.production_setup.resolve(), args.setup_sha256,
+                args.receipt, args.previous_browser.resolve(strict=True), args.rollback_report)
     else:
         startup = runpy.run_path(str(RECOVERY_BENCH))["startup"]
         with startup.temporary_profile() as directory:

@@ -51,6 +51,11 @@ impl Candidate {
         self.size
     }
 
+    #[cfg(windows)]
+    pub fn source_url(&self) -> &str {
+        &self.asset_url
+    }
+
     /// Recheck a local copy before publishing it.
     pub fn verify(&self, path: &Path) -> Result<(), Error> {
         let file = File::open(path).map_err(|_| Error::LocalIo)?;
@@ -91,17 +96,21 @@ impl std::error::Error for Error {}
 
 /// Check the bounded official release list, including published previews.
 pub fn check(current_version: &str) -> Result<Option<Candidate>, Error> {
-    let asset_name = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "x86_64") => WINDOWS_ASSET,
-        ("macos", "aarch64") => MACOS_ASSET,
-        _ => return Err(Error::UnsupportedPlatform),
-    };
+    let asset_name = native_asset()?;
     let current_version = Version::parse(current_version).ok_or(Error::InvalidResponse)?;
     let deadline = Instant::now() + CHECK_TIMEOUT;
     let client = Client::new();
     scan_releases(current_version, asset_name, |page| {
         client.release_page(page, deadline)
     })
+}
+
+fn native_asset() -> Result<&'static str, Error> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Ok(WINDOWS_ASSET),
+        ("macos", "aarch64") => Ok(MACOS_ASSET),
+        _ => Err(Error::UnsupportedPlatform),
+    }
 }
 
 fn scan_releases(
@@ -211,3 +220,44 @@ fn verify_bytes(
 
 #[cfg(test)]
 mod tests;
+
+// Used only by the disposable native desktop scenario. The bytes are deliberately
+// inert and the scenario never enables installer handoff or network transport.
+pub(crate) mod fixture {
+    use super::*;
+
+    const BYTES: &[u8] = b"Rustriva native updater test fixture. This is not an installer.";
+
+    pub fn check(current: &str) -> Result<Option<Candidate>, Error> {
+        let version = Version::parse(current).ok_or(Error::InvalidResponse)?;
+        let asset = native_asset()?;
+        let mut parts = current.rsplitn(2, '.');
+        let patch = parts
+            .next()
+            .and_then(|part| part.parse::<u64>().ok())
+            .and_then(|patch| patch.checked_add(1))
+            .ok_or(Error::InvalidResponse)?;
+        let tag = format!("v{}.{patch}", parts.next().ok_or(Error::InvalidResponse)?);
+        scan_releases(version, asset, |_| {
+            let release = serde_json::json!({
+                "tag_name": tag, "draft": false, "prerelease": true,
+                "immutable": true, "published_at": "fixture",
+                "assets": [{
+                    "name": asset, "state": "uploaded", "size": BYTES.len(),
+                    "browser_download_url": format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{asset}"),
+                    "digest": "sha256:bdb6f332935da0b7ff8750d046178defcb7be4574a57be5470f1d004cfbbe8bd",
+                }],
+            });
+            let release = serde_json::from_value(release).map_err(|_| Error::InvalidResponse)?;
+            Ok(vec![release])
+        })
+    }
+
+    pub fn download(
+        candidate: &Candidate,
+        directory: &Path,
+        on_progress: impl FnMut(u64, u64) -> bool,
+    ) -> Result<PathBuf, Error> {
+        stage_asset(candidate, directory, BYTES, on_progress)
+    }
+}
