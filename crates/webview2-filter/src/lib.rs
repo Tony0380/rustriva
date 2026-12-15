@@ -20,6 +20,30 @@ use windows::{
 };
 use wry::{WebView, WebViewExtWindows};
 
+/// Request the Windows Default Apps page from the initialized UI apartment.
+#[allow(unsafe_code)]
+pub fn open_default_apps() -> bool {
+    use windows::{
+        Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+        core::PCWSTR,
+    };
+
+    // SAFETY: The verb and URI are static NUL-terminated strings. A protocol
+    // target takes no arguments or working directory. The caller is on the UI STA.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("ms-settings:defaultapps"),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // ShellExecuteW returns an integer status cast to HINSTANCE, not a handle.
+    result.0 as isize > 32
+}
+
 /// Apply and verify both profile-wide switches before navigating a fresh view.
 /// Discard the view on error. Existing passwords and cards are outside these
 /// switches. This does not read or erase previously saved data.
