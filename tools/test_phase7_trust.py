@@ -44,12 +44,23 @@ class ReceiptTests(unittest.TestCase):
         with self.assertRaisesRegex(trust.isolation.IsolationError, "Permission query timed out"):
             trust.parse_receipt(receipt(before=states))
 
-    def test_webkit_gate_requires_visibility_at_both_ends(self):
-        with patch.object(trust.sys, "platform", "darwin"):
-            trust.parse_receipt(receipt())
-            for states in (("visible", "hidden"), ("hidden", "visible")):
-                with self.assertRaisesRegex(trust.isolation.IsolationError, "visibility state"):
-                    trust.parse_receipt(receipt(visibility=states))
+    def test_native_gate_requires_visibility_at_both_ends(self):
+        for system in ("darwin", "win32"):
+            with self.subTest(system=system), patch.object(trust.sys, "platform", system):
+                trust.parse_receipt(receipt())
+                for states in (("visible", "hidden"), ("hidden", "visible")):
+                    with self.assertRaisesRegex(trust.isolation.IsolationError, "visibility state"):
+                        trust.parse_receipt(receipt(visibility=states))
+
+    def test_failed_media_receipt_identifies_case_and_uses_fixed_outcomes(self):
+        for failure in ("timeout", "stream", "not-readable", "aborted", "inactive", "error"):
+            with self.subTest(failure=failure):
+                records = trust.Receipts(trust.REGULAR_CASES)
+                records.observe("/favorite-1", receipt(media=[failure, "content from untrusted header"]))
+                with self.assertRaisesRegex(trust.isolation.IsolationError,
+                                            f"^regular-desktop: Missing-device request failed:"
+                                            f" video={failure} audio=invalid$"):
+                    records.verify()
 
     def test_rejects_missing_duplicate_and_nonconforming_headers(self):
         for headers in ([], receipt() * 2, ["secure,absent"], receipt(media=["arbitrary", "denied"])):

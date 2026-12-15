@@ -62,7 +62,7 @@
     check(key("d", primary) && get("message").dataset.code === "policyDenied");
     check(key("O", { ...primary, shiftKey: true }) && !dialog.open);
     get("options").click();
-    check(focused("cancel") && key("Escape"));
+    check(get("help").hidden && focused("cancel") && key("Escape"));
     window.render(desk);
     check(get("managed").hidden && !get("compact").disabled && !get("favorites").disabled);
     check(key("d", primary) && get("message").dataset.code === "favoriteNeedsPage");
@@ -445,4 +445,4 @@
     get("save").click();
     await wait(() => get("message").textContent === "Aree di lavoro salvate");
     window.ipc.postMessage("verified");
-})();
+})().catch(() => window.ipc.postMessage("toolbar-check-failed"));

@@ -22,6 +22,8 @@ mod saved;
 #[cfg(any(windows, target_os = "macos", test))]
 mod session;
 #[cfg(any(windows, target_os = "macos", test))]
+mod update;
+#[cfg(any(windows, target_os = "macos", test))]
 mod workspace;
 
 #[cfg(any(windows, target_os = "macos"))]

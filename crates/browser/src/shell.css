@@ -258,9 +258,12 @@ dialog button {
 }
 #import-dialog li button, #import-pages button { padding-inline: 10px }
 dialog button:hover:enabled { background: var(--field); border-color: var(--muted) }
-#import-dialog #import-action, #favorites-dialog .primary { color: var(--paper); background: var(--accent); border-color: transparent; font-weight: 600 }
+#import-dialog #import-action, #favorites-dialog .primary, #updates-dialog .primary {
+  color: var(--paper); background: var(--accent); border-color: transparent; font-weight: 600;
+}
 #import-dialog[data-view="undo"] #import-action, #favorite-confirm { background: #ad2727; color: white }
-#import-dialog #import-action:hover:enabled, #favorites-dialog .primary:hover:enabled, #favorite-confirm:hover:enabled { filter: brightness(1.1) }
+#import-dialog #import-action:hover:enabled, #favorites-dialog .primary:hover:enabled, #favorite-confirm:hover:enabled,
+#updates-dialog .primary:hover:not([aria-disabled="true"]) { filter: brightness(1.1) }
 dialog button:focus-visible, #duplicate:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
 #favorites-dialog { width: min(660px, calc(100vw - 24px)) }
 #favorites-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 20px 24px 16px }
@@ -288,12 +291,43 @@ dialog button:focus-visible, #duplicate:focus-visible { outline: 2px solid var(-
 #favorite-title:focus { outline: 2px solid var(--accent); outline-offset: -2px }
 #favorite-validation { margin: 6px 0 0; font-size: 13px; color: var(--copper) }
 #favorite-validation:empty { display: none }
+
+#updates-dialog { width: min(516px, calc(100vw - 24px)) }
+#updates-dialog footer { flex-wrap: wrap }
+@media (max-width: 620px) {
+  #updates-dialog footer { column-gap: 6px; padding-inline: 12px }
+  #updates-dialog footer > button { padding-inline: 10px; font-size: 12px }
+}
+#updates-body { min-height: 0; padding: 22px 24px 20px; overflow-y: auto; overscroll-behavior: contain }
+#updates-body:focus-visible { outline: 2px solid var(--accent); outline-offset: -4px; border-radius: 12px }
+#updates-heading { display: flex; align-items: center; gap: 14px; margin-bottom: 18px }
+#updates-heading > img { flex: none; object-fit: contain }
+#updates-heading > div { min-width: 0 }
+#updates-build { margin: 4px 0 0; color: var(--muted); font-size: 13px; overflow-wrap: anywhere }
+#updates-build bdi { display: inline; color: var(--ink); font-variant-numeric: tabular-nums; user-select: text }
+#updates-channel:not(:empty) { display: inline-block; margin-inline-start: 9px; padding-inline-start: 9px; border-inline-start: 1px solid var(--border); color: var(--copper) }
+#updates-state { padding: 13px 15px; border: 1px solid var(--border); border-radius: 8px; background: var(--field) }
+#updates-status { margin: 0; font-size: 15px; line-height: 1.3; font-weight: 650 }
+#updates-detail { margin: 4px 0 0; color: var(--muted) }
+#updates-detail:empty { display: none }
+#updates-file { margin-top: 6px; color: var(--copper); font-size: 13px; user-select: text }
+#updates-transfer { display: flex; align-items: center; gap: 10px; margin-top: 8px; color: var(--muted); font-variant-numeric: tabular-nums }
+#updates-progress { flex: 1; min-width: 0; height: 12px; accent-color: var(--accent) }
+#updates-preference, #updates-portable { margin: 14px 0 0 }
+#updates-preference label { display: flex; width: fit-content; align-items: center; gap: 9px; cursor: pointer; font-weight: 600 }
+#updates-periodic { flex: none; width: 18px; height: 18px; margin: 0; accent-color: var(--accent); cursor: pointer }
+#updates-periodic:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+#updates-periodic-detail { margin: 2px 0 0 27px }
+#updates-periodic-detail, #updates-portable { color: var(--muted); font-size: 13px }
+#updates-dialog .primary[aria-disabled="true"] { color: var(--muted); border-color: var(--border); background: var(--field); cursor: default; transform: none }
+
 @media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
   dialog button:hover:enabled { transform: translateY(-1px) }
   dialog button:active:enabled { transform: translateY(1px) scale(.985) }
 }
 @media (max-width: 480px) {
   #import-body { padding: 18px }
+  #updates-body { padding-inline: 18px }
   dialog footer { padding: 12px 18px }
   dialog button { min-height: 44px }
   #favorites-heading { padding: 16px }
@@ -320,10 +354,15 @@ dialog button:focus-visible, #duplicate:focus-visible { outline: 2px solid var(-
   #favorite-editor { padding-bottom: 12px }
   #import-repeat { padding: 6px 10px }
   #duplicate { margin: 0 }
+  #updates-body { padding-block: 14px }
+  #updates-heading { gap: 10px; margin-bottom: 12px }
+  #updates-heading > img { width: 40px; height: 40px }
+  #updates-state { padding: 10px 12px }
 }
 @media (forced-colors: active) {
-  #import-dialog #import-action, #favorites-dialog .primary, #favorite-confirm { border-color: ButtonText }
-  dialog button:focus-visible, #duplicate:focus-visible, #favorite-title:focus { outline-color: Highlight }
+  #import-dialog #import-action, #favorites-dialog .primary, #favorite-confirm, #updates-dialog .primary { border-color: ButtonText }
+  dialog button:focus-visible, #duplicate:focus-visible, #favorite-title:focus, #updates-periodic:focus-visible,
+  #updates-body:focus-visible { outline-color: Highlight }
   #import-repeat { border: 1px solid CanvasText }
 }
 #message { position: absolute; right: 12px; max-width: 85%; border-radius: 8px; padding: 8px 14px; background: var(--ink); color: var(--paper); pointer-events: none }

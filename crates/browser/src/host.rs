@@ -47,10 +47,15 @@ type Reply = Sender<Result<Value, String>>;
 enum Message {
     Routed(u64, Box<Message>),
     OpenImport(String),
+    Update(windows::updates::Event),
     Shell(String),
     Agent(Action, Reply, Instant),
     Changed(u32),
     Shortcut(u32, Arc<Activation>, u64, &'static str),
+    #[cfg(target_os = "macos")]
+    FixtureContentFocus(bool),
+    #[cfg(target_os = "macos")]
+    FixtureToolbarFocus(bool),
     Visited(u32, Arc<Activation>, String),
     ReaderResult {
         id: u32,
@@ -169,6 +174,7 @@ struct Host {
     import_path: PathBuf,
     import_fixture: Option<u16>,
     import_dialog: bool,
+    about_open: bool,
 }
 
 fn regular_directory() -> Result<PathBuf, String> {
@@ -435,6 +441,7 @@ fn desktop(options: Options, dir: &std::path::Path, policy: Policy) -> Result<()
         import_path: dir.join("Imports"),
         import_fixture,
         import_dialog: false,
+        about_open: false,
     };
     if options.exit_on_stdin_close {
         let stop = events.create_proxy();
@@ -535,9 +542,14 @@ fn desktop(options: Options, dir: &std::path::Path, policy: Policy) -> Result<()
                 return;
             }
             Event::UserEvent(Message::Shell(raw))
-                if matches!(options.check, Some(Check::Toolbar)) && raw == "verified" =>
+                if matches!(options.check, Some(Check::Toolbar))
+                    && matches!(raw.as_str(), "verified" | "toolbar-check-failed") =>
             {
-                result = Ok(());
+                result = if raw == "verified" {
+                    Ok(())
+                } else {
+                    Err("The desktop toolbar asserted an invalid state.".into())
+                };
                 *control = ControlFlow::Exit;
                 return;
             }
@@ -561,8 +573,21 @@ fn desktop(options: Options, dir: &std::path::Path, policy: Policy) -> Result<()
 }
 
 impl Host {
+    fn accepts_shortcut(&self, id: u32, token: &Arc<Activation>, stamp: u64) -> bool {
+        self.visible == Some(id)
+            && self.views.contains_key(&id)
+            && self.session.tab().id == id
+            && !self.dialog()
+            && self.activation.allows(stamp)
+            && self.persistence == "applied"
+            && self
+                .shortcuts
+                .get(&id)
+                .is_some_and(|current| Arc::ptr_eq(current, token))
+    }
+
     fn dialog(&self) -> bool {
-        self.import_dialog || self.favorites_dialog || self.desktop_dialog
+        self.import_dialog || self.favorites_dialog || self.desktop_dialog || self.about_open
     }
     fn can_move_workspace(&self) -> bool {
         self.session.spaces.len() > 1
@@ -675,7 +700,7 @@ impl Host {
    "importsEnabled":self.role.profile().is_ok() && self.policy.imports(),
    "back":view.is_some_and(|v|v.can_go_back().unwrap_or(false)),
    "forward":view.is_some_and(|v|v.can_go_forward().unwrap_or(false)),
-   "agent":self.role==Role::Agent,"language":locale,"labels":messages,
+   "agent":self.role==Role::Agent,"regular":matches!(self.role, Role::Regular(_)),"language":locale,"labels":messages,
    "intent":(self.intent!=0).then(||self.intent.to_string()),"windowId":self.window_id,"windows":self.window_list,"persistence":self.persistence,
    "profile":self.role.profile().unwrap_or(0) as u8,"desktop":desktop,
    "private":self.role==Role::Private,"isolated":self.role==Role::Isolated});
@@ -1077,24 +1102,17 @@ impl Host {
             }
             Message::OpenImport(_) => self.import_result(json!({"kind":"error","error":"policy"})),
             Message::Shortcut(id, token, stamp, name) => {
-                if self.visible == Some(id)
-                    && self.views.contains_key(&id)
-                    && self.session.tab().id == id
-                    && !self.dialog()
-                    && self.activation.allows(stamp)
-                    && self.persistence == "applied"
-                    && self
-                        .shortcuts
-                        .get(&id)
-                        .is_some_and(|current| Arc::ptr_eq(current, &token))
-                {
+                if self.accepts_shortcut(id, &token, stamp) {
                     let _ = self.toolbar.focus();
                     let _ = self
                         .toolbar
                         .evaluate_script(&format!("if (state?.intent === '{}' && state.active === {id}) window.browserShortcut?.({})", self.intent, json!(name)));
                 }
             }
+            #[cfg(target_os = "macos")]
+            Message::FixtureContentFocus(_) | Message::FixtureToolbarFocus(_) => {}
             Message::ReaderResult { .. }
+            | Message::Update(_)
             | Message::Visited(..)
             | Message::Quit(_)
             | Message::Routed(_, _) => {}

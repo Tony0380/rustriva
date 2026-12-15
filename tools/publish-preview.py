@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from preview_gate import (ARCHIVES, COMMIT, GateError, OWNER, REPOSITORY, SHA,
+from preview_gate import (ARCHIVES, COMMIT, INSTALLERS, GateError, OWNER, REPOSITORY,
                           check_runs, eligible_candidates, load_json, require, verify_archive)
 from preview_metadata import ROOT, digest, json_bytes, revision, version
 
@@ -19,16 +19,20 @@ API = f"repos/{REPOSITORY}"
 
 
 def baseline():
-    value = (ROOT / "tools/release-baseline.txt").read_text(encoding="ascii").strip()
+    value = load_json(ROOT / "tools/release-predecessor.json")["revision"]
     require(COMMIT.fullmatch(value) and value != revision(), "Expected an independent rollback baseline commit")
     return value
 
 
-def stage(platform, rollback_path, rehearsal_path, output):
+def stage(platform, rollback_path, rehearsal_path, installer_path, output):
     build = load_json(ROOT / "target" / f"{platform}-release.json")
     rollback = load_json(rollback_path)
     rehearsal = load_json(rehearsal_path)
+    installer_receipt = load_json(installer_path)
+    predecessor = load_json(ROOT / "tools/release-predecessor.json")
+    previous_platform = predecessor[platform]
     archive = ROOT / "target" / ARCHIVES[platform]
+    installer = ROOT / "target" / INSTALLERS[platform]
     target = revision()
     release_version = version()
     verify_archive(archive, platform, target, release_version, build["archive_sha256"], build["binary_sha256"])
@@ -36,8 +40,9 @@ def stage(platform, rollback_path, rehearsal_path, output):
     require(build["revision"] == target and build["version"] == release_version and build["platform"] == platform
             and rollback["platform"] == platform
             and rollback["candidate_sha256"] == build["binary_sha256"]
-            and SHA.fullmatch(rollback["previous_sha256"])
+            and rollback["previous_sha256"] == previous_platform["binary_sha256"]
             and rollback["previous_sha256"] != rollback["candidate_sha256"]
+            and rollback.get("seed_build") == "previous" and rollback.get("installed_candidate") is True
             and rollback["owned_processes_exited"] is True and rollback["cleanup"] is True
             and [row["build"] for row in rounds] == ["candidate", "previous", "candidate"]
             and all(row.get("graph_unchanged") is True and row.get("favorites_unchanged") is True
@@ -45,15 +50,35 @@ def stage(platform, rollback_path, rehearsal_path, output):
                     and row.get("exit_code") == 0 and row.get("new_fixture_requests") == 0 for row in rounds)
             and rehearsal["complete"] is True and rehearsal["synthetic_only"] is True,
             "Incomplete native recovery, upgrade or downgrade evidence")
+    if platform == "windows-x64":
+        installer_format = "rustriva-windows-installer-verification-v1"
+        required_installer = ("native_recovery", "clean_uninstall", "profile_preserved")
+    else:
+        installer_format = "rustriva-macos-installer-v1"
+        required_installer = ("native", "read_only", "clean_install", "replacement", "rollback", "profile_preserved")
+        require(installer_receipt["previous_archive_sha256"] == previous_platform["archive_sha256"]
+                and installer_receipt["previous_binary_sha256"] == previous_platform["binary_sha256"],
+                "The disk image was not qualified against the released predecessor")
+    require(installer.is_file() and not installer.is_symlink()
+            and 0 < installer.stat().st_size <= 256 * 1024 * 1024
+            and installer_receipt["format"] == installer_format
+            and installer_receipt["platform"] == platform
+            and installer_receipt["version"] == release_version and installer_receipt["revision"] == target
+            and installer_receipt["archive_sha256"] == build["archive_sha256"]
+            and installer_receipt["binary_sha256"] == build["binary_sha256"]
+            and installer_receipt["installer_sha256"] == digest(installer)
+            and all(installer_receipt.get(key) is True for key in required_installer),
+            "Missing native proof for the exact installer")
     require(os.environ.get("GITHUB_ACTIONS") == "true"
             and os.environ.get("GITHUB_REPOSITORY") == REPOSITORY
             and os.environ.get("GITHUB_SHA") == target
             and os.environ.get("GITHUB_REF") == "refs/heads/main", "Expected the hosted main packaging job")
-    record = {"format": "rustriva-promotion-evidence-v1", "platform": platform,
+    record = {"format": "rustriva-promotion-evidence-v2", "platform": platform,
               "version": release_version, "revision": target, "previous_revision": baseline(),
               "run_id": int(os.environ["GITHUB_RUN_ID"]), "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
-              "native": True, "upgrade": True, "downgrade": True, "rehearsal": True,
+              "native": True, "upgrade": True, "downgrade": True, "rehearsal": True, "installer": True,
               "archive_sha256": build["archive_sha256"], "binary_sha256": build["binary_sha256"],
+              "installer_sha256": installer_receipt["installer_sha256"], "installer_receipt_sha256": digest(installer_path),
               "previous_binary_sha256": rollback["previous_sha256"], "rollback_sha256": digest(rollback_path),
               "update_sha256": digest(rehearsal_path)}
     with output.open("xb") as stream:
@@ -86,7 +111,9 @@ def release_notes(target, release_version, checks_run, package_run):
 
 This preview includes the Rust browser shell with workspaces, split and vertical tabs, local favorites and history, reversible imports, and isolated MCP. It includes notices and machine-readable package identity.
 
-The Windows x64 ZIP uses the separately installed WebView2 Evergreen Runtime. Extract the full ZIP and launch `rustriva.exe`. The macOS arm64 ZIP uses WKWebView on macOS 14 or later. Extract it and open Rustriva.app. The Windows executable is unsigned. The macOS app uses ad hoc signing without notarization.
+Windows x64 has a per-user setup with Start menu and uninstall registration. It uses the separately installed WebView2 Evergreen Runtime. On macOS arm64, open the disk image and drag Rustriva.app to Applications. Use macOS 14 or later. Both portable ZIPs are still available. Windows setup is unsigned. The macOS app uses ad hoc signing without notarization. Keep your system's app protections enabled.
+
+Open Help → About Rustriva or enter `rustriva://settings/help` to check for updates. Rustriva checks the official immutable release and verifies the installer digest before offering a handoff. You choose when to download and install.
 
 Verify the archive against `SHA256SUMS.txt`. Source revision `{target}`. Windows and macOS package identities and native rollback receipts are recorded in `PROVENANCE.json`. [CI](https://github.com/{REPOSITORY}/actions/runs/{checks_run}) and [native packages](https://github.com/{REPOSITORY}/actions/runs/{package_run}) passed on the same revision.
 
@@ -121,15 +148,18 @@ def promote(checks_id, package_id):
                    "--dir", str(root / platform))
         platforms = eligible_candidates(root, target, release_version, package_id, attempt, baseline())
         sums = root / "SHA256SUMS.txt"
-        sums.write_bytes("".join(f"{e['archive_sha256']}  {f.name}\n"
-                                 for f, e in platforms.values()).encode("ascii"))
+        asset_digests = {}
+        for platform, (file, evidence) in platforms.items():
+            asset_digests[file] = evidence["archive_sha256"]
+            asset_digests[file.with_name(INSTALLERS[platform])] = evidence["installer_sha256"]
+        sums.write_bytes("".join(f"{sha}  {file.name}\n" for file, sha in asset_digests.items()).encode("ascii"))
         provenance = root / "PROVENANCE.json"
         provenance.write_bytes(json_bytes({"revision": target, "tag": tag, "checks_run": checks_id,
                                            "package_run": package_id, "package_attempt": attempt,
                                            "platforms": {name: data[1] for name, data in platforms.items()}}))
         notes = root / "notes.md"
         notes.write_bytes(release_notes(target, release_version, checks_id, package_id))
-        assets = [f for f, _ in platforms.values()] + [sums, provenance]
+        assets = [*asset_digests, sums, provenance]
         # No tag, draft or release is created until both qualified packages and CI have been checked.
         main_head(target)
         existing = gh("api", "--paginate", f"{API}/releases?per_page=100", "--jq", ".[].tag_name")
@@ -149,6 +179,10 @@ def promote(checks_id, package_id):
                 "Tag target changed during release staging")
         main_head(target)
         gh("release", "edit", tag, "-R", REPOSITORY, "--draft=false", "--prerelease", "--latest=false")
+        published = api(f"releases/tags/{tag}")
+        require(published.get("immutable") is True and published.get("prerelease") is True
+                and published.get("draft") is False,
+                "The published Developer Preview did not report the expected release protection")
         print(f"https://github.com/{REPOSITORY}/releases/tag/{tag}")
 
 
@@ -164,7 +198,7 @@ def main():
     cmd.add_parser("baseline")
     evidence = cmd.add_parser("stage")
     evidence.add_argument("platform", choices=ARCHIVES)
-    for argument in ("rollback", "rehearsal", "output"):
+    for argument in ("rollback", "rehearsal", "installer_receipt", "output"):
         evidence.add_argument(argument, type=Path)
     publish = cmd.add_parser("promote")
     publish.add_argument("checks_run", type=run_id)
@@ -174,7 +208,7 @@ def main():
         if args.command == "baseline":
             print(baseline())
         elif args.command == "stage":
-            stage(args.platform, args.rollback, args.rehearsal, args.output)
+            stage(args.platform, args.rollback, args.rehearsal, args.installer_receipt, args.output)
         else:
             promote(args.checks_run, args.package_run)
     except GateError as error:

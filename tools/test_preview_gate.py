@@ -5,8 +5,8 @@ import tempfile
 import unittest
 import zipfile
 
-from preview_gate import (ARCHIVES, CHECK_JOBS, PACK_JOBS, GateError, REPOSITORY, approval,
-                          check_runs, eligible_candidates, verify_archive)
+from preview_gate import (ARCHIVES, CHECK_JOBS, INSTALLERS, PACK_JOBS, GateError, REPOSITORY, approval,
+                          check_runs, eligible_candidates, verify_archive, verify_candidate)
 
 
 COMMIT = "a" * 40
@@ -18,17 +18,18 @@ SHA = "c" * 64
 
 
 def evidence(platform="windows-x64"):
-    return {"format": "rustriva-promotion-evidence-v1", "platform": platform,
+    return {"format": "rustriva-promotion-evidence-v2", "platform": platform,
             "version": VERSION, "revision": COMMIT, "previous_revision": PREVIOUS,
             "run_id": RUN, "attempt": ATTEMPT, "native": True, "upgrade": True,
-            "downgrade": True, "rehearsal": True, "archive_sha256": SHA,
+            "downgrade": True, "rehearsal": True, "installer": True, "archive_sha256": SHA,
             "binary_sha256": SHA, "previous_binary_sha256": SHA,
-            "rollback_sha256": SHA, "update_sha256": SHA}
+            "rollback_sha256": SHA, "update_sha256": SHA, "installer_sha256": SHA,
+            "installer_receipt_sha256": SHA}
 
 
 class PreviewGateTests(unittest.TestCase):
     def test_denies_missing_native_upgrade_or_downgrade(self):
-        for field in ("native", "upgrade", "downgrade", "rehearsal"):
+        for field in ("native", "upgrade", "downgrade", "rehearsal", "installer"):
             for value in (False, None, "true"):
                 with self.subTest(field=field, value=value), self.assertRaises(GateError):
                     approval(evidence() | {field: value}, "windows-x64", COMMIT, VERSION, RUN, ATTEMPT, PREVIOUS)
@@ -48,10 +49,28 @@ class PreviewGateTests(unittest.TestCase):
             zip_path = win / ARCHIVES["windows-x64"]
             binary_hash = self.make_archive(zip_path)
             archive_hash = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+            installer = win / INSTALLERS["windows-x64"]
+            payload = b"synthetic installer fixture"
+            receipt = b'{"fixture":true}'
+            receipt_hash = hashlib.sha256(receipt).hexdigest()
             (win / "promotion.json").write_text(json.dumps(evidence() | {
                 "binary_sha256": binary_hash, "archive_sha256": archive_hash,
+                "installer_sha256": hashlib.sha256(payload).hexdigest(),
+                "installer_receipt_sha256": receipt_hash, "rollback_sha256": receipt_hash,
+                "update_sha256": receipt_hash,
             }), encoding="ascii")
             verify_archive(zip_path, "windows-x64", COMMIT, VERSION, archive_hash, binary_hash)
+            for wrong_payload in (None, b"wrong"):
+                if wrong_payload is not None:
+                    installer.write_bytes(wrong_payload)
+                with self.assertRaisesRegex(GateError, "native installer"):
+                    verify_candidate(win, "windows-x64", COMMIT, VERSION, RUN, ATTEMPT, PREVIOUS)
+            installer.write_bytes(payload)
+            for name in ("installer.json", "rollback.json", "rehearsal.json"):
+                with self.assertRaisesRegex(GateError, name):
+                    verify_candidate(win, "windows-x64", COMMIT, VERSION, RUN, ATTEMPT, PREVIOUS)
+                (win / name).write_bytes(receipt)
+            verify_candidate(win, "windows-x64", COMMIT, VERSION, RUN, ATTEMPT, PREVIOUS)
             with self.assertRaisesRegex(GateError, "Missing or oversized evidence receipt"):
                 eligible_candidates(root, COMMIT, VERSION, RUN, ATTEMPT, PREVIOUS)
 

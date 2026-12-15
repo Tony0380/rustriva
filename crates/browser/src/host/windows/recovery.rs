@@ -6,6 +6,9 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[cfg(target_os = "macos")]
+mod focus;
+
 pub(super) enum Scenario {
     Regular {
         policy: Policy,
@@ -16,6 +19,8 @@ pub(super) enum Scenario {
         started: bool,
         ready: bool,
         done: bool,
+        #[cfg(target_os = "macos")]
+        focus: focus::Probe,
     },
     Surfaces {
         port: u16,
@@ -346,6 +351,8 @@ impl Scenario {
                 started,
                 ready,
                 done,
+                #[cfg(target_os = "macos")]
+                focus,
                 ..
             } => {
                 if text == "desktop-error" {
@@ -356,16 +363,25 @@ impl Scenario {
                     *done = true;
                     return Ok(Some(true));
                 }
+                if text == "updates-fixture" && *started {
+                    let host = b.host_mut(key)?;
+                    if host.role != Role::Regular(2) || host.about_open {
+                        return Err(FAILED.into());
+                    }
+                    b.updates.enable_fixture()?;
+                    b.host_mut(key)?
+                        .toolbar
+                        .evaluate_script("window.updatesFixtureReady = true")
+                        .map_err(|_| FAILED)?;
+                    return Ok(Some(false));
+                }
                 let h = b.host_mut(key)?;
                 if text == "ready" {
-                    // This synthetic AppKit scenario waits on page state.
-                    // WebKit can defer capture requests while the view is
-                    // hidden, so activate before waiting for the page title.
+                    // This synthetic desktop scenario observes a real visible
+                    // page. Native media requests can stall in hidden views.
+                    h.window.set_visible(true);
                     #[cfg(target_os = "macos")]
-                    {
-                        h.window.set_visible(true);
-                        h.window.set_focus();
-                    }
+                    h.window.set_focus();
                     *ready = true;
                     h.send_state()?;
                 }
@@ -381,18 +397,12 @@ impl Scenario {
                         #[cfg(windows)]
                         check_controls(h)?;
                         #[cfg(target_os = "macos")]
-                        {
-                            h.toolbar
-                                .evaluate_script(
-                                    "setTimeout(()=>window.ipc.postMessage('focus-view'),150)",
-                                )
-                                .map_err(|_| FAILED)?;
-                        }
+                        focus.begin(h)?;
                         return Ok(Some(false));
                     }
                 }
                 #[cfg(target_os = "macos")]
-                if *started && focus_step(h, text)? {
+                if *started && focus.step(h, event, text)? {
                     return Ok(Some(false));
                 }
             }
@@ -525,44 +535,6 @@ fn check_controls(h: &Host) -> Result {
         .map_err(|_| FAILED.into())
 }
 
-#[cfg(target_os = "macos")]
-fn focus_step(h: &Host, text: &str) -> Result<bool> {
-    let view = h.views.get(&h.session.tab().id);
-    match text {
-        "focus-view" => {
-            if h.window.is_focused() {
-                let view = view.ok_or(FAILED)?;
-                view.focus().map_err(|_| FAILED)?;
-                view.evaluate_script("document.querySelector('input').focus()")
-                    .map_err(|_| FAILED)?;
-                h.toolbar
-                    .evaluate_script("setTimeout(()=>window.ipc.postMessage('focus-key'),150)")
-                    .map_err(|_| FAILED)?;
-            } else {
-                h.toolbar
-                    .evaluate_script("setTimeout(()=>window.ipc.postMessage('focus-view'),100)")
-                    .map_err(|_| FAILED)?;
-            }
-        }
-        "focus-key" => {
-            rustriva_webkit_filter::accelerators::post_fixture_key(view.ok_or(FAILED)?)?;
-            h.toolbar.evaluate_script(r#"(() => {
-                const end=performance.now()+5000;
-                function check(){
-                   if (document.activeElement?.id==='url' && document.hasFocus()) window.ipc.postMessage('focus-ok');
-                   else if(performance.now()>end)window.ipc.postMessage('focus-failed');
-                   else setTimeout(check,40);
-                }
-                setTimeout(check,40);
-            })()"#).map_err(|_|FAILED)?;
-        }
-        "focus-ok" => check_controls(h)?,
-        "focus-failed" => return Err("AppKit did not move focus into the address bar.".into()),
-        _ => return Ok(false),
-    }
-    Ok(true)
-}
-
 fn populate(b: &mut Browser, t: &Target, a: u64, port: u16) -> Result {
     for command in [
         r#"{"set_pinned":{"id":2,"pinned":true}}"#,
@@ -644,6 +616,8 @@ pub(in crate::host) fn desktop_seed(port: u16) -> Result {
         ready: false,
         started: false,
         done: false,
+        #[cfg(target_os = "macos")]
+        focus: focus::Probe::default(),
     };
     super::run(first, 2, &mut test)?;
     test.finish()?;
@@ -672,6 +646,11 @@ fn desktop_roundtrip(dir: &Path, port: u16) -> Result {
     if !output.status.success() || output.stdout != b"DESKTOP SAVED\n" {
         for code in [
             "AppKit did not move focus into the address bar.",
+            "AppKit fixture window did not become key.",
+            "AppKit content input did not receive focus.",
+            "AppKit F6 did not reach the shortcut router.",
+            "AppKit F6 lost its active projection.",
+            "AppKit toolbar did not become first responder.",
             "Web content did not receive focus.",
             "Desktop verification timed out.",
             "Desktop toolbar check failed.",

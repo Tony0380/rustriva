@@ -30,7 +30,7 @@ fn shortcut(
 }
 
 #[cfg(target_os = "macos")]
-pub use appkit::{install, post_fixture_key};
+pub use appkit::{dispatch_fixture_key, fixture_first_responder, install};
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
@@ -47,6 +47,24 @@ mod appkit {
     use wry::{WebView, WebViewExtMacOS};
 
     struct Monitor(Retained<AnyObject>);
+
+    fn belongs_to_view(responder: &NSView, view: &NSView) -> bool {
+        ptr::eq(responder, view) || responder.isDescendantOf(view)
+    }
+
+    /// Observe the real responder in the fixture window, including WebKit's child view.
+    pub fn fixture_first_responder(view: &WebView) -> bool {
+        let native = view.webview();
+        native.window().is_some_and(|window| {
+            window.isKeyWindow()
+                && !native.isHiddenOrHasHiddenAncestor()
+                && window.firstResponder().is_some_and(|responder| {
+                    responder
+                        .downcast_ref::<NSView>()
+                        .is_some_and(|responder| belongs_to_view(responder, &native))
+                })
+        })
+    }
 
     impl Drop for Monitor {
         fn drop(&mut self) {
@@ -79,15 +97,13 @@ mod appkit {
         if view.isHiddenOrHasHiddenAncestor() {
             return None;
         }
-        let window = event.window(MainThreadMarker::new()?)?;
-        if !window.isKeyWindow()
-            || !ptr::eq(Retained::as_ptr(&window), Retained::as_ptr(&view.window()?))
-        {
+        let window = view.window()?;
+        if !window.isKeyWindow() || event.windowNumber() != window.windowNumber() {
             return None;
         }
         let responder = window.firstResponder()?;
         let focused = responder.downcast_ref::<NSView>()?;
-        if !ptr::eq(focused, Retained::as_ptr(&view)) && !focused.isDescendantOf(&view) {
+        if !belongs_to_view(focused, &view) {
             return None;
         }
         let letter = if command {
@@ -105,18 +121,13 @@ mod appkit {
     }
 
     /// Exercise the local AppKit monitor only in the isolated desktop test.
-    /// The event is queued inside this process for this specific key window.
-    pub fn post_fixture_key(view: &WebView) -> Result<(), &'static str> {
-        use objc2_app_kit::NSEventType;
+    /// Dispatch through AppKit while the verified content responder still owns focus.
+    pub fn dispatch_fixture_key(view: &WebView) -> Result<(), &'static str> {
+        use objc2_app_kit::{NSApplication, NSEventType};
         use objc2_foundation::NSString;
         let native = view.webview();
         let window = native.window().ok_or("Missing fixture window.")?;
-        let responder = window.firstResponder().ok_or("Missing first responder.")?;
-        if !window.isKeyWindow()
-            || !responder
-                .downcast_ref::<NSView>()
-                .is_some_and(|v| v.isDescendantOf(&native))
-        {
+        if !fixture_first_responder(view) {
             return Err("Web content did not receive focus.");
         }
         let text = NSString::from_str("\u{f709}");
@@ -124,7 +135,8 @@ mod appkit {
             NSEventType::KeyDown,Default::default(),Flags::Function,0.0,window.windowNumber(),
             None,&text,&text,false,F6
         ).ok_or("Cannot create the fixture event.")?;
-        window.postEvent_atStart(&event, false);
+        let main = MainThreadMarker::new().ok_or("Expected the AppKit main thread")?;
+        NSApplication::sharedApplication(main).sendEvent(&event);
         Ok(())
     }
 

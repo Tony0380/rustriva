@@ -379,6 +379,8 @@ def copy_binary(source, root, target):
         expected = b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01"
         with source.open("rb") as stream:
             require(stream.read(8) == expected, "Input is not an Apple silicon executable")
+        if root is None:
+            return source, sha(source)
         # Preserve the bundle of the tested candidate. The earlier baseline may be a raw build.
         if source.parent.name == "MacOS" and source.parent.parent.name == "Contents":
             app = source.parent.parent.parent
@@ -402,6 +404,8 @@ def copy_binary(source, root, target):
                 "Input is not a Windows x64 executable")
         stream.seek(0)
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if root is None:
+            return source, digest
         stream.seek(0)
         root.mkdir()
         binary = root / "rustriva.exe"
@@ -525,11 +529,11 @@ def mac_run_browser(binary, args, cwd, environment, root, *, seed=False):
         time.sleep(POLL)
 
 
-def check(native, previous, candidate, target):
+def check(native, previous, candidate, target, *, installed=False):
     runner = run_browser if target == "windows-x64" else lambda _, *args, **kw: mac_run_browser(*args, **kw)
     with workspace() as root:
         old, old_hash = copy_binary(previous, root / "previous", target)
-        new, new_hash = copy_binary(candidate, root / "candidate", target)
+        new, new_hash = copy_binary(candidate, None if installed else root / "candidate", target)
         require(old_hash != new_hash, "Previous and candidate must be distinct builds")
         home, temp = root / "home", root / "temp"
         home.mkdir()
@@ -544,7 +548,7 @@ def check(native, previous, candidate, target):
         if target == "macos-arm64":
             environment.update(CFFIXED_USER_HOME=str(home), TMPDIR=str(temp) + "/")
         with listener() as fixture:
-            runner(native, new, ["--check-desktop-seed", str(fixture.server_port)],
+            runner(native, old, ["--check-desktop-seed", str(fixture.server_port)],
                    seed, environment, root, seed=True)
             fixture.verify(1)
             url = f"http://127.0.0.1:{fixture.server_port}/favorite"
@@ -557,7 +561,7 @@ def check(native, previous, candidate, target):
             graph, active, receipts = read_graph(profile)
             require(len(graph["windows"]) == 2 and len(graph["tabs"]) == 50
                     and len(graph["workspaces"]) == 3 and len(graph["tab_groups"]) == 1
-                    and len(receipts) > 0, "Candidate did not seed the expected desktop graph")
+                    and len(receipts) > 0, "Predecessor did not seed the expected desktop graph")
             collections = read_collections(profile, url)
             rounds = []
             for index, (role, binary) in enumerate((("candidate", new), ("previous", old), ("candidate", new)), 1):
@@ -587,6 +591,7 @@ def check(native, previous, candidate, target):
         "version": 1, "platform": target,
         "previous_sha256": old_hash, "candidate_sha256": new_hash,
         "schema_versions": {family: spec[3] for family, spec in SCHEMAS.items()},
+        "seed_build": "previous", "installed_candidate": installed,
         "windows": 2, "tabs": 50, "favorites": 1, "history_visits": 2,
         "http_scope": "fixture origin only", "seed_fixture_requests": 2,
         "listener_control_requests": 4, "rounds": rounds,
@@ -616,6 +621,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("previous", "candidate", "output_json"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--installed-candidate", action="store_true",
+                        help="launch the already qualified installed candidate in place with a disposable profile")
     args = parser.parse_args()
     require(sys.version_info >= (3, 11), "Use Python 3.11 or later")
     require(not os.path.lexists(args.output_json) and args.output_json.parent.is_dir(),
@@ -625,7 +632,8 @@ def main():
     else:
         require(sys.platform == "darwin" and platform.machine() == "arm64", "Use a native desktop runner")
         native, target = None, "macos-arm64"
-    report = check(native, args.previous.resolve(strict=True), args.candidate.resolve(strict=True), target)
+    report = check(native, args.previous.resolve(strict=True), args.candidate.resolve(strict=True),
+                   target, installed=args.installed_candidate)
     write_report(args.output_json, report)
     print("PASS: candidate, previous and candidate reopened the same profile with zero fixture requests")
 

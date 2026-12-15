@@ -54,6 +54,14 @@
       <button id="compact" role="switch"></button>
       <button id="preview" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H5v18h14V8l-5-5v5h5M9 13h6m-6 4h4"/></svg><span></span></button>
       <button id="import-history" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v5h5M3 9a9 9 0 1 1 1 8m8-10v5l3 2"/></svg><span></span></button>
+      <button id="help" type="button" aria-controls="help-actions" aria-expanded="false" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 4 2.8c-1 .4-1 1.2-1 2.2m0 3h.01"/></svg><span></span>
+      </button>
+    </div>
+    <div id="help-actions" class="row tools" role="group" hidden>
+      <button id="about" type="button" aria-haspopup="dialog" aria-controls="updates-dialog">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/></svg><span></span>
+      </button>
     </div>
     <div id="window-actions" class="row tools" role="group" hidden>
       <select id="window-focus"></select>
@@ -163,6 +171,39 @@
     <output id="import-progress" aria-live="polite"></output>
     <button id="import-dismiss" type="button"></button>
     <button id="import-action" type="button"></button>
+  </footer>
+</dialog>
+<dialog id="updates-dialog" aria-labelledby="updates-title" aria-describedby="updates-status updates-detail">
+  <div id="updates-body">
+    <div id="updates-heading">
+      <img src="data:image/png;base64,LOGO_BASE64" width="48" height="48" alt="">
+      <div>
+        <h2 id="updates-title" tabindex="-1" autofocus></h2>
+        <p id="updates-build"><span id="updates-version-label"></span> <bdi id="updates-version"></bdi><span id="updates-channel"></span></p>
+      </div>
+    </div>
+    <div id="updates-state">
+      <div role="status" aria-atomic="true">
+        <h3 id="updates-status"></h3>
+        <p id="updates-detail"></p>
+      </div>
+      <bdi id="updates-file" hidden></bdi>
+      <div id="updates-transfer" hidden>
+        <progress id="updates-progress" max="100"></progress>
+        <span id="updates-percent" aria-hidden="true"></span>
+      </div>
+    </div>
+    <div id="updates-preference" hidden>
+      <label for="updates-periodic"><input id="updates-periodic" type="checkbox" aria-describedby="updates-periodic-detail"><span></span></label>
+      <p id="updates-periodic-detail"></p>
+    </div>
+    <p id="updates-portable" hidden></p>
+  </div>
+  <footer>
+    <button id="updates-dismiss" type="button"></button>
+    <button id="updates-save" type="button" hidden></button>
+    <button id="updates-reveal" type="button" hidden></button>
+    <button id="updates-primary" type="button" class="primary"></button>
   </footer>
 </dialog>
 <script>/*SHELL_LABELS*/</script>

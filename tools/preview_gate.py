@@ -12,12 +12,14 @@ from preview_metadata import BUILD_FORMAT, digest
 REPOSITORY = "Tony0380/rustriva"
 OWNER = "Tony0380"
 ARCHIVES = {"windows-x64": "Rustriva-Windows-x64.zip", "macos-arm64": "Rustriva-macOS-arm64.zip"}
+INSTALLERS = {"windows-x64": "Rustriva-Windows-x64-Setup.exe", "macos-arm64": "Rustriva-macOS-arm64.dmg"}
 PACK_JOBS = {"Package windows-x64", "Package macos-arm64"}
 CHECK_JOBS = {"test", "Browser on windows-2025", "Browser on macos-15"}
 SHA = re.compile(r"[a-f0-9]{64}")
 COMMIT = re.compile(r"[a-f0-9]{40}")
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
-RECORDS = ("archive_sha256", "binary_sha256", "previous_binary_sha256", "rollback_sha256", "update_sha256")
+RECORDS = ("archive_sha256", "binary_sha256", "previous_binary_sha256", "rollback_sha256", "update_sha256",
+           "installer_sha256", "installer_receipt_sha256")
 MAC_PREFIX = "Rustriva.app/Contents/"
 
 
@@ -104,14 +106,14 @@ def verify_archive(path, platform, commit, version, expected_sha, binary_sha):
 
 
 def approval(record, platform, commit, version, run_id, attempt, previous_revision):
-    require(record["format"] == "rustriva-promotion-evidence-v1"
+    require(record["format"] == "rustriva-promotion-evidence-v2"
             and record["platform"] == platform
             and COMMIT.fullmatch(commit) and COMMIT.fullmatch(previous_revision)
             and VERSION.fullmatch(version)
             and record["revision"] == commit and record["version"] == version
             and record["previous_revision"] == previous_revision and previous_revision != commit
             and record["run_id"] == run_id and record["attempt"] == attempt
-            and all(record.get(key) is True for key in ("native", "upgrade", "downgrade", "rehearsal"))
+            and all(record.get(key) is True for key in ("native", "upgrade", "downgrade", "rehearsal", "installer"))
             and all(SHA.fullmatch(record.get(key, "")) for key in RECORDS),
             f"Missing or mismatched native and upgrade evidence for {platform}")
 
@@ -121,6 +123,19 @@ def verify_candidate(folder, platform, commit, version, run_id, attempt, previou
     evidence = load_json(folder / "promotion.json")
     approval(evidence, platform, commit, version, run_id, attempt, previous_revision)
     verify_archive(path, platform, commit, version, evidence["archive_sha256"], evidence["binary_sha256"])
+    installer = folder / INSTALLERS[platform]
+    require(installer.is_file() and not installer.is_symlink()
+            and 0 < installer.stat().st_size <= 256 * 1024 * 1024
+            and digest(installer) == evidence["installer_sha256"],
+            f"Missing or mismatched native installer for {platform}")
+    for name, key in (("installer.json", "installer_receipt_sha256"),
+                      ("rollback.json", "rollback_sha256"),
+                      ("rehearsal.json", "update_sha256")):
+        receipt = folder / name
+        require(receipt.is_file() and not receipt.is_symlink()
+                and 0 < receipt.stat().st_size <= 1024 * 1024
+                and digest(receipt) == evidence[key],
+                f"Missing or mismatched {name} for {platform}")
     return path, evidence
 
 

@@ -1,0 +1,12 @@
+{
+  "version": "0.8.0",
+  "revision": "abb322830b7ae4e383572bc980099f47143c24c2",
+  "windows-x64": {
+    "archive_sha256": "3f25a20489c393d7d3a29660f175eb58a3d0ef6f25be50436caad4ee7ee36607",
+    "binary_sha256": "ee1590852283099543dec257ac9777cec984241b9ce2bbf7a0b74831e574909f"
+  },
+  "macos-arm64": {
+    "archive_sha256": "7404a30d8f5a973b537fcd24a7a604758cbc7197d46613efcfebb814eb6fdae1",
+    "binary_sha256": "be6008c155d459b02050f60880c739fb20cba4d5b37aa67f855d98563bc2d1a2"
+  }
+}
