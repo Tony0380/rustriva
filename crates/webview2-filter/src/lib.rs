@@ -21,6 +21,17 @@ use windows::{
 };
 use wry::{WebView, WebViewExtWindows};
 
+/// Check the actual foreground window without transferring activation.
+#[allow(unsafe_code)]
+pub fn is_foreground_window(window: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    // SAFETY: This read-only call takes no arguments and returns a handle for
+    // comparison only. A null result never authorizes an action.
+    let foreground = unsafe { GetForegroundWindow() };
+    window != 0 && foreground.0 as isize == window
+}
+
 /// Request the Windows Default Apps page from the initialized UI apartment.
 #[allow(unsafe_code)]
 pub fn open_default_apps() -> bool {
@@ -131,5 +142,54 @@ fn request_uri(args: &ICoreWebView2WebResourceRequestedEventArgs) -> Option<Stri
         }
         let owned = CoTaskMemPWSTR::from(uri);
         owned.as_ref().as_pcwstr().to_string().ok()
+    }
+}
+
+#[cfg(test)]
+mod foreground_tests {
+    use super::is_foreground_window;
+    use std::time::{Duration, Instant};
+    use tao::{
+        event_loop::{ControlFlow, EventLoopBuilder},
+        platform::{
+            run_return::EventLoopExtRunReturn,
+            windows::{EventLoopBuilderExtWindows, WindowExtWindows},
+        },
+        window::WindowBuilder,
+    };
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn only_the_foreground_fixture_window_is_authorized() {
+        let mut events = EventLoopBuilder::new().with_any_thread(true).build();
+        let source = WindowBuilder::new()
+            .with_title("Text consent fixture")
+            .build(&events)
+            .unwrap();
+        let other = WindowBuilder::new()
+            .with_title("Alternate foreground fixture")
+            .build(&events)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut source_seen = false;
+        let mut other_seen = false;
+        source.set_focus();
+        events.run_return(|_, _, flow| {
+            let now = Instant::now();
+            *flow = if now >= deadline || other_seen {
+                ControlFlow::Exit
+            } else {
+                ControlFlow::WaitUntil(now + Duration::from_millis(10))
+            };
+            if !source_seen && is_foreground_window(source.hwnd()) {
+                assert!(!is_foreground_window(other.hwnd()));
+                source_seen = true;
+                other.set_focus();
+            } else if source_seen && is_foreground_window(other.hwnd()) {
+                assert!(!is_foreground_window(source.hwnd()));
+                other_seen = true;
+            }
+        });
+        assert!(source_seen && other_seen, "fixture foreground transitions");
     }
 }
