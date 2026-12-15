@@ -370,14 +370,11 @@ impl Scenario {
                 }
                 let h = b.host_mut(key)?;
                 if text == "ready" {
-                    // This synthetic AppKit scenario waits on page state.
-                    // WebKit can defer capture requests while the view is
-                    // hidden, so activate before waiting for the page title.
+                    // This synthetic desktop scenario observes a real visible
+                    // page. Native media requests can stall in hidden views.
+                    h.window.set_visible(true);
                     #[cfg(target_os = "macos")]
-                    {
-                        h.window.set_visible(true);
-                        h.window.set_focus();
-                    }
+                    h.window.set_focus();
                     *ready = true;
                     h.send_state()?;
                 }
