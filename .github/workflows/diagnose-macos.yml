@@ -1,0 +1,28 @@
+name: Diagnose the macOS trust fixture
+
+on: workflow_dispatch
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  diagnose:
+    if: >-
+      github.repository == 'Tony0380/rustriva' && github.ref == 'refs/heads/main'
+      && github.actor == 'Tony0380' && github.triggering_actor == 'Tony0380'
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Trace the test fixture on the already packaged native application
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 49495761992 --name preview-macos-arm64-1 --dir target/probe
+          echo '171fd6c69fd24a2383cb9dd5058cd37faa251bca10fb0bb751acf51835066470  target/probe/Rustriva-macOS-arm64.zip' | shasum -a 256 -c
+          ditto -x -k target/probe/Rustriva-macOS-arm64.zip target/probe/extracted
+          codesign --verify --strict --deep --arch arm64 target/probe/extracted/Rustriva.app
+          python3 -I -B -S -W error tools/check-phase7-trust.py target/probe/extracted/Rustriva.app/Contents/MacOS/Rustriva --diagnose-regular
