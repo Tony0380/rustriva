@@ -3,7 +3,7 @@
 ## Windows x64
 
 1. Download `Rustriva-Windows-x64-Setup.exe` or the portable Windows x64 ZIP and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Tony0380/rustriva/releases). Compare the downloaded file's hash with `Get-FileHash -Algorithm SHA256 "<download-path>"` in PowerShell. Older releases may only have a ZIP.
-2. Run Setup to install for your user account, then open Rustriva from Start. For the portable edition, extract the entire ZIP into a new folder and double-click `rustriva.exe`. Windows needs the separately installed [WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
+2. Run Setup to install for your user account, then open Rustriva from Start. For the portable edition, extract the entire ZIP into a new folder and double-click `rustriva.exe`. Windows needs the separately installed [WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/). Preview 0.8.1 and later do not require a separate Visual C++ Redistributable.
 3. Setup and the browser are unsigned. Windows or organizational application policies may block them. Keep those protections enabled.
 
 ## macOS arm64

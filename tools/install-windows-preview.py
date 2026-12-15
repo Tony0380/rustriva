@@ -18,6 +18,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from preview_metadata import BUILD_FORMAT, digest
+from windows_runtime import previous_runtime_fixture, verify_static_crt
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -153,6 +154,11 @@ def build_installer(archive, expected_sha, output, nsis_zip=None, test_id="", te
              f"/DSETUP_NAME={name}", "setup.nsi"],
             cwd=work, timeout=120, check=True,
         )
+        wrapped = [work / name, work / "InstallWorker.exe"]
+        revision = (payload / "REVISION").read_text(encoding="ascii").strip()
+        if not previous_runtime_fixture(test_id, version, revision, hashes):
+            wrapped.extend(payload / binary for binary in FILES[:2])
+        verify_static_crt(*wrapped)
         (work / name).rename(setup)
     print(f"SHA256 {digest(setup)} {setup.name}")
     return setup

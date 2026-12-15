@@ -17,6 +17,9 @@ import time
 import uuid
 import zipfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from windows_runtime import verify_static_crt
+
 
 RECOVERY_BENCH = Path(__file__).resolve().parents[1] / "bench" / "restore_workload.py"
 
@@ -166,6 +169,7 @@ def qualify(archive, expected_sha, setup, setup_sha, receipt, previous, rollback
                 verify_install(archive, version, root, shortcut, key_path, marker)
                 binary_sha = metadata["binaries"]["rustriva.exe"]
                 require(digest(installed) == binary_sha, "Wrong installed browser SHA-256.")
+                verify_static_crt(setup, installed, installed.with_name("rustriva-inspect.exe"))
                 asyncio.run(recovery["check"](str(installed), scratch, harness))
                 require(digest(installed) == binary_sha, "Installed browser changed during recovery.")
                 subprocess.run([
@@ -201,6 +205,7 @@ def qualify(archive, expected_sha, setup, setup_sha, receipt, previous, rollback
         "installer_sha256": setup_sha,
         "binary_sha256": binary_sha,
         "native_recovery": True,
+        "static_crt": True,
         "clean_uninstall": True,
         "profile_preserved": True,
     }

@@ -52,7 +52,7 @@ def stage(platform, rollback_path, rehearsal_path, installer_path, output):
             "Incomplete native recovery, upgrade or downgrade evidence")
     if platform == "windows-x64":
         installer_format = "rustriva-windows-installer-verification-v1"
-        required_installer = ("native_recovery", "clean_uninstall", "profile_preserved")
+        required_installer = ("native_recovery", "clean_uninstall", "profile_preserved", "static_crt")
     else:
         installer_format = "rustriva-macos-installer-v1"
         required_installer = ("native", "read_only", "clean_install", "replacement", "rollback", "profile_preserved")
