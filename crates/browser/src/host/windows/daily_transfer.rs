@@ -25,6 +25,21 @@ impl Drop for TextSave {
 }
 
 impl Host {
+    fn text_save_window_is_focused(&self) -> bool {
+        #[cfg(windows)]
+        {
+            use tao::platform::windows::WindowExtWindows;
+
+            // WebView2 can hold keyboard focus while Tao's thread-local active
+            // window differs from the top-level window the user is using.
+            rustriva_webview2_filter::is_foreground_window(self.window.hwnd())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.window.is_focused()
+        }
+    }
+
     pub(super) fn text_save_source(&self) -> Option<Address> {
         if !matches!(self.role, Role::Regular(_))
             || self.disposable
@@ -53,7 +68,7 @@ impl Browser {
         let host = &self.hosts[&key];
         if !host.daily_open
             || !host.window.is_visible()
-            || !host.window.is_focused()
+            || !host.text_save_window_is_focused()
             || self.profiles[&profile].control.active() != host.window_id
         {
             return Ok(());
