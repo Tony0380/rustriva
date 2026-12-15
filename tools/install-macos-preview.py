@@ -165,6 +165,22 @@ def copy_bundle(source, destination, build, contents):
         require(quarantine in run("xattr", destination).splitlines(), "Bundle copy lost quarantine metadata")
 
 
+def verify_rollback_receipt(previous, installed, report):
+    command = [
+        sys.executable, "-I", "-B", "-S", "-W", "error",
+        str(Path(__file__).with_name("check-release-rollback.py")),
+        str(previous / "Contents/MacOS/Rustriva"), str(installed / "Contents/MacOS/Rustriva"),
+        str(report), "--installed-candidate",
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, check=True, timeout=220)
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f"Native rollback verifier exited {error.returncode}.") from None
+    expected = b"PASS: candidate, previous and candidate reopened the same profile with zero fixture requests\n"
+    require(result.stdout == expected and not result.stderr, "Unexpected output from the native rollback verifier")
+    sys.stderr.write(expected.decode("ascii"))
+
+
 def exercise(source, build, contents, previous, work, rollback_report):
     home = work / "synthetic-home"
     applications = home / "Applications"
@@ -190,12 +206,7 @@ def exercise(source, build, contents, previous, work, rollback_report):
         require(verify_bundle(installed, build) == contents and inventory(profile) == before,
                 "Replacement changed candidate files or synthetic profile data")
         if rollback_report is not None:
-            subprocess.run([
-                sys.executable, "-I", "-B", "-S", "-W", "error",
-                str(Path(__file__).with_name("check-release-rollback.py")),
-                str(old_app / "Contents/MacOS/Rustriva"), str(installed / "Contents/MacOS/Rustriva"),
-                str(rollback_report), "--installed-candidate",
-            ], check=True, timeout=220)
+            verify_rollback_receipt(old_app, installed, rollback_report)
         installed.rename(staged)
         backup.rename(installed)
         require(verify_bundle(installed, old_build) == old_contents and inventory(profile) == before,

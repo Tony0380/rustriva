@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import subprocess
@@ -11,15 +12,17 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from preview_metadata import build_metadata, digest, json_bytes, notices
+from windows_runtime import verify_static_crt
 
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "target"
 PACKAGE = OUT / "Rustriva-Windows-x64.zip"
+TARGET = "x86_64-pc-windows-msvc"
 
 
-def check(*args, timeout=120):
-    return subprocess.run(args, cwd=ROOT, timeout=timeout, check=True, stdout=subprocess.PIPE).stdout
+def check(*args, timeout=120, env=None):
+    return subprocess.run(args, cwd=ROOT, timeout=timeout, check=True, env=env, stdout=subprocess.PIPE).stdout
 
 
 def main():
@@ -28,9 +31,12 @@ def main():
     if PACKAGE.exists() or any((OUT / f"windows-x64{suffix}.json").exists()
                                for suffix in ("", "-imports", "-restore", "-release")):
         sys.exit("A preview or measurement file already exists.")
-    check("cargo", "build", "--release", "--locked", "-p", "rustriva", "-p", "rustriva-inspect",
-          timeout=900)
-    files = {name: OUT / "release" / name for name in ("rustriva.exe", "rustriva-inspect.exe")}
+    # Keep compiler plugins on the host settings and link the two shipped
+    # target programs against the static MSVC runtime.
+    env = {**os.environ, "CARGO_ENCODED_RUSTFLAGS": "-C\x1ftarget-feature=+crt-static"}
+    check("cargo", "build", "--target", TARGET, "--release", "--locked",
+          "-p", "rustriva", "-p", "rustriva-inspect", timeout=900, env=env)
+    files = {name: OUT / TARGET / "release" / name for name in ("rustriva.exe", "rustriva-inspect.exe")}
     metadata = build_metadata("windows-x64", files)
     with tempfile.TemporaryDirectory(dir=OUT) as directory:
         work = Path(directory)
@@ -50,6 +56,7 @@ def main():
             package.writestr("THIRD-PARTY-NOTICES.txt", notices("windows-x64"))
         with zipfile.ZipFile(archive) as package:
             package.extractall(work)
+        verify_static_crt(*(work / name for name in files))
         browser = work / "rustriva.exe"
         # Preserve the identity of this candidate before any launch. A failed
         # smoke test must remain distinguishable from a failed baseline.
