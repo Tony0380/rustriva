@@ -36,6 +36,12 @@ class ReceiptTests(unittest.TestCase):
             with self.subTest(headers=headers), self.assertRaises(trust.isolation.IsolationError):
                 trust.parse_receipt(headers)
 
+    def test_permission_timeout_cannot_count_as_an_unsupported_query(self):
+        states = ["prompt"] * len(trust.PERMISSIONS)
+        states[0] = "timeout"
+        with self.assertRaisesRegex(trust.isolation.IsolationError, "Permission query timed out"):
+            trust.parse_receipt(receipt(before=states))
+
     def test_rejects_missing_duplicate_and_nonconforming_headers(self):
         for headers in ([], receipt() * 2, ["secure,absent"], receipt(media=["arbitrary", "denied"])):
             with self.subTest(headers=headers), self.assertRaises(trust.isolation.IsolationError):

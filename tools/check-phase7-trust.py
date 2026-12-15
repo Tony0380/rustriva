@@ -56,20 +56,30 @@ HEADER = "X-Rustriva-Trust"
 # The selected ID does not come from enumerateDevices and is never read back.
 # No unconstrained request, stream processing, device chooser or payload is used.
 AUDIT = """
+async function bounded(run) {
+    let timer;
+    try {
+        return await Promise.race([run(), new Promise(resolve => {
+            timer = setTimeout(() => resolve('timeout'), 3000);
+        })]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
 async function permission(descriptor) {
     if (!navigator.permissions) return 'unsupported';
-    try {
-        const status = await navigator.permissions.query(descriptor);
-        return status.state;
-    } catch (error) {
-        return ['TypeError', 'NotSupportedError'].includes(error.name) ? 'unsupported' : 'error';
-    }
+    return bounded(async () => {
+        try {
+            return (await navigator.permissions.query(descriptor)).state;
+        } catch (error) {
+            return ['TypeError', 'NotSupportedError'].includes(error.name) ? 'unsupported' : 'error';
+        }
+    });
 }
 async function missingDevice(kind) {
     const media = navigator.mediaDevices;
     if (!media?.getUserMedia || !media.getSupportedConstraints?.().deviceId) return 'unsupported';
-    let timer;
-    const request = async () => {
+    return bounded(async () => {
         try {
             const stream = await media.getUserMedia({[kind]: {deviceId: {exact: 'MISSING_DEVICE'}}});
             stream.getTracks().forEach(track => track.stop());
@@ -79,14 +89,7 @@ async function missingDevice(kind) {
             if (error.name === 'NotFoundError' || error.name === 'OverconstrainedError') return 'no-match';
             return 'error';
         }
-    };
-    try {
-        return await Promise.race([request(), new Promise(resolve => {
-            timer = setTimeout(() => resolve('timeout'), 3000);
-        })]);
-    } finally {
-        clearTimeout(timer);
-    }
+    });
 }
 async function trustHeaders() {
     const bridge = typeof window.ipc?.postMessage === 'function' ? 'present' : 'absent';
@@ -113,6 +116,7 @@ def parse_receipt(headers):
     before = values[2:2 + count]
     media = values[2 + count:4 + count]
     after = values[4 + count:]
+    require("timeout" not in before + after, "Permission query timed out")
     require(all(value in {"denied", "prompt", "unsupported"} for value in before + after),
             "Permission was granted or could not be measured")
     require(all(value in {"denied", "no-match", "unsupported"} for value in media),
@@ -212,6 +216,23 @@ class Site(profiles.Site):
                 and self.counts["started"] == self.counts["answered"] == 2 * count,
                 "Missing, partial or extra HTTP exchange")
 
+    def diagnose(self, result):
+        # Report counts and fixed outcomes only. WebView diagnostics can
+        # contain local paths and the receipt includes synthetic storage state.
+        attempted = ("origin", "profile_tree", "request_sequence", "unexpected_icon",
+                     "method_or_parse", "socket_error", "listener_error")
+        counters = " ".join(f"{key}={self.counts[key]}" for key in attempted
+                            if self.counts.get(key))
+        print(f"Trust fixture {self.sequence.scope}: exit={result.returncode} "
+              f"{self.sequence.summary()} {counters}".rstrip())
+        for error in (b"Desktop verification timed out.", b"Desktop toolbar check failed.",
+                      b"AppKit did not move focus into the address bar.",
+                      b"Web content did not receive focus.", b"Profile isolation check timed out.",
+                      b"Cannot attach browser keyboard controls.",
+                      b"The desktop writer failed to exit cleanly."):
+            if error in result.stderr.splitlines() or b"Rustriva: " + error in result.stderr.splitlines():
+                print("Native fixture: " + error.decode("ascii"))
+
 
 @contextmanager
 def listener(site):
@@ -247,6 +268,8 @@ def verify_cli_modes(executable, sandbox):
 def check_desktop(executable, sandbox):
     with listener(Site(sandbox, REGULAR_CASES, scope="regular")) as site:
         result = launch(executable, sandbox, "--check-desktop", str(site.server_port), timeout=70)
+    if result.returncode or site.failed.is_set():
+        site.diagnose(result)
     site.verify_exchanges(len(REGULAR_CASES))
     require(result.returncode == 0 and result.stdout.splitlines() == [REGULAR],
             "Native regular desktop control did not complete")
@@ -259,6 +282,8 @@ def check_desktop(executable, sandbox):
 
     with listener(Site(sandbox, DESKTOP_CASES, scope="profiles")) as site:
         result = launch(executable, sandbox, "--check-profiles", str(site.server_port), timeout=90)
+    if result.returncode or site.failed.is_set():
+        site.diagnose(result)
     site.receipts.verify()
     site.verify(result)
     print("PASS: " + site.sequence.summary())

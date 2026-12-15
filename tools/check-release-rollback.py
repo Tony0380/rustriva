@@ -10,7 +10,7 @@ import ctypes
 from ctypes import wintypes as win
 import hashlib
 from http.client import HTTPConnection, HTTPException
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -23,7 +23,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from threading import Event, Thread
+from threading import Lock, Thread
 import time
 
 
@@ -263,15 +263,33 @@ class Windows:
 
 
 class FixtureHandler(BaseHTTPRequestHandler):
+    timeout = 5
+
     def log_message(self, *_):
         pass
 
+    def log_error(self, message, *_):
+        if message.startswith("Request timed out"):
+            self.server.record("unexpected")
+
+    def handle(self):
+        # An idle speculative WebKit connection is not an HTTP request.
+        try:
+            first = self.rfile.peek(1)
+        except (ConnectionAbortedError, ConnectionResetError, TimeoutError):
+            return
+        if first:
+            super().handle()
+
     def do_GET(self):
-        if self.path == self.server.control_path and "Cookie" not in self.headers:
-            self.server.controls += 1
+        if self.headers.get_all("Host") != [f"127.0.0.1:{self.server.server_port}"] or "Cookie" in self.headers:
+            self.send_error(400)
+            return
+        if self.path == self.server.control_path:
+            self.server.record("controls")
             body = b"ready"
-        elif self.path == "/favorite" and "Cookie" not in self.headers:
-            self.server.pages += 1
+        elif self.path == "/favorite":
+            self.server.record("pages")
             body = (b'<!doctype html><title>Synthetic favorite</title>'
                     b'<link rel="icon" href="data:,"><input aria-label="Test control">')
         else:
@@ -285,54 +303,50 @@ class FixtureHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def send_error(self, code, message=None, explain=None):
-        self.server.unexpected += 1
+        self.server.record("unexpected")
         super().send_error(code)
 
 
-class Fixture(HTTPServer):
+class Fixture(ThreadingHTTPServer):
+    daemon_threads = False
     allow_reuse_address = False
-    timeout = 0.1
 
     def __init__(self):
         self.control_path = "/check-" + os.urandom(16).hex()
         self.pages = self.controls = self.unexpected = 0
+        self.lock = Lock()
         super().__init__(("127.0.0.1", 0), FixtureHandler)
 
-    def get_request(self):
-        connection, address = super().get_request()
-        connection.settimeout(1)
-        return connection, address
+    def record(self, name):
+        with self.lock:
+            setattr(self, name, getattr(self, name) + 1)
 
     def handle_error(self, *_):
-        self.unexpected += 1
+        self.record("unexpected")
 
     def verify(self, controls):
-        # A request on the same serial listener drains queued requests after
-        # the job has exited. It also checks that the listener is still alive.
+        # Each control is sent after the owned browser has exited. Closing
+        # the server joins outstanding handlers before the final count.
         with closing(HTTPConnection("127.0.0.1", self.server_port, timeout=5)) as client:
             client.request("GET", self.control_path)
             with client.getresponse() as response:
                 require(response.status == 200 and response.read(6) == b"ready",
                         "Fixture listener failed its control")
-        require((self.pages, self.controls, self.unexpected) == (2, controls, 0),
-                "Unexpected fixture HTTP count")
+        with self.lock:
+            require((self.pages, self.controls, self.unexpected) == (2, controls, 0),
+                    f"Unexpected fixture HTTP count (pages={self.pages}, controls={self.controls}, "
+                    f"unexpected={self.unexpected})")
 
 
 @contextmanager
 def listener():
     with Fixture() as server:
-        stop = Event()
-
-        def serve():
-            while not stop.is_set():
-                server.handle_request()
-
-        worker = Thread(target=serve, daemon=True)
+        worker = Thread(target=server.serve_forever)
         worker.start()
         try:
             yield server
         finally:
-            stop.set()
+            server.shutdown()
             worker.join(timeout=3)
             require(not worker.is_alive(), "Fixture listener did not stop")
 
