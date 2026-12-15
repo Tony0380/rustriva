@@ -1,11 +1,15 @@
 """Offline tests for the profile fixture and additional MCP denials."""
 
 import asyncio
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from http.client import HTTPConnection
 import importlib.util
+from io import StringIO
+import json
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -89,9 +93,82 @@ class Profiles(unittest.TestCase):
         server.record.assert_called_with("empty_eof")
         with patch.object(profiles.BaseHTTPRequestHandler, "handle",
                           side_effect=ConnectionResetError()):
-            with self.assertRaises(ConnectionResetError):
-                probe.handle()
+            probe.handle()
         server.record.assert_called_with("started")
+        server.reject.assert_called_with("request_io")
+
+    def test_idle_socket_and_partial_request_timeout_are_distinct(self):
+        for payload in (b"", b"G"):
+            with self.subTest(payload=payload), tempfile.TemporaryDirectory() as work:
+                sandbox = isolation.Sandbox(Path(work).resolve())
+                with patch.object(profiles.Fixture, "timeout", 0.25), profiles.listener(sandbox) as site:
+                    with socket.create_connection(("127.0.0.1", site.server_port), timeout=5) as conn:
+                        if payload:
+                            conn.sendall(payload)
+                        self.assertEqual(conn.recv(4096), b"")
+                if payload:
+                    self.assertTrue(site.failed.is_set())
+                    self.assertEqual(site.counts["started"], 1)
+                    self.assertEqual(site.counts["request_io"], 1)
+                    self.assertEqual(site.counts["answered"], 0)
+                else:
+                    self.assertFalse(site.failed.is_set())
+                    self.assertEqual(site.counts["empty_timeout"], 1)
+                    self.assertEqual(site.counts["started"], 0)
+
+    def test_eof_during_headers_never_counts_as_a_request_receipt(self):
+        with tempfile.TemporaryDirectory() as work:
+            sandbox = isolation.Sandbox(Path(work).resolve())
+            with profiles.listener(sandbox) as site:
+                with socket.create_connection(("127.0.0.1", site.server_port), timeout=5) as conn:
+                    conn.sendall(f"GET /seed-1 HTTP/1.1\r\nHost: 127.0.0.1:{site.server_port}\r\n".encode())
+                    conn.shutdown(socket.SHUT_WR)
+                    self.assertEqual(conn.recv(4096), b"")
+            self.assertTrue(site.failed.is_set())
+            self.assertEqual(site.counts["incomplete_request"], 1)
+            self.assertEqual(site.counts["answered"], 0)
+            self.assertEqual(site.sequence.documents, 0)
+
+    def test_profile_access_and_response_io_failures_have_distinct_counters(self):
+        for fault in ("profile_tree", "response_io"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as work:
+                sandbox = isolation.Sandbox(Path(work).resolve())
+                tree_error = PermissionError() if fault == "profile_tree" else None
+                with profiles.listener(sandbox) as site:
+                    with (patch.object(site, "check_tree", side_effect=tree_error),
+                          patch.object(profiles.Fixture, "end_headers", side_effect=BrokenPipeError()),
+                          socket.create_connection(("127.0.0.1", site.server_port), timeout=5) as conn):
+                        conn.sendall(f"GET /seed-1 HTTP/1.1\r\nHost: 127.0.0.1:{site.server_port}\r\n\r\n".encode())
+                        self.assertEqual(conn.recv(4096), b"")
+                self.assertTrue(site.failed.is_set())
+                self.assertEqual(site.counts[fault], 1)
+                other = "response_io" if fault == "profile_tree" else "profile_tree"
+                self.assertEqual(site.counts.get(other, 0), 0)
+                self.assertEqual(site.counts["answered"], 0)
+
+    def test_failure_logs_only_fixed_counters_even_when_stdout_is_discarded(self):
+        out, err = StringIO(), StringIO()
+        with tempfile.TemporaryDirectory() as work:
+            sandbox = isolation.Sandbox(Path(work).resolve())
+            with profiles.Site(sandbox) as site:
+                for path, cookies in requests(site.sequence):
+                    site.sequence.observe(path, cookies)
+                site.counts.update(started=22, answered=22, empty_timeout=2, **{"private-route": 1})
+                site.reject("response_io")
+                finished = process(stderr=b"private-process-output")
+                with (patch.object(profiles, "listener", return_value=nullcontext(site)),
+                      patch.object(profiles.subprocess, "run", return_value=finished),
+                      patch.object(sys, "argv", ["profiles", __file__]), patch.object(sys, "platform", "win32"),
+                      redirect_stdout(out), redirect_stderr(err), self.assertRaises(Rejected)):
+                    profiles.main()
+        self.assertEqual(out.getvalue(), "")
+        diagnostic = err.getvalue()
+        self.assertNotIn("private-", diagnostic)
+        record = json.loads(diagnostic.removeprefix("Profile failure "))
+        self.assertEqual((record["phase"], record["outcome"], record["exit_code"]), ("listener", "failed", 0))
+        self.assertEqual((record["documents"], record["verified"], record["cookie_mismatches"]), (11, 11, 0))
+        self.assertEqual(record["listener"]["empty_timeout"], 2)
+        self.assertEqual(record["listener"]["response_io"], 1)
 
     def test_isolation_distinguishes_empty_connections_and_cookie_failures(self):
         with isolation.site() as target:

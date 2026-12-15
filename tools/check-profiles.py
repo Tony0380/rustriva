@@ -23,6 +23,9 @@ require = isolation.require
 NATIVE = b"PASS: native profile probe"
 PASS = "PASS: profile isolation, private teardown, deletion and fresh storage"
 KEY = "rustriva_probe"
+COUNTERS = ("started", "answered", "empty_eof", "empty_reset", "empty_timeout",
+            "initial_io", "method_or_parse", "incomplete_request", "request_io", "response_io",
+            "origin", "profile_tree", "request_sequence", "unexpected_icon", "listener_error")
 PAGE = """
 <!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">
 <script>
@@ -117,11 +120,26 @@ class Sequence:
                 == (11, 11, 15, 7), "Missing storage evidence")
 
 
+class HeaderReader:
+    def __init__(self, stream):
+        self.stream = stream
+        self.last_line = b""
+
+    def readline(self, limit):
+        self.last_line = self.stream.readline(limit)
+        return self.last_line
+
+
 class Fixture(BaseHTTPRequestHandler):
     timeout = 5
 
     def log_message(self, *_):
         pass
+
+    def log_error(self, _format, *args):
+        # BaseHTTPRequestHandler catches request and response timeouts here.
+        if len(args) == 1 and isinstance(args[0], TimeoutError):
+            self.server.reject(self.io_phase)
 
     def handle(self):
         # A speculative socket can disappear before sending an HTTP request.
@@ -129,17 +147,37 @@ class Fixture(BaseHTTPRequestHandler):
         # parsing, read and response errors are fatal, including a reset.
         try:
             first = self.rfile.peek(1)
+        except TimeoutError:
+            self.server.record("empty_timeout")
+            return
         except (ConnectionAbortedError, ConnectionResetError):
             self.server.record("empty_reset")
+            return
+        except OSError:
+            self.server.reject("initial_io")
             return
         if not first:
             self.server.record("empty_eof")
             return
         self.server.record("started")
-        super().handle()
+        self.io_phase = "request_io"
+        try:
+            super().handle()
+        except OSError:
+            self.server.reject(self.io_phase)
 
     def parse_request(self):
-        parsed = super().parse_request()
+        stream = self.rfile
+        headers = HeaderReader(stream)
+        self.rfile = headers
+        try:
+            parsed = super().parse_request()
+        finally:
+            self.rfile = stream
+        if parsed and (not self.raw_requestline.endswith(b"\r\n") or headers.last_line != b"\r\n"):
+            self.server.reject("incomplete_request")
+            self.close_connection = True
+            return False
         if not parsed or self.command != "GET":
             self.server.reject("method_or_parse")
         return parsed
@@ -154,11 +192,16 @@ class Fixture(BaseHTTPRequestHandler):
                 self.server.check_tree(self.path)
                 stage = "request_sequence"
                 body = self.server.sequence.observe(self.path, self.headers.get_all("Cookie", []))
-            self.send_response(200 if body else 204)
+            status = 200 if body else 204
         except isolation.IsolationError:
             self.server.reject("unexpected_icon" if self.path == "/favicon.ico" else stage)
             body = b"<!doctype html><title>mismatch</title>"
-            self.send_response(409)
+            status = 409
+        except OSError:
+            self.server.reject(stage)
+            return
+        self.io_phase = "response_io"
+        self.send_response(status)
         self.send_header("Cache-Control", "no-store")
         if body:
             self.send_header("Content-Security-Policy",
@@ -182,6 +225,7 @@ class Site(ThreadingHTTPServer):
         self.sequence = Sequence()
         self.lock = threading.Lock()
         self.failed = threading.Event()
+        self.stage = "native"
         self.counts = dict(started=0, answered=0, empty_eof=0, empty_reset=0)
 
     def record(self, key):
@@ -193,8 +237,7 @@ class Site(ThreadingHTTPServer):
         self.failed.set()
 
     def handle_error(self, *_):
-        error = sys.exc_info()[1]
-        self.reject("socket_error" if isinstance(error, OSError) else "listener_error")
+        self.reject("listener_error")
 
     def check_tree(self, path):
         self.sandbox.check(0)
@@ -211,13 +254,23 @@ class Site(ThreadingHTTPServer):
 
     def verify(self, process):
         self.sequence.verify(process)
+        self.stage = "listener"
         require(not self.failed.is_set(), "Unexpected request, profile state or fixture error")
+        self.stage = "exchanges"
         require(self.counts["started"] == self.counts["answered"] == 22,
                 "Missing, partial or extra HTTP exchange")
+        self.stage = "profile_cleanup"
         self.sandbox.check(0)
         require(self.root and not os.path.lexists(self.root)
                 and not any(self.sandbox.scratch.glob("rustriva-profiles-*")),
                 "Test root survived shutdown")
+
+    def failure_summary(self, process, outcome):
+        return {"phase": self.stage, "outcome": outcome,
+                "exit_code": process.returncode if process is not None else None,
+                "documents": self.sequence.documents, "verified": self.sequence.verified,
+                "cookie_mismatches": self.sequence.cookie_mismatches,
+                "listener": {key: self.counts.get(key, 0) for key in COUNTERS}}
 
 
 @contextmanager
@@ -241,16 +294,24 @@ def main():
     with tempfile.TemporaryDirectory(prefix="rustriva-check-") as directory:
         root = Path(directory).resolve()
         sandbox = isolation.Sandbox(root)
-        with listener(sandbox) as site:
-            process = subprocess.run(
-                [executable, "--check-profiles", str(site.server_port)],
-                env=sandbox.env, cwd=root, stdin=subprocess.DEVNULL, capture_output=True,
-                timeout=90, check=False,
-            )
+        site = process = None
+        try:
+            with listener(sandbox) as site:
+                process = subprocess.run(
+                    [executable, "--check-profiles", str(site.server_port)],
+                    env=sandbox.env, cwd=root, stdin=subprocess.DEVNULL, capture_output=True,
+                    timeout=90, check=False,
+                )
+            site.verify(process)
+        except Exception as error:
+            if site is not None:
+                outcome = "timeout" if isinstance(error, subprocess.TimeoutExpired) else "failed"
+                print("Profile failure " + json.dumps(site.failure_summary(process, outcome), sort_keys=True),
+                      file=sys.stderr)
+            raise
         scope = "WebView2 temporary roots" if sys.platform == "win32" else "WebKit nonpersistent views only"
         print(f"{scope} {site.sequence.summary()}")
         print("Profile listener " + json.dumps(site.counts, sort_keys=True))
-        site.verify(process)
     print(PASS)
 
 
