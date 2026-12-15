@@ -557,7 +557,7 @@ fn focus_step(h: &Host, text: &str) -> Result<bool> {
             }
         }
         "focus-key" => {
-            rustriva_webkit_filter::accelerators::post_fixture_key(view.ok_or(FAILED)?)?;
+            rustriva_webkit_filter::accelerators::dispatch_fixture_key(view.ok_or(FAILED)?)?;
             h.toolbar.evaluate_script(r#"(() => {
                 const end=performance.now()+5000;
                 function check(){
