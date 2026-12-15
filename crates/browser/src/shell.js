@@ -46,6 +46,7 @@ function hidePanel(restore = false) {
     byId("cancel").textContent = "×";
     byId("cancel").removeAttribute("aria-describedby");
     byId("options").setAttribute("aria-expanded", "false");
+    byId("help").setAttribute("aria-expanded", "false");
     byId("windows").setAttribute("aria-expanded", "false");
     bar.querySelector(".target")?.classList.remove("target");
     bar.querySelector(".actions")?.setAttribute("aria-expanded", "false");
@@ -116,7 +117,13 @@ creator.onsubmit = event => {
     hidePanel(true);
     send(command, args);
 };
-byId("cancel").onclick = () => hidePanel(true);
+function cancelPanel() {
+    if (panel?.row !== byId("help-actions")) return hidePanel(true);
+    byId("options").click();
+    byId("help").focus();
+}
+
+byId("cancel").onclick = cancelPanel;
 
 function workspaceList() {
     workspace.replaceChildren();
@@ -796,6 +803,184 @@ window.renderFavorites = view => {
     else if (bookmark) favoriteStatus.textContent = labels.favoriteNeedsPage;
 };
 
+const updatesCopy = {
+    en: {
+        help: "Help", about: "About Rustriva", version: "Version", check: "Check for updates",
+        retry: "Try again", download: "Download update", save: "Save verified installer",
+        periodic: "Check for updates automatically",
+        periodicDetail: "Rustriva checks for new versions. You choose when to download.",
+        portable: "Portable copy. Automatic checks are available after installation.",
+        progress: "Installer download progress",
+        status: {
+            idle: ["Updates"],
+            checking: ["Checking for updates…"],
+            current: ["Rustriva is up to date"],
+            available: ["Update available", "Version {version} is ready to download."],
+            downloading: ["Downloading update", "Rustriva will verify the installer after the download."],
+            ready: ["Installer verified", "Save the installer. Quit Rustriva, run the installer, then reopen Rustriva."],
+            saved: ["Installer saved", "Quit Rustriva, run the saved installer, then reopen Rustriva to use the new version."],
+            offline: ["Couldn’t reach the update service", "Check your internet connection and try again."],
+            busy: ["Another update operation is in progress", "Try again in a moment."],
+            untrusted: ["Update couldn’t be verified", "Rustriva blocked this update. Check for updates again to retry."],
+            blocked: ["Updates unavailable", "This environment restricts update checks and downloads."],
+            error: ["Update couldn’t be completed", "Try again to check for updates."],
+            "save-error": ["Installer couldn’t be saved", "Choose another location and try saving the verified installer again."],
+        },
+    },
+    it: {
+        help: "Aiuto", about: "Informazioni su Rustriva", version: "Versione", check: "Controlla aggiornamenti",
+        retry: "Riprova", download: "Scarica aggiornamento", save: "Salva il programma di installazione",
+        periodic: "Controlla automaticamente gli aggiornamenti",
+        periodicDetail: "Rustriva verifica se ci sono nuove versioni. Decidi tu quando scaricarle.",
+        portable: "Copia portatile. I controlli automatici sono disponibili dopo l’installazione.",
+        progress: "Avanzamento del download del programma di installazione",
+        status: {
+            idle: ["Aggiornamenti"],
+            checking: ["Ricerca degli aggiornamenti…"],
+            current: ["Rustriva è aggiornato"],
+            available: ["Aggiornamento disponibile", "La versione {version} è pronta per il download."],
+            downloading: ["Download dell’aggiornamento", "Al termine del download, Rustriva verificherà il programma di installazione."],
+            ready: ["Programma di installazione verificato", "Salva il programma di installazione. Chiudi Rustriva, avvia l’installazione e poi riapri Rustriva."],
+            saved: ["Programma di installazione salvato", "Chiudi Rustriva, avvia il programma salvato e poi riapri Rustriva per usare la nuova versione."],
+            offline: ["Servizio di aggiornamento irraggiungibile", "Controlla la connessione a Internet e riprova."],
+            busy: ["Un’altra operazione di aggiornamento è in corso", "Riprova tra poco."],
+            untrusted: ["Impossibile verificare l’aggiornamento", "Rustriva ha bloccato l’aggiornamento. Controlla di nuovo per riprovare."],
+            blocked: ["Aggiornamenti non disponibili", "Questo ambiente limita il controllo e il download degli aggiornamenti."],
+            error: ["Impossibile completare l’aggiornamento", "Riprova a controllare gli aggiornamenti."],
+            "save-error": ["Impossibile salvare il programma di installazione", "Scegli un’altra cartella e prova a salvare di nuovo il programma verificato."],
+        },
+    },
+};
+
+const updatesDialog = byId("updates-dialog");
+const updatesBody = byId("updates-body");
+const updatesTitle = byId("updates-title");
+const updatesPrimary = byId("updates-primary");
+const updatesPeriodic = byId("updates-periodic");
+const updatesAvailable = () => Boolean(state?.regular) && !temporary() && !needsRepair();
+const updatesLabels = () => updatesCopy[state.language] || updatesCopy.en;
+let updatesView;
+let updatesOrigin;
+
+byId("help").onclick = () => {
+    if (!updatesAvailable()) return;
+    showPanel(byId("help-actions"), "options");
+    byId("help").setAttribute("aria-expanded", "true");
+    byId("about").focus();
+};
+
+function openUpdates(origin) {
+    if (!updatesAvailable() || document.querySelector("dialog[open]") || favoritePending
+        || importPending || window.desktopFeatureActive?.()) return;
+    updatesOrigin = origin;
+    raw("updates");
+}
+
+byId("about").onclick = () => openUpdates(byId("about"));
+byId("updates-dismiss").onclick = () => raw("updates-close");
+updatesDialog.oncancel = event => {
+    event.preventDefault();
+    raw("updates-close");
+};
+updatesPeriodic.onchange = () => {
+    const enabled = updatesPeriodic.checked;
+    updatesPeriodic.checked = Boolean(updatesView?.periodic);
+    if (updatesAvailable() && updatesView?.installed && updatesView.status !== "blocked") {
+        raw(enabled ? "updates-periodic-on" : "updates-periodic-off");
+    }
+};
+
+function updateUpdatesScroll() {
+    updatesBody.tabIndex = updatesBody.scrollHeight > updatesBody.clientHeight ? 0 : -1;
+}
+
+window.addEventListener("resize", () => {
+    if (updatesDialog.open) updateUpdatesScroll();
+});
+
+window.renderUpdates = view => {
+    if (!view || !updatesAvailable()) {
+        updatesView = undefined;
+        if (updatesDialog.open) {
+            updatesDialog.close();
+            const origin = updatesOrigin?.getClientRects().length ? updatesOrigin : byId("options");
+            origin.focus();
+        }
+        updatesOrigin = undefined;
+        return;
+    }
+    updatesView = view;
+    const text = updatesLabels();
+    const { installed, periodic, available, progress, file } = view;
+    const status = Object.hasOwn(text.status, view.status) ? view.status : "error";
+    const [title, detail = ""] = text.status[status];
+    const statusText = byId("updates-status");
+    const detailText = byId("updates-detail");
+    const note = status === "available" && !available ? "" : detail.replace("{version}", () => available);
+    const shownFile = ["ready", "saved", "save-error"].includes(status) && file;
+    const percentage = status === "downloading" && Number.isInteger(progress) ? Math.min(100, Math.max(0, progress)) : null;
+    const active = document.activeElement;
+    updatesTitle.textContent = text.about;
+    byId("updates-version-label").textContent = text.version;
+    byId("updates-version").textContent = view.version;
+    byId("updates-channel").textContent = view.channel === "preview" ? "Developer Preview" : "";
+    if (statusText.textContent !== title) statusText.textContent = title;
+    if (detailText.textContent !== note) detailText.textContent = note;
+    byId("updates-file").textContent = shownFile || "";
+    byId("updates-file").hidden = !shownFile;
+    byId("updates-transfer").hidden = percentage === null;
+    if (percentage !== null) {
+        const meter = byId("updates-progress");
+        meter.setAttribute("aria-label", text.progress);
+        meter.value = percentage;
+        byId("updates-percent").textContent = new Intl.NumberFormat(state.language, { style: "percent" }).format(percentage / 100);
+    }
+    byId("updates-preference").hidden = !installed || status === "blocked";
+    byId("updates-preference").querySelector("label span").textContent = text.periodic;
+    byId("updates-periodic-detail").textContent = text.periodicDetail;
+    updatesPeriodic.checked = Boolean(periodic);
+    byId("updates-portable").hidden = Boolean(installed) || status === "blocked";
+    byId("updates-portable").textContent = text.portable;
+    const [action, caption, disabled] = {
+        checking: ["updates-check", text.check, true],
+        available: ["updates-download", text.download],
+        downloading: ["updates-download", text.download, true],
+        ready: ["updates-show", text.save],
+        "save-error": ["updates-show", text.save],
+        idle: ["updates-check", text.check],
+        current: ["updates-check", text.check],
+    }[status] || ["updates-check", text.retry];
+    updatesPrimary.hidden = status === "blocked" || status === "saved";
+    updatesPrimary.setAttribute("aria-disabled", String(Boolean(disabled)));
+    updatesPrimary.textContent = caption;
+    updatesPrimary.onclick = () => {
+        if (!disabled && !updatesPrimary.hidden && updatesAvailable()) raw(action);
+    };
+    const dismiss = byId("updates-dismiss");
+    dismiss.textContent = labels.close;
+    if (!updatesDialog.open) updatesDialog.showModal();
+    else if ((active === updatesPrimary || active === updatesPeriodic) && !active.getClientRects().length) dismiss.focus();
+    updateUpdatesScroll();
+};
+
+function updatesKey(event) {
+    if (event.isComposing || event.defaultPrevented) return;
+    if (event.key === "Escape") {
+        event.preventDefault();
+        if (!event.repeat) raw("updates-close");
+    } else if (event.key === "Tab" && !event.ctrlKey && !event.altKey && !event.metaKey) {
+        // Wrap inside the toolbar WebView instead of releasing focus to a sibling view.
+        const controls = [...updatesDialog.querySelectorAll("button, input, [tabindex='0']")]
+            .filter(control => control.getClientRects().length);
+        const first = controls[0];
+        const last = controls.at(-1);
+        if (document.activeElement === updatesTitle || document.activeElement === (event.shiftKey ? first : last)) {
+            event.preventDefault();
+            (event.shiftKey ? last : first).focus();
+        }
+    } else if (event.repeat && ["Enter", " "].includes(event.key)) event.preventDefault();
+}
+
 function tabTitle(tab) {
     return tab.title || (tab.address && new URL(tab.address).hostname) || labels.blank;
 }
@@ -1170,7 +1355,21 @@ window.render = next => {
         revealTab();
     }
     window.renderDesktopFeatures?.(state);
-    if (favoritesDialog.open) return;
+    byId("help").hidden = !updatesAvailable();
+    if (languageChanged) {
+        const text = updatesLabels();
+        for (const id of ["help", "about"]) {
+            label(byId(id), text[id]);
+            byId(id).querySelector("span").textContent = text[id];
+        }
+        byId("help-actions").setAttribute("aria-label", text.help);
+    }
+    if (!updatesAvailable() && panel?.row === byId("help-actions")) hidePanel(true);
+    if (updatesDialog.open || updatesOrigin) {
+        if (!updatesAvailable() || scopeChanged) window.renderUpdates(null);
+        else if (languageChanged && updatesView) window.renderUpdates(updatesView);
+    }
+    if (favoritesDialog.open || updatesDialog.open) return;
     if (needsRepair() && prev?.persistence !== state.persistence && !importDialog.open) {
         if (panel?.row !== byId("window-actions")) windowButton.click();
         byId("window-repair").focus();
@@ -1193,6 +1392,13 @@ function navigate(event) {
     event.preventDefault();
     const field = event.target.querySelector("input");
     const text = field.value.trim();
+    if (/^rustriva:\/\/settings\/help\/?$/i.test(text)) {
+        if (!updatesAvailable()) return window.notice("error");
+        field.value = currentAddress(state);
+        addressLabels(field);
+        openUpdates(field);
+        return;
+    }
     if (!text || /\s/.test(text) || (/^[a-z][a-z0-9+.-]*:/i.test(text)
         && !/^https?:\/\//i.test(text) && !/^[\w.-]+:\d+(\/|$)/.test(text))) {
         window.notice("error");
@@ -1211,7 +1417,7 @@ for (const id of ["back", "forward", "reload"]) byId(id).onclick = () => send(id
 // The content view and the toolbar use the same commands and modal guards.
 window.browserShortcut = command => {
     if (!state || needsRepair() || importDialog.open || importPending || favoritesDialog.open || favoritePending
-        || window.desktopFeatureActive?.()) return;
+        || updatesDialog.open || window.desktopFeatureActive?.()) return;
     switch (command) {
         case "address":
             hidePanel();
@@ -1258,6 +1464,7 @@ function favoritesKey(event) {
 }
 
 document.addEventListener("keydown", event => {
+    if (updatesDialog.open) return updatesKey(event);
     if (favoritesDialog.open) return favoritesKey(event);
     if (importDialog.open) {
         if (event.key === "Escape" && !event.isComposing) {
@@ -1280,7 +1487,7 @@ document.addEventListener("keydown", event => {
     const plain = !event.ctrlKey && !event.metaKey && !event.shiftKey;
     if (plain && event.key === "Escape") {
         const field = document.activeElement;
-        if (panel) hidePanel(true);
+        if (panel) cancelPanel();
         else if (field === address || field === start) {
             field.value = currentAddress(state);
             addressLabels(field);
