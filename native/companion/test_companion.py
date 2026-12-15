@@ -175,13 +175,20 @@ class CompanionTests(unittest.TestCase):
             probe.validate({"phase": "secret-canary", "status": "fail", "proof": {}}, False)
 
     def test_reject_archive_before_extracting(self):
-        with tempfile.TemporaryDirectory(prefix="rustriva-companion-test-") as work:
-            folder = Path(work)
-            bad = folder / "test.zip"
-            bad.write_bytes(b"not a browser")
-            with self.assertRaisesRegex(probe.Failed, "Archive mismatch"):
-                probe.acquire(folder, "win64", bad)
-            self.assertFalse((folder / "chrome-win64").exists())
+        for snapshot, binary in ((False, "chrome-win64"), (True, "chrome-win")):
+            with self.subTest(snapshot=snapshot), tempfile.TemporaryDirectory(
+                prefix="rustriva-companion-test-"
+            ) as work:
+                folder = Path(work)
+                bad = folder / "test.zip"
+                bad.write_bytes(b"not a browser")
+                with self.assertRaisesRegex(probe.Failed, "Archive mismatch"):
+                    probe.acquire(folder, "win64", bad, chromium_snapshot=snapshot)
+                self.assertFalse((folder / binary).exists())
+
+    def test_chromium_snapshot_refuses_non_windows_target_before_download(self):
+        with self.assertRaisesRegex(probe.Failed, "Chromium snapshot requires Windows x64"):
+            probe.acquire(None, "mac-arm64", None, chromium_snapshot=True)
 
     def test_origin_host_path_and_request_bounds(self):
         with probe.ThreadingHTTPServer(("127.0.0.1", 0), probe.Fixture) as server:

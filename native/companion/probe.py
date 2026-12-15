@@ -1,4 +1,4 @@
-"""ENG-02. Exercise the test companion with a disposable Chrome for Testing profile."""
+"""Exercise the unpacked test companion in a disposable Chromium-based browser profile."""
 
 import argparse
 import base64
@@ -27,6 +27,9 @@ PINS = {
     "win64": (215818553, "f1557a0cee38877c606b346e08a67f8704a46c1a30fa8b05955f23dbfcf1c971"),
     "mac-arm64": (200358025, "1f0623966c72612158b19f5fa7f4949863251a0f334aa4db19b67dab3af92796"),
 }
+CHROMIUM_SNAPSHOT = 1773025
+CHROMIUM_GENERATION = 1797343279365179
+CHROMIUM_WIN64 = (500199928, "09cde6357604d245b9de09a29ffaf77ad888eb8a22ef89b3f006144bef505787")
 PHASES = {"startup", "duplicate", "gap", "group", "transfer", "sleep", "restart", "close",
           "replace", "reload", "verified"}
 CHECKS = {"sameWindow", "duplicateUrl", "order", "selection", "oneOmittedMove", "recovered",
@@ -69,9 +72,15 @@ def target():
     raise Failed("Expected Windows x64 or macOS arm64")
 
 
-def acquire(root, build, archive):
-    size, expected = PINS[build]
-    url = f"https://storage.googleapis.com/chrome-for-testing-public/{VERSION}/{build}/chrome-{build}.zip"
+def acquire(root, build, archive, *, chromium_snapshot=False):
+    if chromium_snapshot:
+        require(build == "win64", "Chromium snapshot requires Windows x64")
+        size, expected = CHROMIUM_WIN64
+        url = ("https://storage.googleapis.com/download/storage/v1/b/chromium-browser-snapshots/o/"
+               f"Win_x64%2F{CHROMIUM_SNAPSHOT}%2Fchrome-win.zip?alt=media&generation={CHROMIUM_GENERATION}")
+    else:
+        size, expected = PINS[build]
+        url = f"https://storage.googleapis.com/chrome-for-testing-public/{VERSION}/{build}/chrome-{build}.zip"
     path = root / "browser.zip"
     checksum = hashlib.sha256()
     with (archive.open("rb") if archive else urllib.request.urlopen(url, timeout=90)) as stream:
@@ -86,7 +95,8 @@ def acquire(root, build, archive):
     if build == "win64":
         with zipfile.ZipFile(path) as package:
             package.extractall(root)
-        executable = root / "chrome-win64/chrome.exe"
+        binary_directory = "chrome-win" if chromium_snapshot else "chrome-win64"
+        executable = root / binary_directory / "chrome.exe"
         # Temp directories need not grant the AppContainer read access. Limit
         # inheritance to the disposable binary tree, outside all profile data.
         subprocess.run(["icacls.exe", executable.parent, "/grant",
@@ -431,15 +441,20 @@ def profile_trials(executable, root, trials, cef_check=None, *, lifecycle=False)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trials", type=int, choices=range(1, 6), default=3)
-    parser.add_argument("--archive", type=Path, help="Local copy of the exact official ZIP")
+    parser.add_argument("--archive", type=Path, help="Local copy of the selected official ZIP")
+    parser.add_argument("--chromium-snapshot", action="store_true",
+                        help="Use the pinned official unbranded Chromium snapshot on Windows x64")
     parser.add_argument("--lifecycle-only", action="store_true",
                         help="Exercise MV3 permission withdrawal and restoration across version changes")
     args = parser.parse_args()
     build = target()
     with tempfile.TemporaryDirectory(prefix="rustriva-companion-") as work:
         root = Path(work).resolve()
-        executable = acquire(root, build, args.archive)
-        print(f"Chrome for Testing {VERSION} {build}, archive verified", flush=True)
+        executable = acquire(root, build, args.archive, chromium_snapshot=args.chromium_snapshot)
+        if args.chromium_snapshot:
+            print(f"Chromium snapshot {CHROMIUM_SNAPSHOT} {build}, archive verified", flush=True)
+        else:
+            print(f"Chrome for Testing {VERSION} {build}, archive verified", flush=True)
         if not args.lifecycle_only:
             for index in range(1, args.trials + 1):
                 trial(executable, root, index)
