@@ -1,0 +1,77 @@
+#daily-settings { color: var(--copper); font-weight: 650 }
+#daily-settings:disabled { color: var(--muted) }
+
+#daily-setup {
+  margin-top: 21px; padding: 14px 16px; display: flex; align-items: center;
+  justify-content: space-between; gap: 12px; text-align: start;
+  background: var(--paper); border: 1px solid var(--border); border-radius: 12px;
+}
+#daily-setup h2 { margin: 0; font-size: 15px; font-weight: 650 }
+#daily-setup p { margin: 3px 0 0; color: var(--muted); font-size: 13px }
+.daily-setup-actions { display: flex; flex: none; flex-wrap: wrap; gap: 5px }
+.daily-setup-actions button { min-height: 36px; height: auto; padding: 5px 10px; font-weight: 600 }
+#daily-setup .daily-primary, #daily-settings-dialog .daily-primary {
+  background: var(--accent); color: var(--paper); border-color: var(--accent);
+}
+#daily-setup .daily-primary:hover:enabled, #daily-settings-dialog .daily-primary:hover:enabled { filter: brightness(1.12) }
+#daily-setup button:focus-visible { outline-offset: 2px }
+
+#daily-settings-dialog { width: min(676px, calc(100vw - 24px)) }
+#daily-settings-dialog > header {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 16px 24px; border-bottom: 1px solid var(--border);
+}
+#daily-settings-title:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 2px }
+#daily-settings-body { overflow: auto; overscroll-behavior: contain; scroll-padding-block: 10px; padding: 0 24px 12px }
+.daily-section { padding-top: 14px }
+#daily-settings-dialog h3 { margin: 0; font-size: 14px; font-weight: 650 }
+.daily-section > h3 { padding-bottom: 5px }
+.daily-row {
+  display: grid; align-items: center; grid-template-columns: minmax(0, 1fr) 188px;
+  column-gap: 16px; padding: 7px 0; border-top: 1px solid var(--border);
+}
+.daily-row label { font-weight: 550 }
+.daily-row p, .daily-note {
+  margin: 2px 0 0; color: var(--muted); font-size: 13px; overflow-wrap: anywhere;
+}
+.daily-note { margin-block: 5px 7px }
+#daily-scope { margin-top: 12px }
+.daily-row select {
+  width: 100%; min-height: 36px; padding: 4px 8px; border-radius: 8px;
+  background: var(--field); border: 1px solid var(--border);
+}
+.daily-row select:enabled { cursor: pointer }
+.daily-row select:focus-visible { outline-offset: 2px }
+.daily-links { display: flex; flex-wrap: wrap; gap: 7px; padding: 3px 0 11px }
+.daily-links button { flex: 0 1 auto }
+#daily-settings-dialog button { min-height: 36px; height: auto; padding-block: 6px; white-space: normal }
+#daily-settings-dialog button:disabled, .daily-row select:disabled {
+  opacity: 1; background: var(--field); color: var(--muted); border-style: dashed;
+}
+.daily-system { padding-block: 9px }
+#daily-settings-status { flex: 1; margin: 0; color: var(--muted); font-size: 13px }
+#daily-settings-dialog footer { padding: 0 24px; border: 0; background: var(--paper) }
+#daily-settings-dialog footer:has(#daily-settings-status:not(:empty), #daily-setup-finish:not([hidden])) {
+  padding-block: 10px; border-top: 1px solid var(--border);
+}
+
+@media (max-width: 560px) {
+  #daily-setup { display: grid; gap: 8px }
+  #daily-settings-dialog > header, #daily-settings-body, #daily-settings-dialog footer { padding-inline: 16px }
+  #daily-settings-dialog > header { padding-block: 10px }
+  .daily-row { grid-template-columns: 1fr; gap: 6px }
+  #daily-settings-dialog button, .daily-row select, .daily-setup-actions button { min-height: 44px }
+  .daily-section { padding-top: 12px }
+}
+@media (max-width: 360px) {
+  .daily-links { display: grid; grid-template-columns: 1fr }
+  #daily-settings-dialog footer { flex-wrap: wrap }
+  #daily-settings-status:not(:empty) { flex-basis: 100% }
+}
+@media (max-height: 500px) {
+  #daily-settings-dialog > header { padding-block: 8px }
+}
+@media (forced-colors: active) {
+  #daily-setup .daily-primary, #daily-settings-dialog .daily-primary { border: 1px solid ButtonText }
+  #daily-setup button:focus-visible, #daily-settings-dialog :focus-visible { outline-color: Highlight }
+}

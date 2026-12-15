@@ -1075,8 +1075,28 @@ function tabActions(id, origin) {
         if (group.id !== tab.group) assign.add(new Option(group.name + " · " + labels[group.color], String(group.id)));
     }
     assign.hidden = tab.pinned || assign.length < 2;
+    dailyTabActions();
     (pin.disabled ? byId("ungroup") : pin).focus();
 }
+
+function dailyTabActions() {
+    const show = panel?.id === state.active && state.regular && typeof state.canReopenTab === "boolean";
+    const duplicateTab = byId("daily-tab-duplicate");
+    const reopenTab = byId("daily-tab-reopen");
+    duplicateTab.hidden = reopenTab.hidden = !show;
+    duplicateTab.textContent = labels.duplicateTab;
+    reopenTab.textContent = labels.reopenTab;
+    reopenTab.disabled = !state.canReopenTab;
+    reopenTab.title = reopenTab.disabled ? labels.noClosedTab : labels.reopenTab;
+}
+
+byId("daily-tab-duplicate").onclick = () => {
+    if (panel?.row !== byId("tab-actions") || panel.id !== state.active) return;
+    hidePanel(true);
+    raw("daily-tab-duplicate");
+};
+byId("daily-tab-reopen").onclick = () => window.browserShortcut("reopen");
+byId("daily-tab-reopen").setAttribute("aria-keyshortcuts", macOS ? "Meta+Shift+T" : "Control+Shift+T");
 byId("new-group").onclick = () => editName(panel.origin, "group_tab", panel.id);
 byId("ungroup").onclick = () => tabAction("assign_group", { group: null });
 byId("assign").onchange = event => tabAction("assign_group", { group: Number(event.target.value) });
@@ -1296,6 +1316,10 @@ function currentAddress(snapshot) {
     return snapshot?.tabs.find(t => t.id === snapshot.active)?.address || "";
 }
 
+function addressSearchEnabled() {
+    return state?.daily?.regular && ["duckduckgo", "bing"].includes(state.daily.search);
+}
+
 function addressLabels(field) {
     const saved = !state.live && field.value && field.value === currentAddress(state);
     const toolbar = field === address;
@@ -1352,7 +1376,7 @@ window.render = next => {
     const previousAddress = currentAddress(prev);
     const location = currentAddress(state);
     for (const field of [address, start]) {
-        field.placeholder = labels.placeholder;
+        field.placeholder = addressSearchEnabled() ? labels.daily.searchPlaceholder : labels.placeholder;
         if (changed || document.activeElement !== field || field.value === previousAddress) {
             field.value = location;
         }
@@ -1368,7 +1392,7 @@ window.render = next => {
         label(scrollLeft, labels.scrollLeft);
         label(scrollRight, labels.scrollRight);
         byId("settings").setAttribute("aria-label", labels.options);
-        byId("compact").textContent = labels.compact;
+        byId("compact").firstElementChild.textContent = labels.compact;
         for (const [id, text] of [["preview", labels.preview], ["import-history", labels.history]]) {
             byId(id).querySelector("span").textContent = text;
         }
@@ -1381,6 +1405,8 @@ window.render = next => {
         revealTab();
     }
     window.renderDesktopFeatures?.(state);
+    window.renderDailyShell?.(state, prev);
+    if (panel?.row === byId("tab-actions")) dailyTabActions();
     byId("help").hidden = !updatesAvailable();
     if (languageChanged) {
         const text = updatesLabels();
@@ -1395,7 +1421,7 @@ window.render = next => {
         if (!updatesAvailable() || scopeChanged) window.renderUpdates(null);
         else if (languageChanged && updatesView) window.renderUpdates(updatesView);
     }
-    if (favoritesDialog.open || updatesDialog.open) return;
+    if (favoritesDialog.open || updatesDialog.open || window.dailySettingsActive?.()) return;
     if (needsRepair() && prev?.persistence !== state.persistence && !importDialog.open) {
         if (panel?.row !== byId("window-actions")) windowButton.click();
         byId("window-repair").focus();
@@ -1412,17 +1438,32 @@ window.notice = code => {
     out.hidden = false;
     clearTimeout(clearMessage);
     clearMessage = setTimeout(() => { out.hidden = true; }, 2800);
+    window.dailySettingsNotice?.(code);
 };
 
 function navigate(event) {
     event.preventDefault();
     const field = event.target.querySelector("input");
     const text = field.value.trim();
+    if (/^rustriva:\/\/settings\/?$/i.test(text)) {
+        if (!window.openDailySettings) return window.notice("error");
+        field.value = currentAddress(state);
+        addressLabels(field);
+        window.openDailySettings(field);
+        return;
+    }
     if (/^rustriva:\/\/settings\/help\/?$/i.test(text)) {
         if (!updatesAvailable()) return window.notice("error");
         field.value = currentAddress(state);
         addressLabels(field);
         openUpdates(field);
+        return;
+    }
+    if (addressSearchEnabled()
+        && !/[\p{Cc}:/\\@]/u.test(text)
+        && (/\S\s+\S/u.test(text) || (/^[\p{L}\p{M}\p{N}]+$/u.test(text) && !/^localhost$/i.test(text)))) {
+        field.blur();
+        send("navigate", { url: text });
         return;
     }
     if (!text || /\s/.test(text) || (/^[a-z][a-z0-9+.-]*:/i.test(text)
@@ -1443,7 +1484,7 @@ for (const id of ["back", "forward", "reload"]) byId(id).onclick = () => send(id
 // The content view and the toolbar use the same commands and modal guards.
 window.browserShortcut = command => {
     if (!state || needsRepair() || importDialog.open || importPending || favoritesDialog.open || favoritePending
-        || updatesDialog.open || window.desktopFeatureActive?.()) return;
+        || updatesDialog.open || window.desktopFeatureActive?.() || window.dailySettingsActive?.()) return;
     switch (command) {
         case "address":
             hidePanel();
@@ -1457,6 +1498,12 @@ window.browserShortcut = command => {
             break;
         case "new": hidePanel(); send("new_tab"); break;
         case "close": hidePanel(); send("close_tab", { id: state.active }); break;
+        case "reopen":
+            if (state.regular && state.canReopenTab) {
+                hidePanel(true);
+                raw("daily-tab-reopen");
+            }
+            break;
         case "reload": hidePanel(); if (state.live) send("reload"); break;
         case "favorite": requestFavorites(true); break;
         case "favorites": requestFavorites(); break;
@@ -1557,10 +1604,9 @@ document.addEventListener("keydown", event => {
     const primary = macOS ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
     if (!primary) return;
     const key = event.key.toLowerCase();
-    const command = event.shiftKey ? (key === "o" ? "favorites" : null)
+    const command = event.shiftKey ? { o: "favorites", t: "reopen" }[key]
         : { l: "address", t: "new", w: "close", r: "reload", d: "favorite" }[key];
     if (!command) return;
     event.preventDefault();
     window.browserShortcut(command);
 });
-raw("ready");

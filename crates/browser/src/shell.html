@@ -6,7 +6,8 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'; frame-src 'none'">
 <title>Rustriva</title>
 <style>/*SHELL_STYLE*/
-/*DESKTOP_STYLE*/</style>
+/*DESKTOP_STYLE*/
+/*DAILY_STYLE*/</style>
 </head>
 <body>
 <template id="pencil"><svg viewBox="0 0 24 24"><path d="m4 16 12-12 4 4L8 20l-5 1ZM13 7l4 4"/></svg></template>
@@ -51,7 +52,8 @@
       <button id="options" aria-controls="settings" aria-expanded="false"><svg viewBox="0 0 24 24"><path stroke-width="3.5" d="M4 12h.1m7.9 0h.1m7.9 0h.1"/></svg></button>
     </div>
     <div id="settings" class="row tools" role="group" hidden>
-      <button id="compact" role="switch"></button>
+      <button id="compact" role="switch"><span></span></button>
+      <button id="daily-settings" type="button" aria-haspopup="dialog" aria-controls="daily-settings-dialog" hidden></button>
       <button id="preview" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H5v18h14V8l-5-5v5h5M9 13h6m-6 4h4"/></svg><span></span></button>
       <button id="import-history" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v5h5M3 9a9 9 0 1 1 1 8m8-10v5l3 2"/></svg><span></span></button>
       <button id="help" type="button" aria-controls="help-actions" aria-expanded="false" hidden>
@@ -87,6 +89,8 @@
       <button id="new-group"></button>
       <button id="ungroup"></button>
       <select id="assign"></select>
+      <button id="daily-tab-duplicate" type="button" hidden></button>
+      <button id="daily-tab-reopen" type="button" hidden></button>
     </div>
     <form id="creator" hidden autocomplete="off" novalidate>
       <label for="name" id="name-label"></label>
@@ -111,8 +115,112 @@
       <button id="visit" aria-label="Open"><svg viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
     </form>
     <div id="spaces"></div>
+    <section id="daily-setup" aria-labelledby="daily-setup-title" hidden>
+      <div>
+        <h2 id="daily-setup-title" data-daily-copy="setupTitle"></h2>
+        <p data-daily-copy="setupDetail"></p>
+      </div>
+      <div class="daily-setup-actions">
+        <button id="daily-setup-open" type="button" class="daily-primary" aria-haspopup="dialog" aria-controls="daily-settings-dialog" data-daily-copy="setupOpen"></button>
+        <button id="daily-setup-dismiss" type="button" data-daily-copy="setupLater"></button>
+      </div>
+    </section>
   </div>
 </main>
+<dialog id="daily-settings-dialog" aria-labelledby="daily-settings-title">
+  <header>
+    <h2 id="daily-settings-title" tabindex="-1" autofocus data-daily-copy="title"></h2>
+    <button id="daily-settings-close" type="button" data-daily-copy="close"></button>
+  </header>
+  <div id="daily-settings-body">
+    <p id="daily-scope" class="daily-note" hidden></p>
+    <section class="daily-section" aria-labelledby="daily-browsing-title">
+      <h3 id="daily-browsing-title" data-daily-copy="browsing"></h3>
+      <div class="daily-row">
+        <div>
+          <label for="daily-startup" data-daily-copy="startup"></label>
+          <p id="daily-startup-note"></p>
+        </div>
+        <select id="daily-startup" aria-describedby="daily-startup-note">
+          <option value="restore" data-daily-copy="restore"></option>
+          <option value="new-tab" data-daily-copy="newTab"></option>
+        </select>
+      </div>
+      <div class="daily-row">
+        <div>
+          <label for="daily-search" data-daily-copy="search"></label>
+          <p id="daily-search-note"></p>
+        </div>
+        <select id="daily-search" aria-describedby="daily-search-note">
+          <option value="off" data-daily-copy="off"></option>
+          <option value="duckduckgo">DuckDuckGo</option>
+          <option value="bing">Bing</option>
+        </select>
+      </div>
+    </section>
+    <section class="daily-section" aria-labelledby="daily-appearance-title">
+      <h3 id="daily-appearance-title" data-daily-copy="appearance"></h3>
+      <div class="daily-row">
+        <div>
+          <label for="daily-zoom" data-daily-copy="zoom"></label>
+          <p id="daily-zoom-note"></p>
+        </div>
+        <select id="daily-zoom" aria-describedby="daily-zoom-note">
+          <option value="80">80%</option><option value="90">90%</option><option value="100">100%</option>
+          <option value="110">110%</option><option value="125">125%</option><option value="150">150%</option>
+        </select>
+      </div>
+      <div class="daily-row">
+        <div>
+          <label for="daily-contrast" data-daily-copy="contrast"></label>
+          <p id="daily-contrast-note"></p>
+        </div>
+        <select id="daily-contrast" aria-describedby="daily-contrast-note">
+          <option value="false" data-daily-copy="off"></option>
+          <option value="true" data-daily-copy="on"></option>
+        </select>
+      </div>
+      <div class="daily-row">
+        <div>
+          <label for="daily-density" data-daily-copy="density"></label>
+          <p id="daily-density-note" hidden></p>
+        </div>
+        <select id="daily-density" aria-describedby="daily-density-note">
+          <option value="normal" data-daily-copy="normal"></option>
+          <option value="compact" data-daily-copy="compact"></option>
+        </select>
+      </div>
+    </section>
+    <section class="daily-section" aria-labelledby="daily-data-title">
+      <h3 id="daily-data-title" data-daily-copy="data"></h3>
+      <p class="daily-note" id="daily-data-notice" hidden></p>
+      <div class="daily-links">
+        <button id="daily-favorites" type="button" aria-haspopup="dialog" data-daily-copy="favorites"></button>
+        <button id="daily-history" type="button" aria-haspopup="dialog" data-daily-copy="history"></button>
+        <button id="daily-import" type="button" aria-haspopup="dialog" data-daily-copy="import"></button>
+        <button id="daily-import-history" type="button" aria-haspopup="dialog" data-daily-copy="importHistory"></button>
+      </div>
+    </section>
+    <div class="daily-row daily-system">
+      <div>
+        <h3 data-daily-copy="downloads"></h3>
+        <p id="daily-downloads-note" data-daily-copy="downloadsUnavailable"></p>
+      </div>
+      <button id="daily-downloads" type="button" disabled aria-describedby="daily-downloads-note" data-daily-copy="downloadsOpen"></button>
+    </div>
+    <div class="daily-row daily-system">
+      <div>
+        <h3 data-daily-copy="defaultTitle"></h3>
+        <p id="daily-default-note"></p>
+      </div>
+      <button id="daily-default" type="button" aria-describedby="daily-default-note" data-daily-copy="defaultOpen"></button>
+    </div>
+  </div>
+  <footer>
+    <p id="daily-settings-status" role="status" aria-atomic="true"></p>
+    <button id="daily-setup-finish" type="button" class="daily-primary" data-daily-copy="setupFinish" hidden></button>
+  </footer>
+</dialog>
 <dialog id="favorites-dialog" aria-labelledby="favorites-title" aria-describedby="favorite-status">
   <div id="favorites-heading">
     <div>
@@ -209,5 +317,7 @@
 <script>/*SHELL_LABELS*/</script>
 <script>/*SHELL_CODE*/</script>
 <script>/*DESKTOP_CODE*/</script>
+<script>/*DAILY_CODE*/</script>
+<script>raw("ready");</script>
 </body>
 </html>

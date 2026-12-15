@@ -21,6 +21,18 @@
     --accent: #ffb076; --copper: #ffc59e; --tint: #55321f;
   }
 }
+:root[data-daily-contrast] {
+  --ink: #190e08; --muted: #3e3027; --border: #786459; --strip: #ede5dc;
+  --paper: #fff; --field: #f5eee7; --page: #fffaf3; --hover: #190e081a;
+  --accent: #843409; --copper: #602604; --tint: #f5dbc6;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-daily-contrast] {
+    --ink: #fffaf4; --muted: #ead9ca; --border: #ad9684; --strip: #161210;
+    --paper: #211a16; --field: #382920; --page: #130f0d; --hover: #fffaf426;
+    --accent: #ffbf8e; --copper: #ffd1b0; --tint: #673415;
+  }
+}
 body { margin: 0; color: var(--ink); background: var(--page); user-select: none; overflow: hidden }
 [hidden] { display: none !important }
 button, select, input { font: inherit; color: inherit; min-width: 0; border: 0; background: transparent }
@@ -116,6 +128,7 @@ button span, #space-name, #target, #warning { white-space: nowrap; overflow: hid
 .tools svg { width: 16px }
 #move-left, #move-right { padding: 0 }
 #target { flex: 1; max-width: 240px; padding-left: 6px; color: var(--muted) }
+#tab-actions:has(#daily-tab-duplicate:not([hidden])) { overflow-x: auto; scrollbar-width: none }
 #assign, #window-actions select { cursor: pointer; height: 34px; padding: 0 7px; border-radius: 8px; max-width: 215px; background: var(--field) }
 #window-actions select { flex: 1 1 0; min-width: 0 }
 #window-actions #window-workspace { flex-grow: 1.26 }
@@ -205,6 +218,12 @@ input::placeholder { opacity: 1; color: var(--muted) }
   #windows:not([data-persistence="applied"]) #window-name { display: none }
   #window-question, #window-help { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
   #window-confirm > div { min-width: 0 }
+}
+@media (max-width: 360px) {
+  .toolbar { padding-inline: 5px }
+  #navigation { gap: 1px }
+  #navigation > button { min-width: 28px }
+  #location { margin-inline: 3px }
 }
 
 dialog {
