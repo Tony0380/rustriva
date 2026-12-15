@@ -10,6 +10,18 @@ class RuntimeImportTests(unittest.TestCase):
     def test_accepts_windows_and_managed_loader_imports(self):
         verify_import_listing(b"\r\n    KERNEL32.dll\r\n    mscoree.dll\r\n", "setup")
 
+    def test_il_only_x64_worker_can_have_no_native_imports(self):
+        worker = b"  clr Header:\r\n               1 flags\r\n                   IL Only\r\n"
+        verify_import_listing(worker, "InstallWorker.exe", managed_worker=True)
+        with self.assertRaisesRegex(ValueError, "No Windows import list"):
+            verify_import_listing(worker, "rustriva.exe")
+        with self.assertRaisesRegex(ValueError, "No managed IL-only header"):
+            verify_import_listing(worker.replace(b"IL Only", b"Native entry point"),
+                                  "InstallWorker.exe", managed_worker=True)
+        with self.assertRaisesRegex(ValueError, "dynamic Visual C"):
+            verify_import_listing(worker + b"    VCRUNTIME140.dll\n", "InstallWorker.exe",
+                                  managed_worker=True)
+
     def test_rejects_empty_or_nonmatching_output(self):
         with self.assertRaisesRegex(ValueError, "No Windows import list"):
             verify_import_listing(b"Could not inspect installer.dll\n", "setup")

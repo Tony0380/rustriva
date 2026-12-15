@@ -8,6 +8,8 @@ import subprocess
 
 
 DLL = re.compile(rb"^[ \t]+([a-z0-9_.-]+\.dll)[ \t]*\r?$", re.IGNORECASE | re.MULTILINE)
+CLR_HEADER = re.compile(rb"^[ \t]+clr Header:[ \t]*\r?$", re.IGNORECASE | re.MULTILINE)
+IL_ONLY = re.compile(rb"^[ \t]+IL Only[ \t]*\r?$", re.MULTILINE)
 REDISTRIBUTABLE = re.compile(
     rb"(?:vcruntime|msvcp|msvcr|concrt|vcomp|vccorlib)[0-9][a-z0-9_]*\.dll"
     rb"|api-ms-win-crt-[a-z0-9-]+\.dll|ucrtbase[d]?\.dll"
@@ -30,9 +32,11 @@ def previous_runtime_fixture(test_id, version, revision, hashes):
     )
 
 
-def verify_import_listing(listing, name):
+def verify_import_listing(listing, name, *, managed_worker=False):
     imports = {dll.lower() for dll in DLL.findall(listing)}
-    if not imports:
+    if managed_worker and not (CLR_HEADER.search(listing) and IL_ONLY.search(listing)):
+        raise ValueError(f"No managed IL-only header was read for {name}.")
+    if not imports and not managed_worker:
         raise ValueError(f"No Windows import list was read for {name}.")
     dynamic = sorted(dll.decode("ascii") for dll in imports if REDISTRIBUTABLE.fullmatch(dll))
     if dynamic:
@@ -57,6 +61,8 @@ def dumpbin():
 def verify_static_crt(*files):
     tool = dumpbin()
     for binary in files:
-        listing = subprocess.check_output([tool, "/NOLOGO", "/DEPENDENTS", binary], timeout=30)
-        verify_import_listing(listing, binary.name)
+        worker = binary.name == "InstallWorker.exe"
+        flags = ["/DEPENDENTS", "/CLRHEADER"] if worker else ["/DEPENDENTS"]
+        listing = subprocess.check_output([tool, "/NOLOGO", *flags, binary], timeout=30)
+        verify_import_listing(listing, binary.name, managed_worker=worker)
     print("PASS: verified Windows runtime imports for " + ", ".join(file.name for file in files))
