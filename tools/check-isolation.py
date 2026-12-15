@@ -3,7 +3,7 @@
 import argparse
 import asyncio
 from collections import Counter
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
@@ -222,6 +222,54 @@ class Client(smoke.Client):
         return reply
 
 
+def stream_state(task):
+    if not task.done():
+        return "pending"
+    return "error" if task.cancelled() or task.exception() else "closed"
+
+
+def shutdown_state(process, stdin, stderr, instance, phase):
+    code = process.returncode
+    process_state = "running" if code is None else "zero" if code == 0 else "nonzero"
+    return (f"Browser shutdown failed. instance={instance} phase={phase} process={process_state} "
+            f"stdin={stream_state(stdin)} stdout_eof={int(process.stdout.at_eof())} "
+            f"stderr={stream_state(stderr)}")
+
+
+async def close_browser(process, stderr, instance):
+    process.stdin.close()
+    stdin = asyncio.create_task(process.stdin.wait_closed())
+    try:
+        try:
+            status = await asyncio.wait_for(process.wait(), 10)
+        except (OSError, asyncio.TimeoutError):
+            # asyncio can observe the process exit before its pipe transports
+            # finish. Capture both states before any forced cleanup.
+            observed = shutdown_state(process, stdin, stderr, instance, "wait")
+            smoke.kill(process)
+            cleanup = "wait-completed"
+            try:
+                await asyncio.wait_for(process.wait(), 5)
+            except asyncio.TimeoutError:
+                cleanup = "wait-timeout"
+            except OSError:
+                cleanup = "wait-error"
+            raise IsolationError(f"{observed} cleanup={cleanup}") from None
+
+        try:
+            diagnostics = await asyncio.wait_for(asyncio.shield(stderr), 5)
+        except (asyncio.TimeoutError, OSError):
+            raise IsolationError(shutdown_state(process, stdin, stderr, instance, "stderr")) from None
+        require(A.encode() not in diagnostics and B.encode() not in diagnostics,
+                "Storage marker in browser diagnostics")
+        require(status == 0, shutdown_state(process, stdin, stderr, instance, "exit"))
+    finally:
+        for task in (stdin, stderr):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(stdin, stderr, return_exceptions=True)
+
+
 class Sandbox:
     def __init__(self, root):
         # All processes share the same roots. Giving each one its own
@@ -256,7 +304,8 @@ class Sandbox:
         return dirs
 
     @asynccontextmanager
-    async def browser(self, executable, *origins, active=0, visible=False):
+    async def browser(self, executable, *origins, active=0, visible=False, instance="agent"):
+        require(instance in ("agent", "permitted", "first", "second", "fresh"), "Unknown fixture instance")
         before = self.check(active)
         allowed = [arg for origin in origins for arg in ("--allow-origin", origin)]
         visibility = [] if visible else ["--hidden"]
@@ -274,18 +323,16 @@ class Sandbox:
             yield client
             self.check(active + 1)
         finally:
-            process.stdin.close()
+            # Keep the bounded reaper and both stream tasks alive if the
+            # scenario deadline cancels this context during shutdown.
+            cleanup = asyncio.create_task(close_browser(process, errors, instance))
             try:
-                status = await asyncio.wait_for(process.wait(), 10)
-            except asyncio.TimeoutError:
-                if process.returncode is None:
-                    process.kill()
-                await asyncio.wait_for(process.wait(), 5)
-                raise IsolationError("Browser did not exit on stdin EOF") from None
-            stderr = await asyncio.wait_for(errors, 5)
-            require(A.encode() not in stderr and B.encode() not in stderr,
-                    "Storage marker in browser diagnostics")
-            require(status == 0, "Browser returned a nonzero exit status")
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                smoke.kill(process)
+                with suppress(IsolationError, OSError, asyncio.TimeoutError):
+                    await cleanup
+                raise
         require(self.check(active) == before, "Wrong profile removed on close")
 
 
@@ -334,7 +381,7 @@ async def probe_network(client, site, *, permitted):
 async def control(executable, sandbox, site):
     # Repeat the same actions with explicit consent for both ports. A dead
     # listener, missing cookie or broken page script must not yield a pass.
-    async with sandbox.browser(executable, site.origin, site.target) as client:
+    async with sandbox.browser(executable, site.origin, site.target, instance="permitted") as client:
         await clean_start(client)
         await visit(client, site.origin, "/seed-b")
         await visit(client, site.origin, "/read-b")
@@ -358,7 +405,7 @@ async def deny_desktop(client):
 
 async def exercise(executable, sandbox, site):
     origin = site.origin
-    async with sandbox.browser(executable, origin) as first:
+    async with sandbox.browser(executable, origin, instance="first") as first:
         await clean_start(first)
         await first.call("create_workspace", name=WORKSPACE)
         workspace, created = await first.inventory("workspaces")
@@ -366,7 +413,7 @@ async def exercise(executable, sandbox, site):
                 "Missing test workspace")
         tab, _ = await first.inventory("tabs")
         await visit(first, origin, "/seed-a")
-        async with sandbox.browser(executable, origin, active=1) as second:
+        async with sandbox.browser(executable, origin, active=1, instance="second") as second:
             spaces, tabs = await clean_start(second)
             require(workspace not in spaces and tab not in tabs, "Foreign ID is locally valid")
             await second.denied("select_workspace", id=workspace)
@@ -391,7 +438,7 @@ async def exercise(executable, sandbox, site):
                 and (await first.inventory("tabs"))[0] == tab, "Surviving session changed")
         await visit(first, origin, "/survivor")
 
-    async with sandbox.browser(executable, origin) as fresh:
+    async with sandbox.browser(executable, origin, instance="fresh") as fresh:
         await clean_start(fresh)
         await visit(fresh, origin, "/fresh")
 
