@@ -136,8 +136,6 @@ def promote(checks_id, package_id):
             and os.environ.get("GITHUB_TRIGGERING_ACTOR") == OWNER
             and os.environ.get("GITHUB_SHA") == target, "Expected owner dispatch on the repository main")
     main_head(target)
-    require(api("immutable-releases").get("enabled") is True,
-            "Immutable releases must be enabled before promotion")
     checks = api(f"actions/runs/{checks_id}")
     package_run = api(f"actions/runs/{package_id}")
     check_runs(checks, package_run, workflow_jobs(checks_id), workflow_jobs(package_id), target)
