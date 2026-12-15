@@ -26,6 +26,7 @@
     let closing = false;
     let nextRoute;
     let textSaving = false;
+    let renderedLanguage;
 
     const available = () => Boolean(state?.daily?.regular && !temporary() && !needsRepair());
     const offersSetup = daily => Boolean(daily?.regular && !daily.completed && daily.onboardingAvailable !== false);
@@ -96,11 +97,12 @@
     window.renderDailyShell = (snapshot, previous) => {
         const daily = snapshot.daily;
         document.documentElement.toggleAttribute("data-daily-contrast", daily?.contrast === true);
-        if (snapshot.language !== previous?.language) {
+        if (snapshot.language !== renderedLanguage) {
             for (const node of document.querySelectorAll("[data-daily-copy]")) {
                 node.textContent = labels.daily[node.dataset.dailyCopy];
             }
             settingsButton.textContent = labels.daily.title;
+            renderedLanguage = snapshot.language;
         }
         settingsButton.hidden = !daily?.regular;
         settingsButton.disabled = !available();
@@ -259,4 +261,7 @@
             }
         } else if (event.repeat && ["Enter", " "].includes(event.key)) event.preventDefault();
     });
+
+    // The host may have projected its first snapshot before this script ran.
+    if (state) window.renderDailyShell(state);
 })();
