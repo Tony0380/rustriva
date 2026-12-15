@@ -47,7 +47,7 @@ impl Browser {
             }
             Command::DefaultApps if host.daily_open => {
                 let available = host.window.is_visible()
-                    && host.window.is_focused()
+                    && host.is_foreground_window()
                     && host
                         .daily
                         .as_ref()
