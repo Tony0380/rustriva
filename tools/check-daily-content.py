@@ -1,8 +1,6 @@
 """Verify native content zoom and explicit loopback search in both locales."""
 
 import argparse
-import base64
-import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import os
@@ -19,13 +17,8 @@ from urllib.request import build_opener, ProxyHandler
 spec = importlib.util.spec_from_file_location('isolation', Path(__file__).with_name('check-isolation.py'))
 isolation = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(isolation)
-SCRIPT = (b"function report() { document.title = 'Daily content ' + "
-          b"document.documentElement.clientWidth; } "
-          b"addEventListener('resize', report); report();")
-PAGE = (b'<!doctype html><meta charset="utf-8"><title>Daily content</title>'
-        b'<link rel="icon" href="data:,"><p>Daily content fixture</p>'
-        b'<script>' + SCRIPT + b'</script>')
-SCRIPT_HASH = base64.b64encode(hashlib.sha256(SCRIPT).digest()).decode('ascii')
+PAGE = (b'<!doctype html><meta charset="utf-8"><title>Daily content fixture</title>'
+        b'<link rel="icon" href="data:,"><p>Daily content fixture</p>')
 SEARCHES = tuple(
     f"/search/{provider}?{urlencode({'q': query})}"
     for provider, query in (
@@ -34,8 +27,9 @@ SEARCHES = tuple(
     )
 )
 RECEIPT = re.compile(rb"PASS: daily content (en|it) width=(\d{3,4})/(\d{3,4})/(\d{3,4}) search=explicit")
-STAGE = re.compile(rb"Rustriva: Daily content check failed\. stage=(ready|baseline|zoom|restore|"
-                   rb"contrast|density|search-off|search-on|search-receipt)")
+STAGE = re.compile(rb"Rustriva: Daily content check failed\. stage=(ready|baseline|"
+                   rb"(?:zoom|restore)-(?:apply|close|read|ratio)|contrast|density|search-off|search-on|search-receipt)"
+                   rb" last_width=(0|[0-9]{3,4})")
 
 
 class Listener(ThreadingHTTPServer):
@@ -75,7 +69,7 @@ class Handler(BaseHTTPRequestHandler):
     def reply(self, status, body):
         self.send_response(status)
         self.send_header('Content-Type', 'text/html; charset=utf-8')
-        self.send_header('Content-Security-Policy', f"default-src 'none'; script-src 'sha256-{SCRIPT_HASH}'; img-src data:")
+        self.send_header('Content-Security-Policy', "default-src 'none'; img-src data:")
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
         self.end_headers()

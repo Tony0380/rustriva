@@ -6,6 +6,8 @@ pub(in crate::host) fn daily_content(port: u16) -> Result {
     let mut test = Scenario::DailyContent(Probe {
         port,
         key: None,
+        pending: None,
+        last_width: None,
         measurements: Vec::new(),
         done: false,
     });
@@ -56,6 +58,8 @@ pub(in crate::host::windows) fn search_target(port: u16, address: String) -> Res
 pub(in crate::host::windows) struct Probe {
     pub(super) port: u16,
     key: Option<u64>,
+    pending: Option<(u32, u64)>,
+    last_width: Option<u16>,
     measurements: Vec<(&'static str, [u16; 3])>,
     done: bool,
 }
@@ -69,6 +73,7 @@ impl Probe {
         &mut self,
         browser: &mut Browser,
         key: u64,
+        event: &Message,
         text: &str,
     ) -> Result<Option<bool>> {
         if text == "ready" && self.key.is_none() {
@@ -87,12 +92,56 @@ impl Probe {
         if self.key != Some(key) {
             return Ok(None);
         }
+        if matches!(event, Message::FixtureViewport(_)) || text == "daily-content-sample" {
+            let host = browser.host_mut(key)?;
+            let tab = host.session.tab().id;
+            if !host.disposable || host.dialog() || host.visible != Some(tab) {
+                return Err("The viewport sample requires the active fixture view.".into());
+            }
+            let view = host.views.get(&tab).ok_or(FAILED)?;
+            let address = view.url().map_err(|_| FAILED)?;
+            if host.session.tab().address.as_deref() != Some(&address)
+                || !host.access.allows(&address)
+            {
+                return Err("The viewport sample lost its active projection.".into());
+            }
+            let projection = (tab, host.intent);
+            if let Message::FixtureViewport(width) = event {
+                if self.pending.take() != Some(projection) {
+                    return Err("The viewport sample lost its active projection.".into());
+                }
+                self.last_width = *width;
+                host.toolbar
+                    .evaluate_script(&format!("window.dailyContentSample({})", json!(width)))
+                    .map_err(|_| FAILED)?;
+            } else {
+                if self.pending.replace(projection).is_some() {
+                    return Err(FAILED.into());
+                }
+                let route = host.proxy.clone();
+                view.evaluate_script_with_callback(
+                    "document.documentElement.clientWidth",
+                    move |raw| {
+                        let width = raw.parse::<u16>().ok().filter(|n| (120..=8192).contains(n));
+                        let _ = route.send_event(Message::FixtureViewport(width));
+                    },
+                )
+                .map_err(|_| FAILED)?;
+            }
+            return Ok(Some(false));
+        }
         if let Some(stage) = text.strip_prefix("daily-content-error:") {
             let stage = match stage {
                 "ready" => "ready",
                 "baseline" => "baseline",
-                "zoom" => "zoom",
-                "restore" => "restore",
+                "zoom-apply" => "zoom-apply",
+                "zoom-close" => "zoom-close",
+                "zoom-read" => "zoom-read",
+                "zoom-ratio" => "zoom-ratio",
+                "restore-apply" => "restore-apply",
+                "restore-close" => "restore-close",
+                "restore-read" => "restore-read",
+                "restore-ratio" => "restore-ratio",
                 "contrast" => "contrast",
                 "density" => "density",
                 "search-off" => "search-off",
@@ -100,7 +149,10 @@ impl Probe {
                 "search-receipt" => "search-receipt",
                 _ => return Err(FAILED.into()),
             };
-            return Err(format!("Daily content check failed. stage={stage}"));
+            return Err(format!(
+                "Daily content check failed. stage={stage} last_width={}",
+                self.last_width.unwrap_or(0)
+            ));
         }
         if let Some(raw) = text.strip_prefix("daily-content-width:") {
             let (locale, raw) = raw.split_once(':').ok_or(FAILED)?;
@@ -111,7 +163,8 @@ impl Probe {
             };
             let [base, zoom, restored] = parse_widths(raw).ok_or(FAILED)?;
             let host = browser.host_mut(key)?;
-            if host.session.language != locale
+            if self.last_width != Some(restored)
+                || host.session.language != locale
                 || host.dialog()
                 || !host.visible.is_some_and(|id| host.views.contains_key(&id))
             {

@@ -59,6 +59,7 @@ enum Message {
     FixtureContentFocus(bool),
     #[cfg(target_os = "macos")]
     FixtureToolbarFocus(bool),
+    FixtureViewport(Option<u16>),
     Visited(u32, Arc<Activation>, String),
     ReaderResult {
         id: u32,
@@ -1137,6 +1138,7 @@ impl Host {
             }
             #[cfg(target_os = "macos")]
             Message::FixtureContentFocus(_) | Message::FixtureToolbarFocus(_) => {}
+            Message::FixtureViewport(_) => {}
             #[cfg(windows)]
             Message::LinkActivation(_) => {}
             Message::ReaderResult { .. }

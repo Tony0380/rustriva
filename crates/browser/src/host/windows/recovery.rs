@@ -336,7 +336,7 @@ impl Scenario {
         match self {
             Self::Regular { .. } => {}
             Self::DailyModes { probe, .. } => return probe.step(b, target, key, text),
-            Self::DailyContent(probe) => return probe.step(b, key, text),
+            Self::DailyContent(probe) => return probe.step(b, key, event, text),
             Self::LiveWorkspaces(probe) => return probe.step(b, target, key, text),
             Self::Startup(probe) => return probe.intercept(b, key, text),
             Self::Surfaces {
