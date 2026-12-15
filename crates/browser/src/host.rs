@@ -589,6 +589,21 @@ fn desktop(options: Options, dir: &std::path::Path, policy: Policy) -> Result<()
 }
 
 impl Host {
+    fn is_foreground_window(&self) -> bool {
+        #[cfg(windows)]
+        {
+            use tao::platform::windows::WindowExtWindows;
+
+            // WebView2 can hold keyboard focus while Tao's thread-local active
+            // window differs from the top-level window the user is using.
+            rustriva_webview2_filter::is_foreground_window(self.window.hwnd())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.window.is_focused()
+        }
+    }
+
     fn accepts_shortcut(&self, id: u32, token: &Arc<Activation>, stamp: u64) -> bool {
         self.visible == Some(id)
             && self.views.contains_key(&id)
