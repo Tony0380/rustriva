@@ -82,6 +82,30 @@ def digest(path, host=None):
     return checksum.hexdigest()
 
 
+def check_windows_icon(path):
+    """Require the executable's own large and small icons without launching it."""
+    import ctypes
+    from ctypes import wintypes
+
+    extract = ctypes.WinDLL("shell32").ExtractIconExW
+    icon_pointer = ctypes.POINTER(wintypes.HICON)
+    extract.argtypes = [wintypes.LPCWSTR, ctypes.c_int, icon_pointer, icon_pointer, wintypes.UINT]
+    extract.restype = wintypes.UINT
+    destroy = ctypes.WinDLL("user32").DestroyIcon
+    destroy.argtypes = [wintypes.HICON]
+    destroy.restype = wintypes.BOOL
+    filename = str(path)
+    require(extract(filename, -1, None, None, 0) == 1, "Expected embedded application icon")
+    large, small = wintypes.HICON(), wintypes.HICON()
+    try:
+        extracted = extract(filename, 0, ctypes.byref(large), ctypes.byref(small), 1)
+        require(extracted == 1 and large and small, "Could not load both application icon sizes")
+    finally:
+        for icon in (large, small):
+            if icon:
+                destroy(icon)
+
+
 def run(args, cwd):
     return subprocess.run(args, cwd=cwd, stdin=subprocess.DEVNULL,
                           capture_output=True, timeout=15, check=False)
@@ -173,6 +197,10 @@ def main(args):
                 "Expected standard local build outputs")
     with stage("browser-digest"):
         report["browser_debug_sha256"] = digest(binary, host)
+    if host == WINDOWS:
+        with stage("browser-icon"):
+            check_windows_icon(binary)
+            report["browser_embedded_icon"] = True
     with stage("inspector-digest"):
         report["inspector_release_sha256"] = digest(inspector, host)
     report["inspector"] = check_inspector(inspector, report["inspector_release_sha256"])

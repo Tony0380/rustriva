@@ -32,6 +32,10 @@ base64 = "0.22"
 [target.'cfg(windows)'.dependencies]
 rustriva-webview2-filter = { path = "../webview2-filter" }
 
+[target.'cfg(windows)'.build-dependencies]
+find-msvc-tools = "0.1"
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 rustriva-webkit-filter = { path = "../webkit-filter" }
 
