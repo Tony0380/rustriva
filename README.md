@@ -13,7 +13,7 @@
   <a href="docs/migration.md">Migration</a>
 </p>
 
-**Developer preview 0.7.0.** Rustriva brings Edge-style tabs and workspaces to a Rust browser shell with built-in MCP support. The current build renders pages with WebView2 on Windows and WKWebView on macOS. Use test data while the browser is in development.
+**Developer preview 0.8.0.** Rustriva brings Edge-style tabs and workspaces to a Rust browser shell with built-in MCP support. The current build renders pages with WebView2 on Windows and WKWebView on macOS. Use test data while the browser is in development.
 
 ## Features
 
@@ -27,6 +27,8 @@
 - [Import Edge favorites and saved Rustriva sessions](docs/migration.md) into a separate local collection. Browse individual items, open a page in isolation or undo a batch.
 
 ## Quick start
+
+When a packaged Developer Preview is available, follow the [installation guide](docs/preview.md). For a source build, use the commands below.
 
 Install [Rust stable](https://rustup.rs/). On Windows, install the MSVC C++ build tools, Windows SDK and WebView2 Runtime. On Apple silicon, use macOS 14 or later with the Xcode Command Line Tools.
 

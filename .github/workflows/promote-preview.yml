@@ -1,0 +1,41 @@
+name: Promote Developer Preview
+
+on:
+  workflow_dispatch:
+    inputs:
+      checks_run:
+        description: Successful main Rust checks run ID
+        type: string
+        required: true
+      package_run:
+        description: Successful two-platform developer previews run ID
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: preview-promotion
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.repository == 'Tony0380/rustriva' && github.ref == 'refs/heads/main'
+      && github.actor == 'Tony0380' && github.triggering_actor == 'Tony0380'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the two packages and publish the exact commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECKS_RUN: ${{ inputs.checks_run }}
+          PACKAGE_RUN: ${{ inputs.package_run }}
+        run: python3 -I -B -S -W error tools/publish-preview.py promote "$CHECKS_RUN" "$PACKAGE_RUN"

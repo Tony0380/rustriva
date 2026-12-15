@@ -9,6 +9,9 @@ import sys
 import tempfile
 import zipfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from preview_metadata import build_metadata, digest, json_bytes, notices
+
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "target"
@@ -27,13 +30,13 @@ def main():
         sys.exit("A preview or measurement file already exists.")
     check("cargo", "build", "--release", "--locked", "-p", "rustriva", "-p", "rustriva-inspect",
           timeout=900)
-    revision = check("git", "rev-parse", "HEAD").decode("ascii").strip()
+    files = {name: OUT / "release" / name for name in ("rustriva.exe", "rustriva-inspect.exe")}
+    metadata = build_metadata("windows-x64", files)
     with tempfile.TemporaryDirectory(dir=OUT) as directory:
         work = Path(directory)
         archive = work / PACKAGE.name
         with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED) as package:
-            for name in ("rustriva.exe", "rustriva-inspect.exe"):
-                binary = OUT / "release" / name
+            for name, binary in files.items():
                 with binary.open("rb") as stream:
                     stream.seek(60)
                     stream.seek(int.from_bytes(stream.read(4), "little"))
@@ -41,17 +44,18 @@ def main():
                         sys.exit("Expected Windows x64 executable.")
                 package.write(binary, name)
             package.write(ROOT / "LICENSE", "LICENSE")
-            package.writestr("REVISION", revision + "\n")
+            package.write(ROOT / "docs" / "preview.md", "GETTING-STARTED.md")
+            package.writestr("REVISION", metadata["revision"] + "\n")
+            package.writestr("BUILD.json", json_bytes(metadata))
+            package.writestr("THIRD-PARTY-NOTICES.txt", notices("windows-x64"))
         with zipfile.ZipFile(archive) as package:
             package.extractall(work)
         browser = work / "rustriva.exe"
         # Preserve the identity of this candidate before any launch. A failed
         # smoke test must remain distinguishable from a failed baseline.
         with (PACKAGE.parent / "windows-x64-release.json").open("x", encoding="ascii") as stream:
-            json.dump({"role": "release", "platform": "windows-x64",
-                       "revision": revision,
-                       "binary_sha256": hashlib.sha256(browser.read_bytes()).hexdigest(),
-                       "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest()}, stream)
+            json.dump({**metadata, "role": "release", "binary_sha256": digest(browser),
+                       "archive_sha256": digest(archive)}, stream)
         if b"PASS:" not in check(browser, "--check-shell", timeout=65):
             sys.exit("Missing toolbar evidence.")
         if check(work / "rustriva-inspect.exe", "favorites", "fixtures/favorites.html").strip() != (
@@ -59,7 +63,7 @@ def main():
             sys.exit("Inspector failed to read the synthetic export.")
         for script in ("tools/smoke-browser.py", "tools/check-isolation.py",
                        "tools/check-profiles.py", "tools/check-open.py", "tools/check-desktop.py",
-                       "tools/check-desktop-surfaces.py"):
+                       "tools/check-desktop-surfaces.py", "tools/check-package-launch.py"):
             print(check(sys.executable, "-I", "-B", "-S", script, browser,
                         timeout=320).decode("utf-8").strip())
         check(sys.executable, "-I", "-B", "-S", "-W", "error", "bench/import_workload.py",

@@ -9,6 +9,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from preview_metadata import build_metadata, digest, json_bytes, notices
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,6 +50,8 @@ def bundle(work):
     resources.mkdir()
     shutil.copy2(Path(metadata["target_directory"]) / "release/rustriva", binaries / "Rustriva")
     shutil.copyfile(ROOT / "LICENSE", resources / "LICENSE")
+    shutil.copyfile(ROOT / "docs" / "preview.md", resources / "GETTING-STARTED.md")
+    (resources / "THIRD-PARTY-NOTICES.txt").write_bytes(notices("macos-arm64"))
     make_icon(work, resources)
     info = {
         "CFBundleName": "Rustriva",
@@ -81,7 +87,11 @@ def main():
     with tempfile.TemporaryDirectory(dir=PACKAGE.parent) as temp:
         work = Path(temp)
         archive = work / PACKAGE.name
-        run("ditto", "-c", "-k", "--norsrc", "--keepParent", bundle(work), archive)
+        signed = bundle(work)
+        metadata = build_metadata("macos-arm64", {"Rustriva": signed / "Contents" / "MacOS" / "Rustriva"})
+        run("ditto", "-c", "-k", "--norsrc", "--keepParent", signed, archive)
+        with zipfile.ZipFile(archive, "a") as package:
+            package.writestr("BUILD.json", json_bytes(metadata))
         run("ditto", "-x", "-k", archive, work / "unpacked")
         app = work / "unpacked/Rustriva.app"
         binary = app / "Contents/MacOS/Rustriva"
@@ -91,10 +101,8 @@ def main():
         # Preserve the identity of this candidate before any launch. A failed
         # smoke test must remain distinguishable from a failed baseline.
         with (PACKAGE.parent / "macos-arm64-release.json").open("x", encoding="ascii") as stream:
-            json.dump({"role": "release", "platform": "macos-arm64",
-                       "revision": run("git", "rev-parse", "HEAD", capture=True),
-                       "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
-                       "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest()}, stream)
+            json.dump({**metadata, "role": "release", "binary_sha256": digest(binary),
+                       "archive_sha256": digest(archive)}, stream)
         run(binary, "--check-shell", timeout=65)
         run(sys.executable, "-I", "-B", "-S", "tools/smoke-browser.py", binary, timeout=320)
         for script in ("tools/check-isolation.py", "tools/check-profiles.py", "tools/check-open.py",
