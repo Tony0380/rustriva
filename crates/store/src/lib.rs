@@ -11,6 +11,8 @@ use std::{
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
+pub mod daily_preferences;
+pub use daily_preferences::DailyPreferences;
 mod desktop;
 pub use desktop::{
     Book, Desktop, DesktopStore, Group, Layout, MAX_TABS, MAX_WINDOWS, MAX_WORKSPACES, SavedTab,
