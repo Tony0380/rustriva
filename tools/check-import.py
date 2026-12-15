@@ -20,7 +20,10 @@ CONTROL = b"GET /control HTTP/1.0\r\n\r\n"
 REPLY = b"HTTP/1.0 204 No Content\r\nConnection: close\r\n\r\n"
 DIAGNOSTIC = re.compile(
     rb"Rustriva: Import routes failed\. stage=([a-z-]+) "
-    rb"cause=(closed|toolbar|isolation|checkpoint|timeout|desktop|sqlite|unexpected-command|intent)"
+    rb"cause=(closed|toolbar|isolation|checkpoint|timeout|desktop|sqlite|unexpected-command|intent"
+    rb"|await-(initial|checkpoint|settings|import-view|close|close-focus|language)"
+    rb"|control|label|dialog-state|focus|accessibility|content|preview-counts|duplicate-consent"
+    rb"|busy-controls|history|desktop-state)"
 )
 
 

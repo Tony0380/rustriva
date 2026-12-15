@@ -164,8 +164,16 @@ impl Probe {
         }
         let step = &STEPS[self.step];
         if let Some(marker) = raw.strip_prefix("import-routes:") {
-            if marker == "failed" {
-                return Err(self.error("toolbar"));
+            if let Some(cause) = marker.strip_prefix("failed:") {
+                let cause = match cause {
+                    "await-initial" | "await-checkpoint" | "await-settings"
+                    | "await-import-view" | "await-close" | "await-close-focus"
+                    | "await-language" | "control" | "label" | "dialog-state" | "focus"
+                    | "accessibility" | "content" | "preview-counts" | "duplicate-consent"
+                    | "busy-controls" | "history" | "desktop-state" => cause,
+                    _ => "toolbar",
+                };
+                return Err(self.error(cause));
             }
             if marker != step.name || self.command != step.commands.len() {
                 return Err(self.error("checkpoint"));
@@ -197,7 +205,7 @@ impl Probe {
             }
             host.toolbar
                 .evaluate_script(&format!(
-                    "window.importCheckAck = {}",
+                    "window.acknowledgeImportCheck({})",
                     serde_json::json!(marker)
                 ))
                 .map_err(|_| self.error("toolbar"))?;
