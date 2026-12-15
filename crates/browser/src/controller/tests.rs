@@ -2,6 +2,7 @@ use super::*;
 use std::{env, process};
 use tempfile::tempdir;
 
+mod daily;
 mod transfers;
 
 pub(super) enum Fault {
@@ -200,7 +201,8 @@ fn failed_readback_after_rejection_freezes_rollback_and_keeps_the_same_intent() 
     assert!(
         c.write(Write {
             intent: 88,
-            candidate: candidate.clone()
+            candidate: candidate.clone(),
+            closed: None,
         })
         .is_err()
     );
@@ -279,7 +281,8 @@ fn a_b_a_cannot_revive_a_stale_revision_or_read_from_another_window() {
     assert!(
         c.write(Write {
             intent: 77,
-            candidate: stale
+            candidate: stale,
+            closed: None,
         })
         .is_err()
     );
@@ -303,6 +306,7 @@ fn process_loss_and_exact_retry_after_later_edit() {
         let result = c.write(Write {
             intent: 55,
             candidate,
+            closed: None,
         });
         if cut == "projection" {
             result.unwrap();
@@ -333,6 +337,7 @@ fn process_loss_and_exact_retry_after_later_edit() {
         let retry = || Write {
             intent: 55,
             candidate: candidate.clone(),
+            closed: None,
         };
         assert_eq!(c.write(retry()).unwrap().revision, 5);
         assert_eq!(c.revision(), 5);

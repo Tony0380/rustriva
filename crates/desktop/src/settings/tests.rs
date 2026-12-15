@@ -77,6 +77,8 @@ fn v11_missing_label_and_late_receipt_after_policy_override() {
 
 #[test]
 fn only_registered_typed_values_can_commit_and_only_current_readback_can_confirm() {
+    use StartupMode::{NewTab, RestorePlaceholders};
+
     let mut a = Preferences::new(id(1), BTreeMap::new()).unwrap();
     let mut b = Preferences::new(id(2), BTreeMap::new()).unwrap();
     for key in ["unknown", "site.grants", "security.policy"] {
@@ -84,24 +86,24 @@ fn only_registered_typed_values_can_commit_and_only_current_readback_can_confirm
         assert_eq!(a.policy(key, 1, Some(Locale(None))), Err(Problem::Invalid));
     }
     assert_eq!(
-        a.policy("ui.locale", 1, Some(RestorePlaceholders(true))),
+        a.policy("ui.locale", 1, Some(Startup(RestorePlaceholders))),
         Err(Problem::Invalid)
     );
     assert!(matches!(
         a.prepare(id(3), WebLanguages(vec![])),
         Err(Problem::Invalid)
     ));
-    let change = a.prepare(id(4), RestorePlaceholders(true)).unwrap();
+    let change = a.prepare(id(4), Startup(NewTab)).unwrap();
     assert_eq!(
         b.commit(change, |_| panic!("foreign profile")),
         Err(Problem::Stale)
     );
-    let change = a.prepare(id(5), RestorePlaceholders(true)).unwrap();
+    let change = a.prepare(id(5), Startup(NewTab)).unwrap();
     assert_eq!(a.commit(change, |_| false), Err(Problem::SaveFailed));
     assert_eq!(a.read("startup.restore").unwrap().source, Source::Default);
 
-    let delayed = a.prepare(id(6), RestorePlaceholders(false)).unwrap();
-    let ticket = save(&mut a, 7, RestorePlaceholders(true));
+    let delayed = a.prepare(id(6), Startup(RestorePlaceholders)).unwrap();
+    let ticket = save(&mut a, 7, Startup(NewTab));
     assert_eq!(ticket.executor(), Executor::NextStartup);
     assert_eq!(
         a.commit(delayed, |_| panic!("stale revision")),
@@ -112,12 +114,12 @@ fn only_registered_typed_values_can_commit_and_only_current_readback_can_confirm
         a.read("startup.restore").unwrap().status,
         Status::RestartRequired
     );
-    let newer = save(&mut a, 8, RestorePlaceholders(false));
+    let newer = save(&mut a, 8, Startup(RestorePlaceholders));
     assert_eq!(
         a.acknowledge(&ticket, Readback::Failed),
         Err(Problem::Stale)
     );
-    a.acknowledge(&newer, Readback::Applied(RestorePlaceholders(true)))
+    a.acknowledge(&newer, Readback::Applied(Startup(NewTab)))
         .unwrap();
     assert_eq!(
         a.read("startup.restore").unwrap().status,
@@ -133,6 +135,43 @@ fn only_registered_typed_values_can_commit_and_only_current_readback_can_confirm
         a.acknowledge(&unsupported, Readback::Failed),
         Err(Problem::Stale)
     );
+}
+
+#[test]
+fn daily_preferences_default_to_restore_off_and_actual_size() {
+    let mut prefs = Preferences::new(id(1), BTreeMap::new()).unwrap();
+    let defaults = [
+        Startup(StartupMode::RestorePlaceholders),
+        Search(SearchProvider::Off),
+        Value::ContentZoom(super::ContentZoom::default()),
+    ];
+    for default in defaults {
+        let reading = prefs.read(default.key()).unwrap();
+        assert_eq!(reading.effective.value(), &default);
+        assert_eq!(reading.source, Source::Default);
+    }
+    for outside in [0, 79, 151, u16::MAX] {
+        assert_eq!(super::ContentZoom::new(outside), Err(Problem::Invalid));
+    }
+    for (percent, factor) in [(80, 0.8), (100, 1.0), (150, 1.5)] {
+        let zoom = super::ContentZoom::new(percent).unwrap();
+        assert_eq!(zoom.percent(), percent);
+        assert!((zoom.factor() - factor).abs() < f64::EPSILON);
+    }
+
+    let search = Search(SearchProvider::DuckDuckGo);
+    let change = prefs.prepare(id(1), search.clone()).unwrap();
+    assert_eq!(prefs.commit(change, |_| false), Err(Problem::SaveFailed));
+    assert_eq!(
+        prefs.read(search.key()).unwrap().effective.value(),
+        &Search(SearchProvider::Off)
+    );
+    let ticket = save(&mut prefs, 2, search.clone());
+    assert_eq!(prefs.read(search.key()).unwrap().confirmed(), None);
+    prefs
+        .acknowledge(&ticket, Readback::Applied(search.clone()))
+        .unwrap();
+    assert_eq!(prefs.read(search.key()).unwrap().confirmed(), Some(&search));
 }
 
 #[test]

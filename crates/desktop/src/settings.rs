@@ -15,13 +15,57 @@ pub enum Language {
     Italian,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StartupMode {
+    #[default]
+    RestorePlaceholders,
+    NewTab,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SearchProvider {
+    #[default]
+    Off,
+    DuckDuckGo,
+    Bing,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ContentZoom(u16);
+
+impl ContentZoom {
+    pub fn new(percent: u16) -> Result<Self, Problem> {
+        if (80..=150).contains(&percent) {
+            Ok(Self(percent))
+        } else {
+            Err(Problem::Invalid)
+        }
+    }
+
+    pub fn percent(self) -> u16 {
+        self.0
+    }
+
+    pub fn factor(self) -> f64 {
+        f64::from(self.percent()) / 100.0
+    }
+}
+
+impl Default for ContentZoom {
+    fn default() -> Self {
+        Self(100)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Value {
     Locale(Option<Language>),
     WebLanguages(Vec<Language>),
     SpellingLanguages(Vec<Language>),
     NeverPrompt(Vec<Language>),
-    RestorePlaceholders(bool),
+    Startup(StartupMode),
+    Search(SearchProvider),
+    ContentZoom(ContentZoom),
 }
 
 impl Value {
@@ -31,7 +75,9 @@ impl Value {
             Self::WebLanguages(_) => "web.languages",
             Self::SpellingLanguages(_) => "spelling.languages",
             Self::NeverPrompt(_) => "translation.preferences",
-            Self::RestorePlaceholders(_) => "startup.restore",
+            Self::Startup(_) => "startup.restore",
+            Self::Search(_) => "search.provider",
+            Self::ContentZoom(_) => "content.zoom",
         }
     }
 
@@ -193,7 +239,9 @@ impl Preferences {
             (WebLanguages(vec![Language::English]), Engine),
             (SpellingLanguages(vec![]), Engine),
             (NeverPrompt(vec![]), Engine),
-            (RestorePlaceholders(false), NextStartup),
+            (Startup(StartupMode::default()), NextStartup),
+            (Search(SearchProvider::default()), Desktop),
+            (ContentZoom(Default::default()), Engine),
         ];
         let mut entries = BTreeMap::new();
         for (default, executor) in defaults {
