@@ -2,6 +2,7 @@
 
 import importlib.util
 from pathlib import Path
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -14,7 +15,12 @@ spec.loader.exec_module(trust)
 def receipt(*, context="secure", bridge="absent", before=None, media=None, after=None,
             visibility=("visible", "visible")):
     states = ["denied", "prompt", "unsupported", "unsupported", "prompt", "denied"]
-    return [",".join([context, bridge, *(before or states), *(media or ["denied", "no-match"]),
+    outcomes = media or ["denied", "no-match"]
+    fields = [outcome if ":" in outcome else (
+        "unsupported:not-run:not-run:none" if outcome == "unsupported"
+        else f"{outcome}:visible:no-event:{'pending' if outcome == 'timeout' else 'in-time'}"
+    ) for outcome in outcomes]
+    return [",".join([context, bridge, *(before or states), *fields,
                       *(after or states), *visibility])]
 
 
@@ -59,8 +65,33 @@ class ReceiptTests(unittest.TestCase):
                 records.observe("/favorite-1", receipt(media=[failure, "content from untrusted header"]))
                 with self.assertRaisesRegex(trust.isolation.IsolationError,
                                             f"^regular-desktop: Missing-device request failed:"
-                                            f" video={failure} audio=invalid$"):
+                                            f" video={failure} audio=invalid"
+                                            r" video_visibility=visible video_lifecycle=no-event"
+                                            r" video_completion=(pending|in-time) "
+                                            r"audio_visibility=visible audio_lifecycle=no-event audio_completion=in-time$"):
                     records.verify()
+
+    def test_intermediate_visibility_lifecycle_and_late_results_do_not_pass(self):
+        for outcome, diagnostic in (
+            ("no-match:hidden:no-event:in-time", "video_visibility=hidden"),
+            ("no-match:unknown:no-event:in-time", "video_visibility=unknown"),
+            ("denied:visible:freeze:in-time", "video_lifecycle=freeze"),
+            ("denied:visible:pagehide:in-time", "video_lifecycle=pagehide"),
+            ("timeout:visible:no-event:pending", "video_completion=pending"),
+            ("timeout:visible:no-event:late-no-match", "video_completion=late-no-match"),
+            ("timeout:visible:no-event:late-stream", "video_completion=late-stream"),
+            ("no-match:visible:no-event:late-no-match", "video_completion=late-no-match"),
+            ("unsupported:visible:no-event:in-time", "video=unsupported"),
+            ("denied:custom:unknown:custom text", "video_visibility=invalid"),
+        ):
+            with self.subTest(outcome=outcome), self.assertRaisesRegex(trust.isolation.IsolationError, diagnostic):
+                trust.parse_receipt(receipt(media=[outcome, "denied"]))
+
+    def test_visibility_error_keeps_fixed_request_diagnostics(self):
+        with self.assertRaisesRegex(trust.isolation.IsolationError,
+                                    "visibility state: .*video_completion=late-no-match"):
+            trust.parse_receipt(receipt(media=["timeout:hidden:freeze:late-no-match", "denied"],
+                                        visibility=("visible", "private token")))
 
     def test_rejects_missing_duplicate_and_nonconforming_headers(self):
         for headers in ([], receipt() * 2, ["secure,absent"], receipt(media=["arbitrary", "denied"])):
@@ -79,6 +110,12 @@ class ReceiptTests(unittest.TestCase):
 
 
 class FixtureTests(unittest.TestCase):
+    def test_media_probe_observes_late_completion_and_transient_state_without_retry(self):
+        script = Path(__file__).with_name("test_phase7_trust_media.cjs")
+        result = subprocess.run(["node", str(script)], input=trust.AUDIT,
+                                text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_native_stage_error_accepts_only_fixed_fields(self):
         classify = trust.desktop["fixture_stage_error"]
         self.assertEqual(
