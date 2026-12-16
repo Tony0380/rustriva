@@ -10,6 +10,7 @@ import sys
 from threading import Thread
 import time
 import unittest
+from unittest.mock import patch
 
 
 spec = importlib.util.spec_from_file_location("link_activation", Path(__file__).with_name("check-link-activation.py"))
@@ -28,7 +29,8 @@ def listener():
         worker = Thread(target=fixture.serve_forever)
         worker.start()
         try:
-            yield fixture
+            with fixture.owner_cycle():
+                yield fixture
         finally:
             fixture.shutdown()
             worker.join()
@@ -77,13 +79,39 @@ class LinkActivation(unittest.TestCase):
             fixture.verify(require)
         self.assertEqual(fixture.counts["started"], 3)
 
-    def test_idle_socket_and_reset_after_first_byte_both_fail(self):
+    def test_empty_socket_can_drain_after_owner_exit(self):
+        with patch.object(links.Handler, "timeout", .15), listener() as fixture:
+            for path in links.ALLOWED:
+                self.assertEqual(request(fixture, path), 200)
+            endpoint = ("127.0.0.1", fixture.server_port)
+            with socket.create_connection(endpoint, timeout=3):
+                deadline = time.monotonic() + 2
+                while fixture.counts["idle_before_owner_exit"] != 1 and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertEqual(fixture.counts["idle_before_owner_exit"], 1)
+                self.assertEqual(fixture.counts["empty_timeout"], 0)
+                fixture.end_cycle()
+        observed = fixture.verify(require)
+        self.assertEqual(observed["empty_eof_during_drain"], 1)
+        self.assertEqual(observed["empty_timeout"], 0)
+
+    def test_unclosed_socket_fails_at_end_of_owner_drain(self):
         with listener() as fixture:
             for path in links.ALLOWED:
                 self.assertEqual(request(fixture, path), 200)
             endpoint = ("127.0.0.1", fixture.server_port)
             with socket.create_connection(endpoint, timeout=5) as client:
+                fixture.end_cycle()
                 self.assertEqual(client.recv(1024), b"")
+        with self.assertRaisesRegex(AssertionError, r'"empty_timeout": 1'):
+            fixture.verify(require)
+        self.assertEqual(fixture.counts["empty_eof"], 0)
+
+    def test_reset_after_first_byte_fails_inside_live_owner_cycle(self):
+        with listener() as fixture:
+            for path in links.ALLOWED:
+                self.assertEqual(request(fixture, path), 200)
+            endpoint = ("127.0.0.1", fixture.server_port)
             with socket.create_connection(endpoint, timeout=3) as client:
                 client.sendall(b"G")
                 deadline = time.monotonic() + 2
@@ -91,8 +119,20 @@ class LinkActivation(unittest.TestCase):
                     time.sleep(.01)
                 self.assertEqual(fixture.counts["started"], 3)
                 reset_on_close(client)
-        with self.assertRaisesRegex(AssertionError, r'"empty_timeout": 1.*"request_reset": 1'):
+        with self.assertRaisesRegex(AssertionError, r'"request_reset": 1'):
             fixture.verify(require)
+
+    def test_partial_request_keeps_its_own_timeout_before_owner_exit(self):
+        with patch.object(links.Handler, "timeout", .15), listener() as fixture:
+            for path in links.ALLOWED:
+                self.assertEqual(request(fixture, path), 200)
+            endpoint = ("127.0.0.1", fixture.server_port)
+            with socket.create_connection(endpoint, timeout=3) as client:
+                client.sendall(b"GET /warm")
+                self.assertEqual(client.recv(1024), b"")
+        with self.assertRaisesRegex(AssertionError, r'"request_io": 1'):
+            fixture.verify(require)
+        self.assertEqual(fixture.counts["empty_timeout"], 0)
 
     def test_denied_traffic_and_invalid_requests_never_pass(self):
         cases = [

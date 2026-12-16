@@ -3,22 +3,27 @@
 import argparse
 import asyncio
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, contextmanager
 from http.server import ThreadingHTTPServer
 import importlib.util
 import json
 import os
 from pathlib import Path
 import runpy
+import select
+import socket
 import sqlite3
 import sys
 from threading import Lock, Thread
+import time
 
 
 ROOT = Path(__file__).resolve().parent
 ALLOWED = ("/cold", "/warm")
 OWNER_TITLE = "Rustriva \u00b7 1 / 1"
 BODY = b'<!doctype html><title>Link fixture</title><link rel="icon" href="data:,">'
+MAX_SCENARIO_IDLE = 120
+OWNER_DRAIN = 1.5
 
 
 spec = importlib.util.spec_from_file_location("profiles", ROOT / "check-profiles.py")
@@ -35,6 +40,36 @@ class Fixture(ThreadingHTTPServer):
         self.requests = []
         self.counts = Counter()
         self.failures = Counter()
+        self.cycle = None
+        self.cycles = {}
+
+    def get_request(self):
+        connection, address = super().get_request()
+        with self.lock:
+            self.cycles[connection] = self.cycle
+        return connection, address
+
+    def close_request(self, request):
+        with self.lock:
+            self.cycles.pop(request, None)
+        super().close_request(request)
+
+    def begin_cycle(self):
+        with self.lock:
+            self.cycle = BrowserCycle()
+
+    def end_cycle(self):
+        with self.lock:
+            if self.cycle.exited is None:
+                self.cycle.exited = time.monotonic()
+
+    @contextmanager
+    def owner_cycle(self):
+        self.begin_cycle()
+        try:
+            yield
+        finally:
+            self.end_cycle()
 
     def record(self, name):
         with self.lock:
@@ -53,7 +88,8 @@ class Fixture(ThreadingHTTPServer):
 
     def summary(self):
         fields = ("started", "cold", "warm", "cold_answered", "warm_answered",
-                  "empty_eof", "empty_reset", "empty_timeout")
+                  "idle_before_owner_exit", "empty_eof", "empty_reset",
+                  "empty_eof_during_drain", "empty_reset_during_drain", "empty_timeout")
         return {name: self.counts[name] for name in fields}
 
     def diagnostics(self):
@@ -70,8 +106,64 @@ class Fixture(ThreadingHTTPServer):
         return observed
 
 
+class BrowserCycle:
+    def __init__(self):
+        self.started = time.monotonic()
+        self.exited = None
+
+
 class Handler(profiles.Fixture):
     timeout = 3
+
+    def handle(self):
+        with self.server.lock:
+            cycle = self.server.cycles.get(self.connection)
+        if cycle is None:
+            self.server.reject("connection_without_owner_cycle")
+            return
+        if self.wait_for_first_byte(cycle):
+            self.server.record("started")
+            self.io_phase = "request_io"
+            try:
+                self.handle_one_request()
+            except OSError:
+                self.server.reject(self.io_phase)
+
+    def wait_for_first_byte(self, cycle):
+        initial = time.monotonic()
+        reported_idle = False
+        while True:
+            now = time.monotonic()
+            with self.server.lock:
+                exited = cycle.exited
+            deadline = cycle.started + MAX_SCENARIO_IDLE if exited is None else exited + OWNER_DRAIN
+            if exited is None and not reported_idle and now >= initial + self.timeout:
+                self.server.record("idle_before_owner_exit")
+                reported_idle = True
+            if now >= deadline:
+                self.server.record("empty_timeout")
+                return False
+            try:
+                ready, _, _ = select.select([self.connection], [], [], min(.1, deadline - now))
+                if not ready:
+                    continue
+                first = self.connection.recv(1, socket.MSG_PEEK)
+            except (ConnectionAbortedError, ConnectionResetError):
+                self.finish_empty(cycle, "empty_reset")
+                return False
+            except OSError:
+                self.server.reject("first_byte_io")
+                return False
+            if first:
+                return True
+            self.finish_empty(cycle, "empty_eof")
+            return False
+
+    def finish_empty(self, cycle, name):
+        with self.server.lock:
+            self.server.counts[name] += 1
+            if cycle.exited is not None:
+                self.server.counts[name + "_during_drain"] += 1
 
     def handle_one_request(self):
         try:
@@ -133,24 +225,26 @@ async def exercise(binary, scratch, harness, interop, fixture):
                 require(await asyncio.wait_for(job.wait(), 10) != 0, "Sender ignored policy.")
             require(not (appdata / "Rustriva").exists(), "Denied sender created a profile.")
         command = [binary] if denied else link(ALLOWED[0])
-        async with launch(harness, command, home, blocked if denied else env) as (owner, _):
-            def ready():
-                hwnd = native.visible_windows(owner.pid).get(OWNER_TITLE)
-                return hwnd if hwnd and native.responds(hwnd, owner.pid, OWNER_TITLE) else None
+        with fixture.owner_cycle():
+            async with launch(harness, command, home, blocked if denied else env) as (owner, _):
+                def ready():
+                    hwnd = native.visible_windows(owner.pid).get(OWNER_TITLE)
+                    return hwnd if hwnd and native.responds(hwnd, owner.pid, OWNER_TITLE) else None
 
-            hwnd = await wait_for(ready, 35)
-            if not denied:
-                await wait_for(lambda: fixture.answered(ALLOWED[0]), 20)
-            path = "/receiver-blocked" if denied else ALLOWED[1]
-            async with launch(harness, link(path), home, env) as (sender, _):
-                code = await asyncio.wait_for(sender.wait(), 15)
-                require((code == 0) != denied, "Unexpected warm activation outcome.")
-                require(not native.visible_windows(sender.pid), "Sender created a second window.")
-            if not denied:
-                await wait_for(lambda: fixture.answered(path), 20)
-            require(ready() == hwnd, "The owning window was replaced.")
-            native.close(hwnd, owner.pid, OWNER_TITLE)
-            require(await asyncio.wait_for(owner.wait(), 12) == 0, "Owner failed to close.")
+                hwnd = await wait_for(ready, 35)
+                if not denied:
+                    await wait_for(lambda: fixture.answered(ALLOWED[0]), 20)
+                path = "/receiver-blocked" if denied else ALLOWED[1]
+                async with launch(harness, link(path), home, env) as (sender, _):
+                    code = await asyncio.wait_for(sender.wait(), 15)
+                    require((code == 0) != denied, "Unexpected warm activation outcome.")
+                    require(not native.visible_windows(sender.pid), "Sender created a second window.")
+                if not denied:
+                    await wait_for(lambda: fixture.answered(path), 20)
+                require(ready() == hwnd, "The owning window was replaced.")
+                native.close(hwnd, owner.pid, OWNER_TITLE)
+                require(await asyncio.wait_for(owner.wait(), 12) == 0, "Owner failed to close.")
+                fixture.end_cycle()
         graph = appdata / "Rustriva" / "Preview-0.2" / "Desktop-0.4"
         with closing(sqlite3.connect((graph / "profile.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
             rows = db.execute("SELECT id, address FROM tabs ORDER BY position").fetchall()
@@ -159,6 +253,7 @@ async def exercise(binary, scratch, harness, interop, fixture):
             addresses = [url for _, url in rows if url is not None]
             expected = [] if denied else [origin + path for path in ALLOWED]
             require(addresses == expected and selected == rows[-1][0], "Saved link order or selection changed.")
+
 
 
 def main():
