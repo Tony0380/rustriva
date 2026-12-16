@@ -22,6 +22,7 @@ fn shortcut(key: VIRTUAL_KEY, ctrl: bool, shift: bool, other: bool) -> Option<&'
     match (key, ctrl, shift) {
         (VK_L, true, false) | (VK_F6, false, false) => Some("address"),
         (VK_T, true, false) => Some("new"),
+        (VK_T, true, true) => Some("reopen"),
         (VK_W, true, false) => Some("close"),
         (VK_D, true, false) => Some("favorite"),
         (VK_O, true, true) => Some("favorites"),
@@ -103,6 +104,7 @@ mod tests {
             (VK_L, true, false, "address"),
             (VK_F6, false, false, "address"),
             (VK_T, true, false, "new"),
+            (VK_T, true, true, "reopen"),
             (VK_W, true, false, "close"),
             (VK_D, true, false, "favorite"),
             (VK_O, true, true, "favorites"),
@@ -173,11 +175,11 @@ mod tests {
             field.focus();
             let count = 0;
             field.addEventListener("keydown", e => { if (!e.isTrusted) count++; });
-            for (const key of ["l","t","w","d","O","Tab","Tab","F6"])
+            for (const key of ["l","t","T","w","d","O","Tab","Tab","F6"])
                 field.dispatchEvent(new KeyboardEvent("keydown", {
-                    key, bubbles:true, ctrlKey:key !== "F6", shiftKey:key === "O" || count === 6
+                    key, bubbles:true, ctrlKey:key !== "F6", shiftKey:key === "T" || key === "O" || count === 7
                 }));
-            if (count === 8 && !window.ipc) document.title = "finished";
+            if (count === 9 && !window.ipc) document.title = "finished";
         </script>"#,
         )
         .map_err(|_| "fixture")?;

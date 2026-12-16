@@ -20,6 +20,7 @@ fn shortcut(
         (_, true, false, _) => match (letter, shift) {
             ("l" | "L", false) => Some("address"),
             ("t" | "T", false) => Some("new"),
+            ("t" | "T", true) => Some("reopen"),
             ("w" | "W", false) => Some("close"),
             ("d" | "D", false) => Some("favorite"),
             ("o" | "O", true) => Some("favorites"),
@@ -30,7 +31,7 @@ fn shortcut(
 }
 
 #[cfg(target_os = "macos")]
-pub use appkit::{dispatch_fixture_key, fixture_first_responder, install};
+pub use appkit::{dispatch_fixture_key, dispatch_fixture_reopen, fixture_first_responder, install};
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
@@ -123,6 +124,23 @@ mod appkit {
     /// Exercise the local AppKit monitor only in the isolated desktop test.
     /// Dispatch through AppKit while the verified content responder still owns focus.
     pub fn dispatch_fixture_key(view: &WebView) -> Result<(), &'static str> {
+        fixture_key(view, F6, "\u{f709}", Flags::Function, false)
+    }
+
+    pub fn dispatch_fixture_reopen(view: &WebView) -> Result<(), &'static str> {
+        const T: u16 = 0x11;
+        let flags = Flags::Command | Flags::Shift;
+        fixture_key(view, T, "T", flags, false)?;
+        fixture_key(view, T, "T", flags, true)
+    }
+
+    fn fixture_key(
+        view: &WebView,
+        key: u16,
+        characters: &str,
+        flags: Flags,
+        repeat: bool,
+    ) -> Result<(), &'static str> {
         use objc2_app_kit::{NSApplication, NSEventType};
         use objc2_foundation::NSString;
         let native = view.webview();
@@ -130,10 +148,10 @@ mod appkit {
         if !fixture_first_responder(view) {
             return Err("Web content did not receive focus.");
         }
-        let text = NSString::from_str("\u{f709}");
+        let text = NSString::from_str(characters);
         let event=NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-            NSEventType::KeyDown,Default::default(),Flags::Function,0.0,window.windowNumber(),
-            None,&text,&text,false,F6
+            NSEventType::KeyDown,Default::default(),flags,0.0,window.windowNumber(),
+            None,&text,&text,repeat,key
         ).ok_or("Cannot create the fixture event.")?;
         let main = MainThreadMarker::new().ok_or("Expected the AppKit main thread")?;
         NSApplication::sharedApplication(main).sendEvent(&event);
@@ -193,19 +211,21 @@ mod tests {
 
     #[test]
     fn command_letters_control_tab_and_plain_f6_only() {
-        for (letter, name) in [
-            ("l", "address"),
-            ("T", "new"),
-            ("W", "close"),
-            ("d", "favorite"),
+        for (letter, plain, shifted) in [
+            ("l", Some("address"), None),
+            ("t", Some("new"), Some("reopen")),
+            ("T", Some("new"), Some("reopen")),
+            ("W", Some("close"), None),
+            ("d", Some("favorite"), None),
+            ("O", None, Some("favorites")),
         ] {
-            assert_eq!(shortcut(0, letter, true, false, false), Some(name));
-            assert_eq!(shortcut(0, letter, true, false, true), None);
-            assert_eq!(shortcut(0, letter, false, true, false), None);
-            assert_eq!(shortcut(0, letter, true, true, false), None);
+            assert_eq!(shortcut(0, letter, true, false, false), plain);
+            assert_eq!(shortcut(0, letter, true, false, true), shifted);
+            for shift in [false, true] {
+                assert_eq!(shortcut(0, letter, false, true, shift), None);
+                assert_eq!(shortcut(0, letter, true, true, shift), None);
+            }
         }
-        assert_eq!(shortcut(0, "O", true, false, true), Some("favorites"));
-        assert_eq!(shortcut(0, "o", true, false, false), None);
         assert_eq!(shortcut(F6, "", false, false, false), Some("address"));
         assert_eq!(shortcut(F6, "", false, false, true), None);
         assert_eq!(shortcut(TAB, "", false, true, false), Some("next"));
