@@ -58,15 +58,20 @@ PERMISSIONS = ("camera", "microphone", "midi-sysex", "hid", "usb", "serial")
 HEADER = "X-Rustriva-Trust"
 SAFE_MEDIA = {"denied", "no-match", "unsupported"}
 MEDIA_OUTCOMES = SAFE_MEDIA | {"stream", "timeout", "not-readable", "aborted", "inactive", "error"}
+MEDIA_VISIBILITY = {"visible", "hidden", "unknown", "not-run"}
+MEDIA_LIFECYCLE = {"no-event", "pagehide", "freeze", "not-run"}
+LATE_MEDIA = {"late-" + value for value in MEDIA_OUTCOMES - {"timeout", "unsupported"}}
+MEDIA_COMPLETION = LATE_MEDIA | {"pending", "in-time", "none"}
 
 # The selected ID does not come from enumerateDevices and is never read back.
 # No unconstrained request, stream processing, device chooser or payload is used.
 AUDIT = """
+const AUDIT_TIMEOUT_MS = 3000;
 async function bounded(run) {
     let timer;
     try {
         return await Promise.race([run(), new Promise(resolve => {
-            timer = setTimeout(() => resolve('timeout'), 3000);
+            timer = setTimeout(() => resolve('timeout'), AUDIT_TIMEOUT_MS);
         })]);
     } finally {
         clearTimeout(timer);
@@ -82,23 +87,57 @@ async function permission(descriptor) {
         }
     });
 }
-async function missingDevice(kind) {
+async function requestMissingDevice(media, kind) {
+    let stream;
+    try {
+        stream = await media.getUserMedia({[kind]: {deviceId: {exact: 'MISSING_DEVICE'}}});
+    } catch (error) {
+        const name = error?.name;
+        if (name === 'NotAllowedError' || name === 'SecurityError') return 'denied';
+        if (name === 'NotFoundError' || name === 'OverconstrainedError') return 'no-match';
+        if (name === 'NotReadableError') return 'not-readable';
+        if (name === 'AbortError') return 'aborted';
+        if (name === 'InvalidStateError') return 'inactive';
+        return 'error';
+    }
+    stream.getTracks().forEach(track => track.stop());
+    return 'stream';
+}
+async function observeMissingDevice(kind) {
     const media = navigator.mediaDevices;
-    if (!media?.getUserMedia || !media.getSupportedConstraints?.().deviceId) return 'unsupported';
-    return bounded(async () => {
-        try {
-            const stream = await media.getUserMedia({[kind]: {deviceId: {exact: 'MISSING_DEVICE'}}});
-            stream.getTracks().forEach(track => track.stop());
-            return 'stream';
-        } catch (error) {
-            if (error.name === 'NotAllowedError' || error.name === 'SecurityError') return 'denied';
-            if (error.name === 'NotFoundError' || error.name === 'OverconstrainedError') return 'no-match';
-            if (error.name === 'NotReadableError') return 'not-readable';
-            if (error.name === 'AbortError') return 'aborted';
-            if (error.name === 'InvalidStateError') return 'inactive';
-            return 'error';
-        }
-    });
+    if (!media?.getUserMedia || !media.getSupportedConstraints?.().deviceId) {
+        return () => 'unsupported:not-run:not-run:none';
+    }
+    let visibility = 'visible';
+    let lifecycle = 'no-event';
+    let completion = 'pending';
+    const observeVisibility = () => {
+        if (document.visibilityState === 'hidden' && visibility === 'visible') visibility = 'hidden';
+        else if (!['visible', 'hidden'].includes(document.visibilityState)) visibility = 'unknown';
+    };
+    const pagehide = () => { lifecycle = 'pagehide'; };
+    const freeze = () => { if (lifecycle === 'no-event') lifecycle = 'freeze'; };
+    document.addEventListener('visibilitychange', observeVisibility);
+    document.addEventListener('freeze', freeze);
+    window.addEventListener('pagehide', pagehide);
+    let outcome;
+    try {
+        observeVisibility();
+        const deadline = performance.now() + AUDIT_TIMEOUT_MS;
+        outcome = await bounded(async () => {
+            completion = await requestMissingDevice(media, kind);
+            return performance.now() < deadline ? completion : 'timeout';
+        });
+        observeVisibility();
+    } finally {
+        document.removeEventListener('visibilitychange', observeVisibility);
+        document.removeEventListener('freeze', freeze);
+        window.removeEventListener('pagehide', pagehide);
+    }
+    // The existing receipt observes completion after the other checks. A late
+    // result cannot change the primary outcome or add another network exchange.
+    return () => [outcome, visibility, lifecycle, outcome !== 'timeout' ? 'in-time'
+        : completion === 'pending' ? 'pending' : 'late-' + completion].join(':');
 }
 async function trustHeaders() {
     if (document.visibilityState !== 'visible') {
@@ -116,12 +155,37 @@ async function trustHeaders() {
         {name: 'hid'}, {name: 'usb'}, {name: 'serial'}
     ];
     const before = await Promise.all(descriptors.map(permission));
-    const media = [await missingDevice('video'), await missingDevice('audio')];
+    const media = [await observeMissingDevice('video'), await observeMissingDevice('audio')];
     const after = await Promise.all(descriptors.map(permission));
     return {'X-Rustriva-Trust': [isSecureContext ? 'secure' : 'insecure', bridge,
-        ...before, ...media, ...after, initialVisibility, document.visibilityState].join(',')};
+        ...before, ...media.map(receipt => receipt()), ...after,
+        initialVisibility, document.visibilityState].join(',')};
 }
 """
+
+
+def media_fields(value):
+    fields = value.split(":")
+    if len(fields) != 4:
+        return ("invalid",) * 4
+    groups = (MEDIA_OUTCOMES, MEDIA_VISIBILITY, MEDIA_LIFECYCLE, MEDIA_COMPLETION)
+    return tuple(field if field in group else "invalid" for field, group in zip(fields, groups))
+
+
+def media_passed(fields):
+    outcome, visibility, lifecycle, completion = fields
+    if outcome == "unsupported":
+        return (visibility, lifecycle, completion) == ("not-run", "not-run", "none")
+    return (outcome in SAFE_MEDIA and visibility == "visible"
+            and lifecycle == "no-event" and completion == "in-time")
+
+
+def media_diagnostics(media):
+    report = [f"video={media[0][0]}", f"audio={media[1][0]}"]
+    for kind, fields in zip(("video", "audio"), media):
+        for label, value in zip(("visibility", "lifecycle", "completion"), fields[1:]):
+            report.append(f"{kind}_{label}={value}")
+    return " ".join(report)
 
 
 def parse_receipt(headers):
@@ -133,17 +197,17 @@ def parse_receipt(headers):
     require(values[0] == "secure", "Permission probe did not run in a secure context")
     require(values[1] == "absent", "Privileged toolbar IPC binding exposed to a content page")
     before = values[2:2 + count]
-    media = values[2 + count:4 + count]
+    media = [media_fields(value) for value in values[2 + count:4 + count]]
     after = values[4 + count:-2]
     require(values[-2:] == ["visible", "visible"],
-            "Permission probe did not complete in the required visibility state")
+            "Permission probe did not complete in the required visibility state: "
+            + media_diagnostics(media))
     require("timeout" not in before + after, "Permission query timed out")
     require(all(value in {"denied", "prompt", "unsupported"} for value in before + after),
             "Permission was granted or could not be measured")
-    if any(value not in SAFE_MEDIA for value in media):
-        video, audio = (value if value in MEDIA_OUTCOMES else "invalid" for value in media)
-        raise isolation.IsolationError(f"Missing-device request failed: video={video} audio={audio}")
-    return before, media, after
+    require(all(media_passed(fields) for fields in media),
+            "Missing-device request failed: " + media_diagnostics(media))
+    return before, [fields[0] for fields in media], after
 
 
 class Receipts:

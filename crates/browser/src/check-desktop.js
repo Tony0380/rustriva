@@ -4,7 +4,8 @@ let desktopAssertion = 0;
     const get = id => document.getElementById(id);
     const dialog = get("favorites-dialog");
     const list = get("favorite-list");
-    const primary = navigator.platform.startsWith("Mac") ? { metaKey: true } : { ctrlKey: true };
+    const macOS = navigator.platform.startsWith("Mac");
+    const primary = macOS ? { metaKey: true } : { ctrlKey: true };
     const check = (id, condition) => {
         desktopAssertion = id;
         if (!condition()) throw new Error("Desktop check failed.");
@@ -315,7 +316,13 @@ let desktopAssertion = 0;
         get("actions-" + active).click();
         check(54, () => !get("tab-actions").hidden && !reopen.hidden && !reopen.disabled
             && reopen.textContent === (locale === "it" ? "Riapri scheda chiusa" : "Reopen closed tab"));
-        key(55, "T", { ...primary, shiftKey: true });
+        if (macOS) {
+            // The desktop fixture acquires the loaded input's AppKit focus
+            // and sends the real chord followed by one native repeat.
+            window.ipc.postMessage("focus-reopen");
+        } else {
+            key(55, "T", { ...primary, shiftKey: true });
+        }
         await wait(56, () => state.active !== copyId && lazyCopy());
         get("close-" + state.active).click();
         await wait(57, () => tabIds() === before && state.active === active && loaded());

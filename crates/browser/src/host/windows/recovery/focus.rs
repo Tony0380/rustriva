@@ -1,7 +1,9 @@
 //! Verify the native shortcut through AppKit, the live projection and WebKit.
 
 use super::{FAILED, Host, Message, Result, check_controls};
-use rustriva_webkit_filter::accelerators::{dispatch_fixture_key, fixture_first_responder};
+use rustriva_webkit_filter::accelerators::{
+    dispatch_fixture_key, dispatch_fixture_reopen, fixture_first_responder,
+};
 use std::time::{Duration, Instant};
 
 const STAGE_LIMIT: Duration = Duration::from_secs(8);
@@ -33,13 +35,31 @@ impl Projection {
 enum Phase {
     #[default]
     Idle,
-    Input(Option<Projection>),
-    Shortcut(Projection),
+    Input {
+        pending: Option<Projection>,
+        action: Action,
+    },
+    Shortcut(Projection, Action),
     Address {
         projection: Projection,
         pending: bool,
     },
     Complete,
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Address,
+    Reopen,
+}
+
+impl Action {
+    fn command(self) -> &'static str {
+        match self {
+            Self::Address => "address",
+            Self::Reopen => "reopen",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -50,7 +70,14 @@ pub(in crate::host::windows) struct Probe {
 
 impl Probe {
     pub(super) fn begin(&mut self, host: &Host) -> Result {
-        self.advance(Phase::Input(None));
+        self.begin_input(host, Action::Address)
+    }
+
+    fn begin_input(&mut self, host: &Host, action: Action) -> Result {
+        self.advance(Phase::Input {
+            pending: None,
+            action,
+        });
         Self::schedule_tick(host)
     }
 
@@ -72,11 +99,16 @@ impl Probe {
         let current = Projection::read(host);
         if self.deadline.is_some_and(|end| Instant::now() >= end) {
             return Err(match self.phase {
-                Phase::Input(_) if !host.window.is_focused() => {
+                Phase::Input { .. } if !host.window.is_focused() => {
                     "AppKit fixture window did not become key."
                 }
-                Phase::Input(_) => "AppKit content input did not receive focus.",
-                Phase::Shortcut(_) => "AppKit F6 did not reach the shortcut router.",
+                Phase::Input { .. } => "AppKit content input did not receive focus.",
+                Phase::Shortcut(_, Action::Address) => {
+                    "AppKit F6 did not reach the shortcut router."
+                }
+                Phase::Shortcut(_, Action::Reopen) => {
+                    "AppKit Cmd+Shift+T did not reach the shortcut router."
+                }
                 Phase::Address { .. } if !fixture_first_responder(&host.toolbar) => {
                     "AppKit toolbar did not become first responder."
                 }
@@ -85,7 +117,7 @@ impl Probe {
             .into());
         }
         match &mut self.phase {
-            Phase::Input(pending) if pending.is_none() && host.window.is_focused() => {
+            Phase::Input { pending, .. } if pending.is_none() && host.window.is_focused() => {
                 let view = host.views.get(&current.tab).ok_or(FAILED)?;
                 if !fixture_first_responder(view) {
                     view.focus().map_err(|_| FAILED)?;
@@ -131,31 +163,46 @@ impl Probe {
             self.poll(host)?;
             return Ok(true);
         }
+        if text == "focus-reopen" && matches!(self.phase, Phase::Complete) {
+            self.begin_input(host, Action::Reopen)?;
+            return Ok(true);
+        }
         let current = Projection::read(host);
         match (&mut self.phase, event) {
-            (Phase::Input(pending), Message::FixtureContentFocus(focused)) => {
+            (Phase::Input { pending, action }, Message::FixtureContentFocus(focused)) => {
                 let observed = pending.take();
                 let view = host.views.get(&current.tab).ok_or(FAILED)?;
                 if *focused && observed == Some(current) && fixture_first_responder(view) {
-                    // This is the only F6 dispatch. Wait for the real AppKit
-                    // monitor and the normal host shortcut handler afterwards.
-                    self.advance(Phase::Shortcut(current));
-                    dispatch_fixture_key(view)?;
+                    let action = *action;
+                    self.advance(Phase::Shortcut(current, action));
+                    match action {
+                        Action::Address => dispatch_fixture_key(view)?,
+                        Action::Reopen => dispatch_fixture_reopen(view)?,
+                    }
                 }
             }
-            (Phase::Shortcut(expected), Message::Shortcut(id, token, stamp, "address")) => {
+            (Phase::Shortcut(expected, action), Message::Shortcut(id, token, stamp, name)) => {
                 if *expected != current
                     || *id != expected.tab
                     || *stamp != expected.activation
+                    || *name != action.command()
                     || !host.accepts_shortcut(*id, token, *stamp)
                 {
-                    return Err("AppKit F6 lost its active projection.".into());
+                    return Err(
+                        "AppKit fixture shortcut did not match the focused projection.".into(),
+                    );
                 }
-                self.advance(Phase::Address {
-                    projection: current,
-                    pending: false,
-                });
+                match action {
+                    Action::Address => self.advance(Phase::Address {
+                        projection: current,
+                        pending: false,
+                    }),
+                    Action::Reopen => self.phase = Phase::Complete,
+                }
                 return Ok(false);
+            }
+            (Phase::Complete, Message::Shortcut(_, _, _, "reopen")) => {
+                return Err("AppKit delivered the reopen shortcut more than once.".into());
             }
             (
                 Phase::Address {
