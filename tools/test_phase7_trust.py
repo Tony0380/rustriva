@@ -1,8 +1,12 @@
 """Offline controls for the trust receipt verifier and fixture, using only synthetic inputs."""
 
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+import errno
 import importlib.util
+import io
 from pathlib import Path
 import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -160,6 +164,111 @@ class FixtureTests(unittest.TestCase):
             self.assertIn("'Synthetic favorite'", page)
             self.assertIn("headers: await trustHeaders()", page)
             self.assertEqual(sequence.observe("/verified/favorite", []), b"")
+
+
+class StageDiagnosticsTests(unittest.TestCase):
+    stages = (("cli", "verify_cli_modes"), ("desktop", "check_desktop"),
+              ("agent", "verify_agent"), ("filter", "verify_filter"))
+
+    @staticmethod
+    def permission_error(windows):
+        error = PermissionError(errno.EACCES, "private-message", "private-path")
+        error.winerror = windows
+        return error
+
+    def invoke(self, *, failing_stage=None, primary=None, cleanup=None):
+        called = []
+
+        @contextmanager
+        def directory(**_):
+            try:
+                yield "synthetic-root"
+            finally:
+                called.append("profile-cleanup")
+                if cleanup is not None:
+                    raise cleanup
+
+        def perform(stage):
+            called.append(stage)
+            if stage == failing_stage:
+                raise primary
+
+        def sandbox(_):
+            perform("profile-setup")
+
+        stderr, stdout = io.StringIO(), io.StringIO()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(trust.tempfile, "TemporaryDirectory", directory))
+            stack.enter_context(patch.object(trust.isolation, "Sandbox", sandbox))
+            stack.enter_context(patch.object(trust.sys, "platform", "win32"))
+            stack.enter_context(patch.object(trust.Path, "is_file", return_value=True))
+            stack.enter_context(patch.object(trust, "binary_sha256", return_value="a" * 64))
+            stack.enter_context(patch.object(sys, "argv", ["check-phase7-trust.py", "synthetic-browser"]))
+            for stage, name in self.stages:
+                stack.enter_context(patch.object(trust, name, side_effect=lambda *_, label=stage: perform(label)))
+            stack.enter_context(redirect_stdout(stdout))
+            stack.enter_context(redirect_stderr(stderr))
+            status = trust.main()
+        return status, called, stderr.getvalue().splitlines(), stdout.getvalue()
+
+    def test_permission_error_identifies_each_stage_and_stops(self):
+        ordered = ["profile-setup", *(stage for stage, _ in self.stages)]
+        for index, stage in enumerate(ordered):
+            with self.subTest(stage=stage):
+                status, called, diagnostics, output = self.invoke(
+                    failing_stage=stage, primary=self.permission_error(5))
+                self.assertEqual(status, 1)
+                self.assertEqual(called, ordered[:index + 1] + ["profile-cleanup"])
+                self.assertEqual(diagnostics, [f"FAIL: phase seven trust check stage={stage} role=primary "
+                                               f"outcome=error class=PermissionError errno={errno.EACCES} winerror=5"])
+                self.assertNotIn("PASS:", output)
+
+    def test_cleanup_error_cannot_hide_primary_timeout(self):
+        status, _, diagnostics, output = self.invoke(
+            failing_stage="agent", primary=subprocess.TimeoutExpired(["private-command"], 17),
+            cleanup=self.permission_error(32))
+        self.assertEqual(status, 1)
+        self.assertEqual(diagnostics, [
+            "FAIL: phase seven trust check stage=agent role=primary outcome=timeout "
+            "class=TimeoutExpired errno=none winerror=none",
+            "FAIL: phase seven trust check stage=profile-cleanup role=secondary outcome=error "
+            f"class=PermissionError errno={errno.EACCES} winerror=32",
+        ])
+        self.assertNotIn("PASS:", output)
+
+    def test_cleanup_fails_after_all_checks_without_forwarding_unknown_number(self):
+        status, called, diagnostics, output = self.invoke(cleanup=self.permission_error(8675309))
+        self.assertEqual(status, 1)
+        self.assertEqual(called, ["profile-setup", "cli", "desktop", "agent", "filter", "profile-cleanup"])
+        self.assertEqual(diagnostics, [
+            "FAIL: phase seven trust check stage=profile-cleanup role=primary outcome=error "
+            f"class=PermissionError errno={errno.EACCES} winerror=other",
+        ])
+        self.assertNotIn("PASS:", output)
+
+    def test_only_allowlisted_receipt_details_survive_stage_reporting(self):
+        cases = trust.Receipts(trust.REGULAR_CASES)
+        cases.observe("/favorite-1", receipt(media=["timeout", "private-header-value"]))
+        with self.assertRaises(trust.ReceiptError) as rejected:
+            cases.verify()
+        status, _, diagnostics, _ = self.invoke(failing_stage="desktop", primary=rejected.exception)
+        self.assertEqual(status, 1)
+        self.assertEqual(diagnostics[0], "FAIL: phase seven trust check stage=desktop role=primary "
+                                         "outcome=error class=IsolationError errno=none winerror=none")
+        self.assertIn("regular-desktop: Missing-device request failed: video=timeout audio=invalid",
+                      diagnostics[1])
+        self.assertNotIn("private-header-value", diagnostics[1])
+        status, _, unchecked, _ = self.invoke(
+            failing_stage="desktop", primary=trust.isolation.IsolationError("private-path"))
+        self.assertEqual(status, 1)
+        self.assertEqual(unchecked, diagnostics[:1])
+
+    def test_success_requires_all_stages_and_cleanup(self):
+        status, called, diagnostics, output = self.invoke()
+        self.assertEqual(status, 0)
+        self.assertEqual(called, ["profile-setup", "cli", "desktop", "agent", "filter", "profile-cleanup"])
+        self.assertEqual(diagnostics, [])
+        self.assertIn("PASS: scoped phase seven trust negative controls", output)
 
 
 if __name__ == "__main__":
