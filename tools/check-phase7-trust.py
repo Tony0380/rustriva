@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 from contextlib import contextmanager
+import errno
 import hashlib
 import importlib.util
 from pathlib import Path
@@ -210,6 +211,10 @@ def parse_receipt(headers):
     return before, [fields[0] for fields in media], after
 
 
+class ReceiptError(isolation.IsolationError):
+    """Only fixed case labels and allowlisted receipt fields."""
+
+
 class Receipts:
     def __init__(self, cases):
         self.cases = cases
@@ -227,7 +232,8 @@ class Receipts:
             self.failure = self.failure or f"{self.cases.get(path, 'unlisted case')}: {error}"
 
     def verify(self):
-        require(self.failure is None, self.failure)
+        if self.failure is not None:
+            raise ReceiptError(self.failure)
         require(self.results.keys() == self.cases.keys(), "Missing audited document")
         for path, label in self.cases.items():
             before, media, after = self.results[path]
@@ -451,32 +457,77 @@ def binary_sha256(executable):
     return digest.hexdigest()
 
 
+def error_number(number, known):
+    if number is None:
+        return "none"
+    return str(number) if type(number) is int and number in known else "other"
+
+
+def report_failure(stage, error, *, secondary=False):
+    classes = (PermissionError, FileNotFoundError, ConnectionResetError, BrokenPipeError,
+               asyncio.TimeoutError, subprocess.TimeoutExpired, isolation.IsolationError,
+               OSError, RuntimeError)
+    error_class = next((cls.__name__ for cls in classes if isinstance(error, cls)), "Exception")
+    outcome = "timeout" if isinstance(error, (asyncio.TimeoutError, subprocess.TimeoutExpired)) else "error"
+    number = error_number(getattr(error, "errno", None),
+                          {errno.EACCES, errno.EADDRINUSE, errno.ECONNRESET, errno.EEXIST,
+                           errno.ENOENT, errno.ENOTEMPTY, errno.EPERM, errno.EPIPE, errno.ETIMEDOUT})
+    windows = error_number(getattr(error, "winerror", None), {2, 3, 5, 6, 32, 33, 145, 183, 995,
+                                                             10013, 10048, 10054})
+    role = "secondary" if secondary else "primary"
+    print(f"FAIL: phase seven trust check stage={stage} role={role} outcome={outcome} "
+          f"class={error_class} errno={number} winerror={windows}", file=sys.stderr)
+    if type(error) is ReceiptError:
+        print(f"Trust receipt rejected: {error}", file=sys.stderr)
+
+
+def run_checks(executable):
+    stage = "profile-setup"
+    primary = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="rustriva-trust-") as directory:
+            try:
+                sandbox = isolation.Sandbox(Path(directory).resolve())
+                for stage, verify in (("cli", verify_cli_modes), ("desktop", check_desktop),
+                                      ("agent", verify_agent), ("filter", verify_filter)):
+                    verify(executable, sandbox)
+            except Exception as error:
+                primary = error
+                report_failure(stage, error)
+                raise
+            finally:
+                stage = "profile-cleanup"
+    except Exception as error:
+        if error is not primary:
+            report_failure(stage, error, secondary=primary is not None)
+        return False
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
     args = parser.parse_args()
-    executable = args.executable.resolve()
-    require(sys.platform in ("win32", "darwin"), "Expected Windows or macOS")
-    require(executable.is_file(), "Missing browser executable")
-    digest = binary_sha256(executable)
+    try:
+        executable = args.executable.resolve()
+        require(sys.platform in ("win32", "darwin"), "Expected Windows or macOS")
+        require(executable.is_file(), "Missing browser executable")
+        digest = binary_sha256(executable)
+    except Exception as error:
+        report_failure("preflight", error)
+        return 1
     print(f"Native target {sys.platform} {platform.machine()} sha256={digest}")
-    with tempfile.TemporaryDirectory(prefix="rustriva-trust-") as directory:
-        sandbox = isolation.Sandbox(Path(directory).resolve())
-        verify_cli_modes(executable, sandbox)
-        check_desktop(executable, sandbox)
-        verify_agent(executable, sandbox)
-        verify_filter(executable, sandbox)
-    require(binary_sha256(executable) == digest, "Browser executable changed during the check")
+    if not run_checks(executable):
+        return 1
+    try:
+        require(binary_sha256(executable) == digest, "Browser executable changed during the check")
+    except Exception as error:
+        report_failure("binary-readback", error)
+        return 1
     print("UNVERIFIED: live grant and revocation, hardware access, packaged host acceptance")
     print("PASS: scoped phase seven trust negative controls")
+    return 0
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except (asyncio.TimeoutError, subprocess.TimeoutExpired):
-        sys.exit("FAIL: phase seven trust check timed out")
-    except isolation.IsolationError as error:
-        sys.exit(f"FAIL: {error}")
-    except Exception as error:
-        sys.exit(f"FAIL: phase seven trust check error ({type(error).__name__})")
+    sys.exit(main())
