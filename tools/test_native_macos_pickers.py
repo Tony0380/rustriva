@@ -88,6 +88,24 @@ class CapabilityTests(unittest.TestCase):
                 with self.assertRaisesRegex(pickers.Failure, f"^{label} fixture-stage=panel-requested$"):
                     pickers.controller_action("compiled", "appkit-control-complete", "control")
 
+    def test_activation_key_window_and_panel_failures_are_distinct(self):
+        cases = {
+            "initial-activation": "window-ready",
+            "initial-foreground": "window-ready",
+            "initial-key-window": "window-ready",
+            "panel-authorization": "key-window-ready",
+            "panel-foreground-lost": "panel-requested",
+            "foreground-lost": "panel-visible",
+        }
+        for reason, stage in cases.items():
+            label = f"appkit-open-accept-{reason} fixture-stage={stage}"
+            result = process(1, label.replace(" fixture-stage", "\nfixture-stage"))
+            with (self.subTest(stage=stage, reason=reason),
+                  patch.object(pickers, "command", return_value=result)):
+                with self.assertRaisesRegex(pickers.Failure, f"^{label}$"):
+                    pickers.controller_action("compiled", "appkit-control-complete", "control")
+
+
 class TrafficTests(unittest.TestCase):
     def test_anonymous_worker_and_wrong_traffic(self):
         headers = Message()

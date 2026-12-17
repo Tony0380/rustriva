@@ -23,6 +23,7 @@ CONTROLLER = "tools/macos-picker-controller.swift"
 BLOCKED = {"aqua-unavailable", "accessibility-unavailable", "targeted-input-unavailable"}
 FAILURES = {"isolation", "launch", "foreground-lost", "window", "sheet", "control",
             "timeout", "action", "result", "cleanup", "initial-activation", "initial-foreground",
+            "initial-key-window", "panel-authorization", "panel-foreground-lost",
             "native-process-unavailable", "native-executable-unavailable", "native-executable-mismatch",
             "native-creation-changed", "app-not-registered", "app-executable-unavailable",
             "app-executable-mismatch", "app-launch-date-lost", "app-launch-date-changed",
@@ -32,7 +33,7 @@ FAILURES = {"isolation", "launch", "foreground-lost", "window", "sheet", "contro
 APPKIT_FAILURES = {f"appkit-{panel}-{choice}-{reason}" for panel in ("open", "save")
                    for choice in ("accept", "cancel") for reason in FAILURES}
 APPKIT_STAGES = {"fixture-stage=started", "fixture-stage=window-ready",
-                 "fixture-stage=panel-requested", "fixture-stage=panel-visible"}
+                 "fixture-stage=key-window-ready", "fixture-stage=panel-requested", "fixture-stage=panel-visible"}
 LOCALES = ("en", "it")
 BODY = "Rustriva native picker: café.\n".encode()
 SENTINEL = b"Rustriva owned replacement sentinel\n"

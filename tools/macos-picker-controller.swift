@@ -25,6 +25,9 @@ private enum Stop: String, Error {
     case foregroundLost = "foreground-lost"
     case initialActivation = "initial-activation"
     case initialForeground = "initial-foreground"
+    case initialKeyWindow = "initial-key-window"
+    case panelAuthorization = "panel-authorization"
+    case panelForegroundLost = "panel-foreground-lost"
     case collisionUnverified = "collision-unverified"
 }
 
@@ -37,6 +40,11 @@ private enum FixtureExit: Int32 {
     case activation
     case sheet
     case result
+    case foreground
+    case keyWindow
+    case authorization
+    case openingForeground
+    case lostForeground
 
     var reason: Stop {
         switch self {
@@ -48,6 +56,11 @@ private enum FixtureExit: Int32 {
         case .window: return .window
         case .activation: return .initialActivation
         case .sheet: return .sheet
+        case .foreground: return .initialForeground
+        case .keyWindow: return .initialKeyWindow
+        case .authorization: return .panelAuthorization
+        case .openingForeground: return .panelForegroundLost
+        case .lostForeground: return .foregroundLost
         }
     }
 
@@ -57,6 +70,11 @@ private enum FixtureExit: Int32 {
         case .window: self = .window
         case .initialActivation: self = .activation
         case .sheet: self = .sheet
+        case .initialForeground: self = .foreground
+        case .initialKeyWindow: self = .keyWindow
+        case .panelAuthorization: self = .authorization
+        case .panelForegroundLost: self = .openingForeground
+        case .foregroundLost: self = .lostForeground
         default: self = .result
         }
     }
@@ -65,6 +83,7 @@ private enum FixtureExit: Int32 {
 private enum FixtureStage: String, CaseIterable {
     case started
     case windowReady = "window-ready"
+    case keyWindowReady = "key-window-ready"
     case panelRequested = "panel-requested"
     case panelVisible = "panel-visible"
 
@@ -74,7 +93,7 @@ private enum FixtureStage: String, CaseIterable {
 
     static func last(_ pipe: Pipe) -> FixtureStage? {
         try? pipe.fileHandleForWriting.close()
-        guard let bytes = try? pipe.fileHandleForReading.read(upToCount: 64),
+        guard let bytes = try? pipe.fileHandleForReading.read(upToCount: 128),
               let text = String(data: bytes, encoding: .ascii),
               text.hasSuffix("\n") else { return nil }
         let announced = text.split(separator: "\n").map(String.init)
@@ -168,6 +187,20 @@ private func beforeInput() throws {
     try require(CGPreflightPostEventAccess(), .targetedInputUnavailable)
 }
 
+private func markPanelGate(_ url: URL) throws {
+    let result = url.withUnsafeFileSystemRepresentation { path in
+        path.map { mkdir($0, mode_t(0o700)) } ?? -1
+    }
+    try require(result == 0, .panelAuthorization)
+}
+
+private func hasPanelGate(_ url: URL) throws -> Bool {
+    guard FileManager.default.fileExists(atPath: url.path) else { return false }
+    let marker = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+    try require(marker?.isDirectory == true && marker?.isSymbolicLink == false, .panelAuthorization)
+    return true
+}
+
 private func until<T>(_ limit: Double, _ failure: Stop, _ get: () throws -> T?) throws -> T {
     let deadline = ProcessInfo.processInfo.systemUptime + limit
     repeat {
@@ -243,6 +276,7 @@ private final class UI {
     let fixture: Bool
     private var creation: Creation?
     private var appLaunchDate: Date?
+    private var awaitingFixturePanel = false
 
     init(process: Process, executable: URL, file: FileHandle, image: FileIdentity, fixture: Bool) {
         self.process = process
@@ -316,9 +350,42 @@ private final class UI {
         }
     }
 
+    func frontmost() throws -> Bool {
+        guard let running = try runningApp() else { throw Stop.launch }
+        return running.isActive && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+    }
+
     func foreground() throws {
-        guard try runningApp() != nil else { throw Stop.launch }
-        try require(NSWorkspace.shared.frontmostApplication?.processIdentifier == pid, .foregroundLost)
+        try require(try frontmost(), awaitingFixturePanel ? .panelForegroundLost : .foregroundLost)
+    }
+
+    func exactKeyWindow(_ window: AXUIElement) -> Bool {
+        guard let focused = reference(app, kAXFocusedWindowAttribute) else { return false }
+        return CFEqual(focused, window) && below(focused, window)
+    }
+
+    func authorizeFixturePanel(_ gate: URL, window: AXUIElement) throws {
+        _ = try until(3, .initialKeyWindow) {
+            try foreground()
+            return exactKeyWindow(window) ? true : nil as Bool?
+        }
+        try beforeInput()
+        try require(try attachedSheets(window).isEmpty, .sheet)
+        try require(exactKeyWindow(window), .initialKeyWindow)
+        try foreground()
+        awaitingFixturePanel = true
+        do {
+            // The fresh private directory appears atomically to the waiting fixture.
+            try markPanelGate(gate)
+        } catch {
+            if !process.isRunning { throw exitFailure() }
+            throw Stop.panelAuthorization
+        }
+        let attached = gate.appendingPathComponent("attached")
+        _ = try until(5, .sheet) {
+            try foreground()
+            return try hasPanelGate(attached) ? true : nil as Bool?
+        }
     }
 
     func focusedWindow(_ window: AXUIElement) throws {
@@ -498,6 +565,7 @@ private final class UI {
     func dialog(_ message: String, window: AXUIElement, path: URL?, saving: Bool,
                 replacing: Bool = false) throws {
         let sheet = try panel(message, window: window)
+        awaitingFixturePanel = false
         if let path {
             try folder(path.deletingLastPathComponent(), panel: sheet, window: window)
             if saving {
@@ -575,6 +643,7 @@ private final class UI {
 }
 
 private func controlled(_ executable: URL, _ args: [String], home: String?, stagePipe: Pipe? = nil,
+                        panelGate: URL? = nil,
                         _ work: (UI, AXUIElement) throws -> Void) throws {
     try beforeInput()
     let file = try FileHandle(forReadingFrom: executable)
@@ -606,21 +675,24 @@ private func controlled(_ executable: URL, _ args: [String], home: String?, stag
         }
     }
     let ui = UI(process: child, executable: executable, file: file, image: image, fixture: stagePipe != nil)
-    let running = try ui.readyApp()
+    _ = try ui.readyApp()
     try require(AXUIElementSetMessagingTimeout(ui.app, 1) == .success, .action)
     let window = try ui.readyWindow()
     try beforeInput()
     // Give only the freshly launched, attributed app its initial activation.
     // After that point any foreground loss vetoes input rather than restoring it.
-    if home != nil && NSWorkspace.shared.frontmostApplication?.processIdentifier != ui.pid {
-        guard try ui.runningApp() != nil else { throw Stop.launch }
+    if try !ui.frontmost() {
+        guard let running = try ui.runningApp() else { throw Stop.launch }
         try require(running.activate(options: []), .initialActivation)
     }
     _ = try until(5, .initialForeground) {
-        guard try ui.runningApp() != nil else { throw Stop.launch }
-        return NSWorkspace.shared.frontmostApplication?.processIdentifier == ui.pid ? true : nil as Bool?
+        try ui.frontmost() ? true : nil as Bool?
     }
-    try ui.focusedWindow(window)
+    if let panelGate {
+        try ui.authorizeFixturePanel(panelGate, window: window)
+    } else {
+        try ui.focusedWindow(window)
+    }
     try work(ui, window)
     try require(!child.isRunning, .cleanup)
 }
@@ -629,6 +701,8 @@ private let controlMessage = "Rustriva native picker control"
 
 private final class FixtureWindow: NSObject, NSWindowDelegate {
     var status = FixtureExit.result.rawValue
+    var windowKey = false
+    var panelAttached = false
 
     func windowWillClose(_ notification: Notification) { exit(status) }
 }
@@ -646,7 +720,7 @@ private func observeFixture(_ deadline: TimeInterval, _ error: FixtureExit,
     }
 }
 
-private func helper(_ mode: String, expecting: URL?, folder: URL) throws {
+private func helper(_ mode: String, expecting: URL?, folder: URL, gate: URL) throws {
     FixtureStage.started.report()
     let app = NSApplication.shared
     if app.activationPolicy() != .regular {
@@ -663,31 +737,72 @@ private func helper(_ mode: String, expecting: URL?, folder: URL) throws {
     panel.message = controlMessage
     panel.directoryURL = folder
     if mode == "save" { panel.nameFieldStringValue = "initial.txt" }
+    func frontmost() -> Bool {
+        app.isActive && NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid()
+    }
+    func keyWindow() -> Bool {
+        window.isVisible && !window.isMiniaturized && window.isKeyWindow && app.keyWindow === window
+    }
+    func openPanel() {
+        do { try aqua() } catch { exit(FixtureExit.aqua.rawValue) }
+        guard frontmost() else { exit(FixtureExit.openingForeground.rawValue) }
+        guard keyWindow() else { exit(FixtureExit.keyWindow.rawValue) }
+        guard window.attachedSheet == nil && !panel.isVisible else { exit(FixtureExit.sheet.rawValue) }
+        FixtureStage.panelRequested.report()
+        panel.beginSheetModal(for: window) { answer in
+            if let expecting {
+                if answer == .OK {
+                    owner.status = panel.url?.standardizedFileURL == expecting.standardizedFileURL
+                        ? 0 : FixtureExit.wrongFile.rawValue
+                } else if answer == .cancel {
+                    owner.status = FixtureExit.unexpectedCancel.rawValue
+                }
+            } else if answer == .cancel {
+                owner.status = 0
+            } else if answer == .OK {
+                owner.status = FixtureExit.unexpectedAccept.rawValue
+            }
+        }
+        observeFixture(ProcessInfo.processInfo.systemUptime + 3, .sheet, {
+            guard frontmost() else { exit(FixtureExit.openingForeground.rawValue) }
+            return window.attachedSheet === panel && panel.sheetParent === window && panel.isVisible
+        }) {
+            do { try markPanelGate(gate.appendingPathComponent("attached")) }
+            catch { exit(FixtureExit.authorization.rawValue) }
+            owner.panelAttached = true
+            FixtureStage.panelVisible.report()
+        }
+    }
+    func waitForController() {
+        observeFixture(ProcessInfo.processInfo.systemUptime + 5, .authorization, {
+            guard frontmost() else { exit(FixtureExit.openingForeground.rawValue) }
+            guard keyWindow() else { exit(FixtureExit.keyWindow.rawValue) }
+            do { return try hasPanelGate(gate) }
+            catch { exit(FixtureExit.authorization.rawValue) }
+        }, openPanel)
+    }
     DispatchQueue.main.async {
-        window.makeKeyAndOrderFront(nil)
+        window.orderFront(nil)
         observeFixture(ProcessInfo.processInfo.systemUptime + 3, .window,
                        { window.isVisible && !window.isMiniaturized }) {
             do { try aqua() } catch { exit(FixtureExit.aqua.rawValue) }
             FixtureStage.windowReady.report()
-            app.activate()
-            FixtureStage.panelRequested.report()
-            panel.beginSheetModal(for: window) { answer in
-                if let expecting {
-                    if answer == .OK {
-                        owner.status = panel.url?.standardizedFileURL == expecting.standardizedFileURL
-                            ? 0 : FixtureExit.wrongFile.rawValue
-                    } else if answer == .cancel {
-                        owner.status = FixtureExit.unexpectedCancel.rawValue
-                    }
-                } else if answer == .cancel {
-                    owner.status = 0
-                } else if answer == .OK {
-                    owner.status = FixtureExit.unexpectedAccept.rawValue
+            observeFixture(ProcessInfo.processInfo.systemUptime + 12, .foreground, frontmost) {
+                _ = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification,
+                                                           object: app, queue: .main) { _ in
+                    let reason: FixtureExit = owner.windowKey && !owner.panelAttached
+                        ? .openingForeground : .lostForeground
+                    exit(reason.rawValue)
                 }
-            }
-            observeFixture(ProcessInfo.processInfo.systemUptime + 3, .sheet,
-                           { window.attachedSheet === panel && panel.isVisible }) {
-                FixtureStage.panelVisible.report()
+                window.makeKey()
+                observeFixture(ProcessInfo.processInfo.systemUptime + 3, .keyWindow, {
+                    guard frontmost() else { exit(FixtureExit.lostForeground.rawValue) }
+                    return keyWindow()
+                }) {
+                    owner.windowKey = true
+                    FixtureStage.keyWindowReady.report()
+                    waitForController()
+                }
             }
         }
     }
@@ -699,11 +814,14 @@ private func positiveControl(_ fixture: URL, workspace: URL) throws {
     let input = workspace.appendingPathComponent("control-input.txt")
     let output = workspace.appendingPathComponent("control-output.txt")
     let cases: [(String, URL?)] = [("open", input), ("open", nil), ("save", output), ("save", nil)]
-    for (mode, file) in cases {
-        let args = ["helper", mode, workspace.path, file?.path ?? "-"]
+    for (index, test) in cases.enumerated() {
+        let (mode, file) = test
+        let gate = workspace.deletingLastPathComponent().appendingPathComponent("panel-permit-\(index)")
+        try require(!FileManager.default.fileExists(atPath: gate.path), .isolation)
+        let args = ["helper", mode, workspace.path, file?.path ?? "-", gate.path]
         let stagePipe = Pipe()
         do {
-            try controlled(fixture, args, home: nil, stagePipe: stagePipe) { ui, window in
+            try controlled(fixture, args, home: nil, stagePipe: stagePipe, panelGate: gate) { ui, window in
                 try ui.dialog(controlMessage, window: window, path: file, saving: mode == "save")
                 try ui.close(window)
             }
@@ -792,8 +910,9 @@ private func run() throws {
     case "preflight" where args.count == 1:
         try beforeInput()
         print("ready")
-    case "helper" where args.count == 4 && ["open", "save"].contains(args[1]):
-        try helper(args[1], expecting: args[3] == "-" ? nil : url(args[3]), folder: url(args[2]))
+    case "helper" where args.count == 5 && ["open", "save"].contains(args[1]):
+        try helper(args[1], expecting: args[3] == "-" ? nil : url(args[3]),
+                   folder: url(args[2]), gate: url(args[4]))
     case "control" where args.count == 3:
         try positiveControl(url(args[1]), workspace: url(args[2]))
         print("appkit-control-complete")
