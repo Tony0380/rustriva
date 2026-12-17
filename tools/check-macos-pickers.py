@@ -28,20 +28,25 @@ FAILURES = {"isolation", "launch", "foreground-lost", "window", "sheet", "contro
             "native-creation-changed", "app-not-registered", "app-executable-unavailable",
             "app-executable-mismatch", "app-launch-date-lost", "app-launch-date-changed",
             "process-exited", "fixture-signal",
-            "unexpected-fixture-file", "unexpected-fixture-cancel", "unexpected-fixture-accept",
+            "unexpected-fixture-file", "unexpected-fixture-cancel", "unexpected-fixture-accept", "fixture-folder",
+            "folder-recipient", "folder-no-transition", "folder-focus-unchanged", "folder-outside-scope",
+            "folder-selector-ambiguous",
             "collision-unverified", *BLOCKED}
 APPKIT_FAILURES = {f"appkit-{panel}-{choice}-{reason}" for panel in ("open", "save")
-                   for choice in ("accept", "cancel") for reason in FAILURES}
+                   for choice in ("accept", "cancel", "move") for reason in FAILURES}
 APPKIT_STAGES = {"fixture-stage=started", "fixture-stage=window-ready",
                  "fixture-stage=key-window-ready", "fixture-stage=panel-requested", "fixture-stage=panel-visible",
                  "fixture-stage=panel-responded", "fixture-stage=window-closed"}
-APPKIT_CASES = ("open-cancel", "save-cancel", "open-accept", "save-accept")
+APPKIT_CASES = ("open-cancel", "save-cancel", "open-accept", "save-accept", "open-move", "save-move")
 APPKIT_PROGRESS = tuple(f"appkit-{case}-complete" for case in APPKIT_CASES)
 PICKER_OBSERVATION = re.compile(
     r"picker-stage=(initial-focus|folder-shortcut|folder-selector|folder-confirm|folder-location|"
     r"file-selection|final-button|panel-dismissal|close-window) "
     r"role=(absent|sheet|window|overlay|text-field|combo-box|row|cell|item|button|list|path|other) "
-    r"scope=(absent|owned|outside) count=[012](?: ax=(success|unavailable|unsupported|denied|failed|other))?"
+    r"scope=(absent|owned|outside) count=[012]"
+    r"(?:(?P<ax> ax=(?:success|unavailable|unsupported|denied|failed|other))|"
+    r"(?P<nav> tree=(?:same|changed) focus=(?:same|changed|absent|outside) fields=[012]"
+    r" overlays=[012] recipient=(?:owned|other|unread)))?"
 )
 LOCALES = ("en", "it")
 BODY = "Rustriva native picker: café.\n".encode()
@@ -132,7 +137,9 @@ def picker_details(details):
         return True
     observation = PICKER_OBSERVATION.fullmatch(details[0])
     return (len(details) == 1 and observation is not None
-            and (observation[4] is None or observation[1] == "close-window"))
+            and (observation["ax"] is None or observation[1] == "close-window")
+            and (observation["nav"] is None or observation[1] in
+                 {"initial-focus", "folder-shortcut", "folder-selector", "folder-confirm"}))
 
 
 def appkit_fixture(controller, work):
@@ -366,10 +373,15 @@ def exercise(controller, binary, work):
         files = control / "files"
         files.mkdir()
         (files / "control-input.txt").write_bytes(SENTINEL)
+        moved = files / "moved"
+        moved.mkdir()
+        (moved / "control-input.txt").write_bytes(SENTINEL)
         controller_action(controller, "appkit-control-complete", "control", fixture, files)
-        require({p.name for p in files.iterdir()} == {"control-input.txt"}
-                and (files / "control-input.txt").read_bytes() == SENTINEL, "control-state")
-        print("PASS: AppKit Open and Save accept and cancel control", flush=True)
+        require({p.name for p in files.iterdir()} == {"control-input.txt", "moved"}
+                and {p.name for p in moved.iterdir()} == {"control-input.txt"}
+                and (files / "control-input.txt").read_bytes() == SENTINEL
+                and (moved / "control-input.txt").read_bytes() == SENTINEL, "control-state")
+        print("PASS: AppKit Open and Save, cancellation, initial folder and changed folder", flush=True)
 
     def driver(home, path, locale, route, mode, url):
         require(digest(binary) == original and digest(controller) == driver_hash, "native-binary-changed")

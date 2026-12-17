@@ -29,6 +29,12 @@ private enum Stop: String, Error {
     case panelAuthorization = "panel-authorization"
     case panelForegroundLost = "panel-foreground-lost"
     case fixtureCloseHandshake = "fixture-close-handshake"
+    case folderRecipient = "folder-recipient"
+    case folderNoTransition = "folder-no-transition"
+    case folderFocusUnchanged = "folder-focus-unchanged"
+    case folderOutsideScope = "folder-outside-scope"
+    case folderSelectorAmbiguous = "folder-selector-ambiguous"
+    case fixtureFolder = "fixture-folder"
     case collisionUnverified = "collision-unverified"
 }
 
@@ -47,6 +53,7 @@ private enum FixtureExit: Int32 {
     case openingForeground
     case lostForeground
     case closeHandshake
+    case initialFolder
 
     var reason: Stop {
         switch self {
@@ -64,6 +71,7 @@ private enum FixtureExit: Int32 {
         case .openingForeground: return .panelForegroundLost
         case .lostForeground: return .foregroundLost
         case .closeHandshake: return .fixtureCloseHandshake
+        case .initialFolder: return .fixtureFolder
         }
     }
 
@@ -79,6 +87,7 @@ private enum FixtureExit: Int32 {
         case .panelForegroundLost: self = .openingForeground
         case .foregroundLost: self = .lostForeground
         case .fixtureCloseHandshake: self = .closeHandshake
+        case .fixtureFolder: self = .initialFolder
         default: self = .result
         }
     }
@@ -151,10 +160,36 @@ private struct PickerObservation {
     let scope: String
     let count: Int
     let ax: CloseAXResult?
+    let navigation: FolderNavigation?
 
     var status: String {
         "picker-stage=\(stage.rawValue) role=\(role) scope=\(scope) count=\(count)"
             + (ax.map { " ax=\($0.rawValue)" } ?? "")
+            + (navigation.map { " \($0.status)" } ?? "")
+    }
+}
+
+private enum AXRecipient: String {
+    case owned, other, unread
+}
+
+private struct FolderNavigation {
+    enum Focus: String { case same, changed, absent, outside }
+    let treeChanged: Bool
+    let focus: Focus
+    let fields: Int
+    let overlays: Int
+    let recipient: AXRecipient
+
+    var status: String {
+        "tree=\(treeChanged ? "changed" : "same") focus=\(focus.rawValue) fields=\(min(2, fields))"
+            + " overlays=\(min(2, overlays)) recipient=\(recipient.rawValue)"
+    }
+
+    var rejection: Stop {
+        if focus == .outside { return .folderOutsideScope }
+        if focus == .same { return treeChanged ? .folderFocusUnchanged : .folderNoTransition }
+        return .folderSelectorAmbiguous
     }
 }
 
@@ -490,7 +525,8 @@ private final class UI {
 
     func click(_ root: AXUIElement, _ control: AXUIElement, _ window: AXUIElement) throws {
         try focusedWindow(window)
-        try require(below(root, window) && below(control, root)
+        try require(recipient(window) == .owned && recipient(root) == .owned && recipient(control) == .owned
+                    && below(root, window) && below(control, root)
                     && value(control, kAXEnabledAttribute) as? Bool == true, .control)
         try require(AXUIElementPerformAction(control, kAXPressAction as CFString) == .success, .action)
     }
@@ -538,7 +574,7 @@ private final class UI {
     }
 
     private func observePicker(_ stage: PickerStage, _ element: AXUIElement?,
-                               in sheet: AXUIElement, count: Int, ax: CloseAXResult? = nil) {
+                               in sheet: AXUIElement, count: Int, navigation: FolderNavigation? = nil) {
         let role: String
         switch element.flatMap({ string($0, kAXRoleAttribute) }) {
         case "AXSheet": role = "sheet"
@@ -556,13 +592,23 @@ private final class UI {
         default: role = "other"
         }
         let scope = element.map { below($0, sheet) ? "owned" : "outside" } ?? "absent"
-        pickerObservation = PickerObservation(stage: stage, role: role, scope: scope, count: min(2, count), ax: ax)
+        pickerObservation = PickerObservation(stage: stage, role: role, scope: scope, count: min(2, count),
+                                              ax: nil, navigation: navigation)
+    }
+
+    private func recipient(_ element: AXUIElement?) -> AXRecipient {
+        guard let element else { return .unread }
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(element, &owner) == .success && owner > 0 else { return .unread }
+        return owner == pid ? .owned : .other
     }
 
     func send(_ key: CGKeyCode, flags: CGEventFlags = [], focused: AXUIElement,
               within root: AXUIElement, window: AXUIElement) throws {
         try focusedWindow(window)
         try require(CGPreflightPostEventAccess(), .targetedInputUnavailable)
+        try require(recipient(window) == .owned && recipient(root) == .owned && recipient(focused) == .owned,
+                    .folderRecipient)
         try require(below(root, window) && below(focused, root)
                     && reference(app, kAXFocusedUIElementAttribute).map { CFEqual($0, focused) } == true,
                     .control)
@@ -578,6 +624,7 @@ private final class UI {
 
     func set(_ text: String, on field: AXUIElement, in root: AXUIElement) throws {
         try foreground()
+        try require(recipient(root) == .owned && recipient(field) == .owned, .folderRecipient)
         try require(below(field, root)
                     && reference(app, kAXFocusedUIElementAttribute).map { CFEqual($0, field) } == true, .control)
         try require(settable(field, kAXValueAttribute), .control)
@@ -589,57 +636,90 @@ private final class UI {
         let focused: AXUIElement = try until(3, .control) {
             try samePanel(sheet, window: window)
             let current = reference(app, kAXFocusedUIElementAttribute)
-            observePicker(.initialFocus, current, in: sheet, count: current == nil ? 0 : 1)
+            let owner = recipient(current)
+            let scope = FolderNavigation(treeChanged: false, focus: current == nil ? .absent : .same,
+                                         fields: 0, overlays: 0, recipient: owner)
+            observePicker(.initialFocus, owner == .owned ? current : nil, in: sheet,
+                          count: current == nil ? 0 : 1, navigation: scope)
+            if current != nil { try require(owner == .owned, .folderRecipient) }
             guard let current, below(current, sheet) else { return nil }
             return current
         }
         func editable(_ element: AXUIElement) -> Bool {
-            [kAXTextFieldRole, kAXComboBoxRole].contains(string(element, kAXRoleAttribute) ?? "")
+            recipient(element) == .owned
+                && [kAXTextFieldRole, kAXComboBoxRole].contains(string(element, kAXRoleAttribute) ?? "")
                 && settable(element, kAXValueAttribute)
         }
-        let existingFields = try descendants(sheet).filter(editable)
-        observePicker(.folderShortcut, focused, in: sheet, count: 1)
+        let overlayRoles = [kAXSheetRole, "AXPopover", "AXDialog"]
+        func overlay(_ element: AXUIElement) -> Bool {
+            recipient(element) == .owned && overlayRoles.contains(string(element, kAXRoleAttribute) ?? "")
+        }
+        let prior = try descendants(sheet)
+        let previousWindows = elements(app, kAXWindowsAttribute)
+        var progress = FolderNavigation(treeChanged: false, focus: .same, fields: 0, overlays: 0,
+                                        recipient: recipient(focused))
+        observePicker(.folderShortcut, focused, in: sheet, count: 1, navigation: progress)
         try send(5, flags: [.maskCommand, .maskShift], focused: focused, within: sheet, window: window)
-        let input: (AXUIElement, AXUIElement) = try until(6, .control) {
-            try samePanel(sheet, window: window)
-            let candidate = reference(app, kAXFocusedUIElementAttribute)
-            observePicker(.folderSelector, candidate, in: sheet, count: candidate == nil ? 0 : 1)
-            guard let field = candidate, editable(field), below(field, sheet),
-                  !CFEqual(field, focused),
-                  !existingFields.contains(where: { CFEqual(field, $0) }) else { return nil }
-            var ancestor = reference(field, kAXParentAttribute)
-            for _ in 0..<12 {
-                guard let node = ancestor else { return nil }
-                if CFEqual(node, sheet) {
-                    // Some panels expose the new selector inline under the original sheet.
-                    let newFields = try descendants(sheet).filter { element in
-                        editable(element) && !existingFields.contains(where: { old in CFEqual(element, old) })
-                    }
-                    observePicker(.folderSelector, field, in: sheet, count: newFields.count)
-                    return newFields.count == 1 && CFEqual(newFields[0], field) ? (field, sheet) : nil
+        let input: (AXUIElement, AXUIElement)
+        do {
+            input = try until(6, .folderSelectorAmbiguous) {
+                try samePanel(sheet, window: window)
+                let candidate = reference(app, kAXFocusedUIElementAttribute)
+                let owner = recipient(candidate)
+                let now = try descendants(sheet)
+                // Compare exact AX objects in their observed order. No labels or paths are logged.
+                let treeChanged = now.count != prior.count || !zip(now, prior).allSatisfy { CFEqual($0.0, $0.1) }
+                let additions = now.filter { element in !prior.contains { CFEqual($0, element) } }
+                let fields = additions.filter { editable($0) && below($0, sheet) }
+                let overlays = additions.filter { overlay($0) && below($0, sheet) }
+                let outside = elements(app, kAXWindowsAttribute).contains { element in
+                    !previousWindows.contains { CFEqual($0, element) } && !below(element, sheet)
                 }
-                if [kAXSheetRole, "AXPopover", "AXDialog"].contains(string(node, kAXRoleAttribute) ?? "") {
-                    return (field, node)
+                let focus: FolderNavigation.Focus
+                if outside || candidate.map({ owner != .owned || !below($0, sheet) }) == true {
+                    focus = .outside
+                } else if let candidate {
+                    focus = CFEqual(candidate, focused) ? .same : .changed
+                } else {
+                    focus = .absent
                 }
-                ancestor = reference(node, kAXParentAttribute)
+                progress = FolderNavigation(treeChanged: treeChanged, focus: focus, fields: fields.count,
+                                            overlays: overlays.count, recipient: owner)
+                observePicker(.folderSelector, owner == .owned && focus != .outside ? candidate : nil, in: sheet,
+                              count: candidate == nil ? 0 : 1, navigation: progress)
+                try require(focus != .outside, .folderOutsideScope)
+                guard let field = candidate, focus == .changed, fields.contains(where: { CFEqual(field, $0) })
+                else { return nil }
+                let containers = overlays.filter { below(field, $0) }
+                try require(containers.count <= 1, .folderSelectorAmbiguous)
+                if let container = containers.first {
+                    try require(fields.filter { below($0, container) }.count == 1, .folderSelectorAmbiguous)
+                    return (field, container)
+                }
+                // The inline form needs a single newly exposed field in the same sheet.
+                return fields.count == 1 && overlays.isEmpty ? (field, sheet) : nil
             }
-            return nil
+        } catch Stop.folderSelectorAmbiguous {
+            throw progress.rejection
         }
         try set(path.path, on: input.0, in: input.1)
-        observePicker(.folderConfirm, input.0, in: sheet, count: 1)
+        observePicker(.folderConfirm, input.0, in: sheet, count: 1, navigation: progress)
         try send(36, focused: input.0, within: input.1, window: window)
         _ = try until(6, .sheet) {
             try samePanel(sheet, window: window)
             let current = reference(app, kAXFocusedUIElementAttribute)
-            observePicker(.folderConfirm, current, in: sheet, count: current == nil ? 0 : 1)
-            guard let current, below(current, sheet), !below(current, input.0) else { return nil as Bool? }
+            let owner = recipient(current)
+            observePicker(.folderConfirm, owner == .owned ? current : nil, in: sheet,
+                          count: current == nil ? 0 : 1, navigation: progress)
+            guard let current, owner == .owned, below(current, sheet), !below(current, input.0)
+            else { return nil as Bool? }
             if !CFEqual(input.1, sheet) { return !below(current, input.1) ? true : nil as Bool? }
             let closed = try !descendants(sheet).contains { CFEqual($0, input.0) }
             return closed ? true : nil as Bool?
         }
     }
 
-    private func visibleFolder(_ sheet: AXUIElement, _ expected: URL) throws -> Bool {
+    private func visibleFolder(_ sheet: AXUIElement) throws -> String? {
         let pathControls = try descendants(sheet).filter {
             string($0, kAXRoleAttribute) == "AXPathControl" && below($0, sheet)
         }
@@ -647,12 +727,15 @@ private final class UI {
             [fileURL($0, kAXURLAttribute), fileURL($0, kAXDocumentAttribute)].compactMap { $0?.path }
         })
         observePicker(.folderLocation, pathControls.first ?? sheet, in: sheet, count: paths.count)
-        try require(paths.isEmpty || paths == [expected.path], .control)
-        return paths == [expected.path]
+        try require(paths.count <= 1, .control)
+        return paths.first
     }
 
     private func fileItem(_ path: URL, in sheet: AXUIElement) throws -> AXUIElement? {
-        let folderKnown = try visibleFolder(sheet, path.deletingLastPathComponent())
+        let directory = path.deletingLastPathComponent().path
+        let presented = try visibleFolder(sheet)
+        if let presented, presented != directory { return nil }
+        let folderKnown = presented == directory
         let itemRoles = [kAXRowRole, kAXCellRole, "AXIcon", "AXListItem"]
         func itemMatches(_ item: AXUIElement) throws -> Bool {
             let labels = try descendants(item).filter { below($0, item) }
@@ -701,9 +784,11 @@ private final class UI {
         }
         try samePanel(sheet, window: window)
         try focusedWindow(window)
+        try require(recipient(sheet) == .owned && recipient(item) == .owned, .folderRecipient)
         try require(try fileItem(path, in: sheet).map { CFEqual($0, item) } == true, .control)
         let selection = SelectedFile(item: item, owner: selectionOwner(item, in: sheet))
         if let (container, attribute) = selection.owner {
+            try require(recipient(container) == .owned, .folderRecipient)
             try require(AXUIElementSetAttributeValue(container, attribute as CFString, [item] as CFArray)
                         == .success, .action)
         } else {
@@ -797,15 +882,28 @@ private final class UI {
     }
 
     func dialog(_ message: String, window: AXUIElement, path: URL?, saving: Bool,
-                replacing: Bool = false) throws {
+                replacing: Bool = false, changingDirectory: Bool = false) throws {
         let sheet = try panel(message, window: window)
         awaitingFixturePanel = false
         var selected: SelectedFile?
         var filename: AXUIElement?
         if let path {
-            try folder(path.deletingLastPathComponent(), panel: sheet, window: window)
+            let directory = path.deletingLastPathComponent()
+            let alreadyThere: Bool
+            if changingDirectory {
+                try require(try visibleFolder(sheet) != directory.path, .fixtureFolder)
+                alreadyThere = false
+            } else {
+                let matchingDirectory = try visibleFolder(sheet) == directory.path
+                if matchingDirectory || saving {
+                    alreadyThere = matchingDirectory
+                } else {
+                    alreadyThere = try fileItem(path, in: sheet) != nil
+                }
+            }
+            if !alreadyThere { try folder(directory, panel: sheet, window: window) }
             if saving {
-                try require(try visibleFolder(sheet, path.deletingLastPathComponent()), .control)
+                try require(try visibleFolder(sheet) == directory.path, .control)
                 let field = try saveName(sheet, window: window)
                 try set(path.lastPathComponent, on: field, in: sheet)
                 filename = field
@@ -828,7 +926,7 @@ private final class UI {
             try require(try selectedFile(selected, path: path, in: sheet), .control)
         }
         if let path, let filename {
-            try require(try visibleFolder(sheet, path.deletingLastPathComponent()), .control)
+            try require(try visibleFolder(sheet) == path.deletingLastPathComponent().path, .control)
             observePicker(.fileSelection, filename, in: sheet, count: 1)
             try require(below(filename, sheet) && string(filename, kAXValueAttribute) == path.lastPathComponent,
                         .control)
@@ -884,14 +982,15 @@ private final class UI {
         try require(attachedSheets(window).isEmpty, .sheet)
         let control = reference(window, kAXCloseButtonAttribute)
         observePicker(.closeWindow, control, in: window, count: control == nil ? 0 : 1)
-        guard let control, below(control, window), string(control, kAXRoleAttribute) == kAXButtonRole,
+        guard let control, recipient(window) == .owned, recipient(control) == .owned,
+              below(control, window), string(control, kAXRoleAttribute) == kAXButtonRole,
               value(control, kAXEnabledAttribute) as? Bool == true else { throw Stop.window }
         try markPanelGate(gate.appendingPathComponent("close-requested"))
         try focusedWindow(window)
         let action = CloseAXResult(AXUIElementPerformAction(control, kAXPressAction as CFString))
         // The returned code remains readable even if AppKit invalidated the AX element.
         pickerObservation = PickerObservation(stage: .closeWindow, role: "button", scope: "owned",
-                                              count: 1, ax: action)
+                                              count: 1, ax: action, navigation: nil)
         try require(action == .success, .action)
         _ = try until(5, .fixtureCloseHandshake) {
             // The acknowledged Close can remove the app from foreground. Retained
@@ -1073,6 +1172,10 @@ private func helper(_ mode: String, expecting: URL?, folder: URL, gate: URL) thr
             guard frontmost() else { exit(FixtureExit.openingForeground.rawValue) }
             return window.attachedSheet === panel && panel.sheetParent === window && panel.isVisible
         }) {
+            guard panel.directoryURL?.resolvingSymlinksInPath().standardizedFileURL.path
+                    == folder.standardizedFileURL.path else {
+                exit(FixtureExit.initialFolder.rawValue)
+            }
             do { try markPanelGate(gate.appendingPathComponent("attached")) }
             catch { exit(FixtureExit.authorization.rawValue) }
             owner.panelAttached = true
@@ -1121,17 +1224,25 @@ private func helper(_ mode: String, expecting: URL?, folder: URL, gate: URL) thr
 private func positiveControl(_ fixture: URL, workspace: URL) throws {
     let input = workspace.appendingPathComponent("control-input.txt")
     let output = workspace.appendingPathComponent("control-output.txt")
-    let cases: [(String, URL?)] = [("open", nil), ("save", nil), ("open", input), ("save", output)]
+    let otherFolder = workspace.appendingPathComponent("moved")
+    let otherInput = otherFolder.appendingPathComponent("control-input.txt")
+    let otherOutput = otherFolder.appendingPathComponent("control-output.txt")
+    let cases: [(String, URL?, Bool)] = [
+        ("open", nil, false), ("save", nil, false),
+        ("open", input, false), ("save", output, false),
+        ("open", otherInput, true), ("save", otherOutput, true),
+    ]
     for (index, test) in cases.enumerated() {
-        let (mode, file) = test
-        let selection = file == nil ? "cancel" : "accept"
+        let (mode, file, moving) = test
+        let selection = moving ? "move" : file == nil ? "cancel" : "accept"
         let gate = workspace.deletingLastPathComponent().appendingPathComponent("panel-permit-\(index)")
         try require(!FileManager.default.fileExists(atPath: gate.path), .isolation)
         let args = ["helper", mode, workspace.path, file?.path ?? "-", gate.path]
         let stagePipe = Pipe()
         do {
             try controlled(fixture, args, home: nil, stagePipe: stagePipe, panelGate: gate) { ui, window in
-                try ui.dialog(controlMessage, window: window, path: file, saving: mode == "save")
+                try ui.dialog(controlMessage, window: window, path: file, saving: mode == "save",
+                              changingDirectory: moving)
                 try ui.closeFixture(window, gate: gate)
             }
         } catch let reason as Stop {

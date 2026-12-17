@@ -105,13 +105,37 @@ class CapabilityTests(unittest.TestCase):
                 with self.assertRaisesRegex(pickers.Failure, f"^{label}$"):
                     pickers.controller_action("compiled", "appkit-control-complete", "control")
 
-    def test_requires_all_four_appkit_cases_in_order(self):
+    def test_requires_all_appkit_cases_in_order_including_changed_folder(self):
         complete = "appkit-control-complete"
         progress = list(pickers.APPKIT_PROGRESS)
         with patch.object(pickers, "command", return_value=process(0, "\n".join([*progress, complete]))):
             pickers.controller_action("compiled", complete, "control")
-        for attempted in ([], progress[:2], progress[1:], progress[::-1]):
+        for attempted in ([], progress[:2], progress[:4], progress[1:], progress[::-1]):
             with patch.object(pickers, "command", return_value=process(0, "\n".join([*attempted, complete]))):
+                with self.assertRaisesRegex(pickers.Failure, "^controller-process$"):
+                    pickers.controller_action("compiled", complete, "control")
+
+    def test_folder_transition_reports_separate_bounded_failures(self):
+        complete = "appkit-control-complete"
+        progress = pickers.APPKIT_PROGRESS[:4]
+        stage = "fixture-stage=panel-visible"
+        cases = {
+            "folder-no-transition": "tree=same focus=same fields=0 overlays=0 recipient=owned",
+            "folder-focus-unchanged": "tree=changed focus=same fields=1 overlays=1 recipient=owned",
+            "folder-outside-scope": "tree=changed focus=outside fields=0 overlays=0 recipient=other",
+        }
+        for reason, evidence in cases.items():
+            lines = [*progress, f"appkit-open-move-{reason}", stage,
+                     f"picker-stage=folder-selector role=list scope=owned count=1 {evidence}"]
+            with (self.subTest(reason=reason),
+                  patch.object(pickers, "command", return_value=process(1, "\n".join(lines)))):
+                with self.assertRaisesRegex(pickers.Failure, f"^appkit-open-move-{reason} "):
+                    pickers.controller_action("compiled", complete, "control")
+        for unsafe in ("fields=3", "recipient=123456", "recipient=/tmp", "pid=1"):
+            lines = [*progress, "appkit-open-move-folder-outside-scope", stage,
+                     "picker-stage=folder-selector role=list scope=owned count=1 tree=changed focus=outside "
+                     f"fields=0 overlays=0 recipient=other {unsafe}"]
+            with patch.object(pickers, "command", return_value=process(1, "\n".join(lines))):
                 with self.assertRaisesRegex(pickers.Failure, "^controller-process$"):
                     pickers.controller_action("compiled", complete, "control")
 
