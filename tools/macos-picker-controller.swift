@@ -1,0 +1,545 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+
+private enum Stop: String, Error {
+    case aquaUnavailable = "aqua-unavailable"
+    case accessibilityUnavailable = "accessibility-unavailable"
+    case targetedInputUnavailable = "targeted-input-unavailable"
+    case isolation, launch, foreground, window, sheet, control, timeout, action, result, cleanup
+    case collisionUnverified = "collision-unverified"
+}
+
+private func require(_ value: Bool, _ failure: Stop) throws {
+    if !value { throw failure }
+}
+
+private func beforeInput() throws {
+    guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+          session[kCGSessionOnConsoleKey] as? Bool == true,
+          session[kCGSessionLoginDoneKey] as? Bool == true,
+          session[kCGSessionUserIDKey] as? UInt32 == getuid() else {
+        throw Stop.aquaUnavailable
+    }
+    try require(AXIsProcessTrusted(), .accessibilityUnavailable)
+    try require(CGPreflightPostEventAccess(), .targetedInputUnavailable)
+}
+
+private func until<T>(_ limit: Double, _ failure: Stop, _ get: () throws -> T?) throws -> T {
+    let deadline = ProcessInfo.processInfo.systemUptime + limit
+    repeat {
+        if let result = try get() { return result }
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+    } while ProcessInfo.processInfo.systemUptime < deadline
+    throw failure
+}
+
+private func value(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
+    var result: CFTypeRef?
+    return AXUIElementCopyAttributeValue(element, attribute as CFString, &result) == .success ? result : nil
+}
+
+private func reference(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+    guard let result = value(element, attribute), CFGetTypeID(result) == AXUIElementGetTypeID() else {
+        return nil
+    }
+    return (result as! AXUIElement)
+}
+
+private func elements(_ element: AXUIElement, _ attribute: String) -> [AXUIElement] {
+    value(element, attribute) as? [AXUIElement] ?? []
+}
+
+private func string(_ element: AXUIElement, _ attribute: String) -> String? {
+    value(element, attribute) as? String
+}
+
+private func fileURL(_ element: AXUIElement, _ attribute: String) -> URL? {
+    let raw = value(element, attribute)
+    guard let url = raw as? URL ?? (raw as? String).flatMap({ URL(string: $0) }), url.isFileURL else {
+        return nil
+    }
+    return url.standardizedFileURL
+}
+
+private func matches(_ element: AXUIElement, _ name: String) -> Bool {
+    [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute].contains {
+        string(element, $0) == name
+    }
+}
+
+private func below(_ element: AXUIElement, _ ancestor: AXUIElement) -> Bool {
+    var current = element
+    for _ in 0..<32 {
+        if CFEqual(current, ancestor) { return true }
+        guard let parent = reference(current, kAXParentAttribute), !CFEqual(parent, current) else {
+            return false
+        }
+        current = parent
+    }
+    return false
+}
+
+private func descendants(_ element: AXUIElement) throws -> [AXUIElement] {
+    var pending = [element]
+    var result = [AXUIElement]()
+    while let next = pending.popLast() {
+        try require(result.count < 768 && pending.count < 768, .control)
+        result.append(next)
+        pending.append(contentsOf: elements(next, kAXChildrenAttribute))
+    }
+    return result
+}
+
+private struct UI {
+    let process: Process
+    let executable: URL
+    let app: AXUIElement
+
+    var pid: pid_t { process.processIdentifier }
+
+    func runningApp() -> NSRunningApplication? {
+        guard process.isRunning, let running = NSRunningApplication(processIdentifier: pid),
+              running.executableURL?.resolvingSymlinksInPath() == executable else { return nil }
+        return running
+    }
+
+    func foreground() throws {
+        try require(runningApp() != nil && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                    .foreground)
+    }
+
+    func focusedWindow(_ window: AXUIElement) throws {
+        try foreground()
+        guard let focused = reference(app, kAXFocusedWindowAttribute), below(focused, window) else {
+            throw Stop.window
+        }
+    }
+
+    func mainWindow() throws -> AXUIElement {
+        try foreground()
+        return try until(3, .window) {
+            try foreground()
+            let windows = elements(app, kAXWindowsAttribute).filter {
+                string($0, kAXRoleAttribute) == kAXWindowRole &&
+                    string($0, kAXSubroleAttribute) == kAXStandardWindowSubrole
+            }
+            try require(windows.count <= 1, .window)
+            return windows.first
+        }
+    }
+
+    func attachedSheets(_ window: AXUIElement) throws -> [AXUIElement] {
+        try foreground()
+        let sheets = elements(window, kAXSheetsAttribute)
+        try require(sheets.count <= 1 && sheets.allSatisfy {
+            string($0, kAXRoleAttribute) == kAXSheetRole && below($0, window)
+        }, .sheet)
+        return sheets
+    }
+
+    func click(_ root: AXUIElement, _ control: AXUIElement, _ window: AXUIElement) throws {
+        try focusedWindow(window)
+        try require(below(root, window) && below(control, root)
+                    && value(control, kAXEnabledAttribute) as? Bool == true, .control)
+        try require(AXUIElementPerformAction(control, kAXPressAction as CFString) == .success, .action)
+    }
+
+    func named(_ name: String, role: String, in root: AXUIElement) throws -> AXUIElement {
+        try until(6, .control) {
+            try foreground()
+            let found = try descendants(root).filter {
+                string($0, kAXRoleAttribute) == role && matches($0, name) && below($0, root)
+            }
+            try require(found.count <= 1, .control)
+            return found.first
+        }
+    }
+
+    func button(_ name: String, window: AXUIElement) throws {
+        try require(attachedSheets(window).isEmpty, .sheet)
+        let button = try named(name, role: kAXButtonRole, in: window)
+        try require(attachedSheets(window).isEmpty, .sheet)
+        try click(window, button, window)
+    }
+
+    func focus(_ name: String, window: AXUIElement) throws {
+        let control = try named(name, role: kAXButtonRole, in: window)
+        _ = try until(5, .control) {
+            try foreground()
+            return reference(app, kAXFocusedUIElementAttribute).map { CFEqual($0, control) } == true
+                ? true : nil as Bool?
+        }
+    }
+
+    func panel(_ message: String, window: AXUIElement) throws -> AXUIElement {
+        try until(8, .sheet) {
+            guard let sheet = try attachedSheets(window).first else { return nil }
+            let label = try descendants(sheet).contains {
+                string($0, kAXRoleAttribute) == kAXStaticTextRole && matches($0, message)
+            }
+            return label || matches(sheet, message) ? sheet : nil
+        }
+    }
+
+    func samePanel(_ sheet: AXUIElement, window: AXUIElement) throws {
+        let current = try attachedSheets(window)
+        try require(current.count == 1 && CFEqual(current[0], sheet), .sheet)
+    }
+
+    func send(_ key: CGKeyCode, flags: CGEventFlags = [], focused: AXUIElement,
+              within root: AXUIElement, window: AXUIElement) throws {
+        try focusedWindow(window)
+        try require(CGPreflightPostEventAccess(), .targetedInputUnavailable)
+        try require(below(root, window) && below(focused, root)
+                    && reference(app, kAXFocusedUIElementAttribute).map { CFEqual($0, focused) } == true,
+                    .control)
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false) else {
+            throw Stop.action
+        }
+        down.flags = flags
+        up.flags = flags
+        down.postToPid(pid)
+        up.postToPid(pid)
+    }
+
+    func set(_ text: String, on field: AXUIElement, in root: AXUIElement) throws {
+        try foreground()
+        try require(below(field, root), .control)
+        var settable = DarwinBoolean(false)
+        try require(AXUIElementIsAttributeSettable(field, kAXValueAttribute as CFString, &settable) == .success
+                    && settable.boolValue, .control)
+        try require(AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, text as CFString) == .success
+                    && string(field, kAXValueAttribute) == text, .action)
+    }
+
+    func folder(_ path: URL, panel sheet: AXUIElement, window: AXUIElement) throws {
+        try samePanel(sheet, window: window)
+        guard let focused = reference(app, kAXFocusedUIElementAttribute) else { throw Stop.control }
+        try send(5, flags: [.maskCommand, .maskShift], focused: focused, within: sheet, window: window)
+        let input: (AXUIElement, AXUIElement) = try until(6, .control) {
+            try samePanel(sheet, window: window)
+            guard let field = reference(app, kAXFocusedUIElementAttribute),
+                  [kAXTextFieldRole, kAXComboBoxRole].contains(string(field, kAXRoleAttribute) ?? ""),
+                  below(field, sheet) else { return nil }
+            var ancestor = reference(field, kAXParentAttribute)
+            for _ in 0..<12 {
+                guard let node = ancestor, !CFEqual(node, sheet) else { return nil }
+                if [kAXSheetRole, "AXPopover"].contains(string(node, kAXRoleAttribute) ?? "") {
+                    return (field, node)
+                }
+                ancestor = reference(node, kAXParentAttribute)
+            }
+            return nil
+        }
+        try set(path.path, on: input.0, in: input.1)
+        try send(36, focused: input.0, within: input.1, window: window)
+        _ = try until(6, .sheet) {
+            try samePanel(sheet, window: window)
+            guard let current = reference(app, kAXFocusedUIElementAttribute),
+                  below(current, sheet), !below(current, input.1) else { return nil as Bool? }
+            return true
+        }
+    }
+
+    func collisionIdentity(_ sheet: AXUIElement, window: AXUIElement, file: URL) throws -> [UInt64] {
+        try samePanel(sheet, window: window)
+        let expected = file.standardizedFileURL
+        let folder = expected.deletingLastPathComponent()
+        let controls = try descendants(sheet)
+        let locations = [sheet] + controls.filter { string($0, kAXRoleAttribute) == "AXPathControl" }
+        let folders = Set(locations.flatMap {
+            [fileURL($0, kAXURLAttribute), fileURL($0, kAXDocumentAttribute)].compactMap { $0 }
+        })
+        let fileLocations = Set(controls.filter {
+            [kAXRowRole, kAXCellRole].contains(string($0, kAXRoleAttribute) ?? "") &&
+                matches($0, expected.lastPathComponent)
+        }.compactMap { fileURL($0, kAXURLAttribute) })
+        try require((folders == [folder] || fileLocations == [expected])
+                    && (folders.isEmpty || folders == [folder])
+                    && (fileLocations.isEmpty || fileLocations == [expected]), .collisionUnverified)
+        let attributes = try FileManager.default.attributesOfItem(atPath: expected.path)
+        let sentinel = Data("Rustriva owned replacement sentinel\n".utf8)
+        guard attributes[.type] as? FileAttributeType == .typeRegular,
+              let device = attributes[.systemNumber] as? NSNumber,
+              let inode = attributes[.systemFileNumber] as? NSNumber,
+              let size = attributes[.size] as? NSNumber, size.intValue == sentinel.count,
+              try Data(contentsOf: expected) == sentinel else {
+            throw Stop.collisionUnverified
+        }
+        return [device.uint64Value, inode.uint64Value]
+    }
+
+    func dialog(_ message: String, window: AXUIElement, path: URL?, saving: Bool,
+                replacing: Bool = false) throws {
+        let sheet = try panel(message, window: window)
+        if let path {
+            try folder(path.deletingLastPathComponent(), panel: sheet, window: window)
+            if saving {
+                guard let field = reference(app, kAXFocusedUIElementAttribute),
+                      string(field, kAXRoleAttribute) == kAXTextFieldRole else { throw Stop.control }
+                try set(path.lastPathComponent, on: field, in: sheet)
+            } else {
+                let row: AXUIElement = try until(6, .control) {
+                    try samePanel(sheet, window: window)
+                    let rows = try descendants(sheet).filter {
+                        [kAXRowRole, kAXCellRole].contains(string($0, kAXRoleAttribute) ?? "")
+                    }
+                    let found = try rows.filter {
+                        try descendants($0).contains { matches($0, path.lastPathComponent) }
+                    }.filter { string($0, kAXRoleAttribute) == kAXRowRole }
+                    try require(found.count <= 1, .control)
+                    return found.first
+                }
+                // A row selection must remain inside this panel and be observable before Open.
+                try require(below(row, sheet), .control)
+                try samePanel(sheet, window: window)
+                try require(AXUIElementSetAttributeValue(row, kAXSelectedAttribute as CFString,
+                                                        kCFBooleanTrue) == .success
+                            && value(row, kAXSelectedAttribute) as? Bool == true, .action)
+            }
+        }
+        try samePanel(sheet, window: window)
+        guard let button = reference(sheet, path == nil ? kAXCancelButtonAttribute : kAXDefaultButtonAttribute),
+              string(button, kAXRoleAttribute) == kAXButtonRole else { throw Stop.control }
+        let original: [UInt64]?
+        if replacing {
+            guard let path else { throw Stop.isolation }
+            original = try collisionIdentity(sheet, window: window, file: path)
+        } else {
+            original = nil
+        }
+        try click(sheet, button, window)
+        if let original, let path {
+            let prompt: AXUIElement = try until(6, .sheet) {
+                try samePanel(sheet, window: window)
+                let prompts = elements(sheet, kAXSheetsAttribute).filter {
+                    string($0, kAXRoleAttribute) == kAXSheetRole && below($0, sheet)
+                }
+                try require(prompts.count <= 1, .sheet)
+                guard let prompt = prompts.first else { return nil }
+                let names = try descendants(prompt).filter { string($0, kAXRoleAttribute) == kAXStaticTextRole }
+                try require(names.contains { node in
+                    [kAXTitleAttribute, kAXValueAttribute].contains { attribute in
+                        string(node, attribute)?.contains(path.lastPathComponent) == true
+                    }
+                }, .sheet)
+                return prompt
+            }
+            guard let replace = reference(prompt, kAXDefaultButtonAttribute),
+                  matches(replace, "Replace") || matches(replace, "Sostituisci") else { throw Stop.control }
+            let current = try collisionIdentity(sheet, window: window, file: path)
+            try require(current == original, .collisionUnverified)
+            try click(prompt, replace, window)
+        }
+        _ = try until(6, .sheet) {
+            try attachedSheets(window).isEmpty ? true : nil as Bool?
+        }
+    }
+
+    func close(_ window: AXUIElement) throws {
+        try require(attachedSheets(window).isEmpty, .sheet)
+        guard let close = reference(window, kAXCloseButtonAttribute) else { throw Stop.window }
+        try click(window, close, window)
+        try finished()
+    }
+
+    func finished() throws {
+        _ = try until(6, .timeout) { process.isRunning ? nil as Bool? : true }
+        try require(process.terminationReason == .exit && process.terminationStatus == 0, .result)
+    }
+}
+
+private func controlled(_ executable: URL, _ args: [String], home: String?,
+                        _ work: (UI, AXUIElement) throws -> Void) throws {
+    try beforeInput()
+    let child = Process()
+    child.executableURL = executable
+    child.arguments = args
+    if let home {
+        // The separate Aqua machine/account is the WebKit store isolation boundary.
+        // HOME directs ordinary Rustriva profile paths into the owned fixture only.
+        child.environment = ["HOME": home, "PATH": "/usr/bin:/bin", "TMPDIR": home]
+    }
+    child.standardOutput = FileHandle.nullDevice
+    child.standardError = FileHandle.nullDevice
+    child.standardInput = FileHandle.nullDevice
+    do { try child.run() } catch { throw Stop.launch }
+    defer {
+        if child.isRunning {
+            child.terminate()
+            // Stop the owned PID only. The caller treats this as a failed case.
+            if (try? until(2, .cleanup, { child.isRunning ? nil as Bool? : true })) == nil {
+                kill(child.processIdentifier, SIGKILL)
+            }
+            child.waitUntilExit()
+        }
+    }
+    let app = AXUIElementCreateApplication(child.processIdentifier)
+    try require(AXUIElementSetMessagingTimeout(app, 1) == .success, .action)
+    let ui = UI(process: child, executable: executable, app: app)
+    let running = try until(6, .launch) { ui.runningApp() }
+    // Give only the freshly launched, attributed app its initial activation.
+    // After that point any foreground loss vetoes input rather than restoring it.
+    if NSWorkspace.shared.frontmostApplication?.processIdentifier != ui.pid {
+        try require(running.activate(options: []), .foreground)
+        _ = try until(3, .foreground) {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == ui.pid ? true : nil as Bool?
+        }
+    }
+    let window = try ui.mainWindow()
+    try work(ui, window)
+    try require(!child.isRunning, .cleanup)
+}
+
+private let controlMessage = "Rustriva native picker control"
+
+private final class FixtureWindow: NSObject, NSWindowDelegate {
+    var status: Int32 = 1
+
+    func windowWillClose(_ notification: Notification) { exit(status) }
+}
+
+private func helper(_ mode: String, expecting: URL?, folder: URL) throws {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.regular)
+    app.finishLaunching()
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 240),
+                          styleMask: [.titled, .closable], backing: .buffered, defer: false)
+    window.title = controlMessage
+    window.center()
+    window.makeKeyAndOrderFront(nil)
+    let owner = FixtureWindow()
+    window.delegate = owner
+    let panel: NSSavePanel = mode == "save" ? NSSavePanel() : NSOpenPanel()
+    panel.message = controlMessage
+    panel.directoryURL = folder
+    if mode == "save" { panel.nameFieldStringValue = "initial.txt" }
+    panel.beginSheetModal(for: window) { answer in
+        let correct = expecting.map {
+            answer == .OK && panel.url?.standardizedFileURL == $0.standardizedFileURL
+        } ?? (answer == .cancel)
+        owner.status = correct ? 0 : 1
+    }
+    withExtendedLifetime(owner) { app.run() }
+    throw Stop.result
+}
+
+private func positiveControl(_ own: URL, workspace: URL) throws {
+    let input = workspace.appendingPathComponent("control-input.txt")
+    let output = workspace.appendingPathComponent("control-output.txt")
+    let cases: [(String, URL?)] = [("open", input), ("open", nil), ("save", output), ("save", nil)]
+    for (mode, file) in cases {
+        let args = ["helper", mode, workspace.path, file?.path ?? "-"]
+        try controlled(own, args, home: nil) { ui, window in
+            try ui.dialog(controlMessage, window: window, path: file, saving: mode == "save")
+            try ui.close(window)
+        }
+    }
+}
+
+private func regular(_ executable: URL, home: URL, file: URL?, locale: String, route: String,
+                     mode: String, url: String) throws {
+    let italian = locale == "it"
+    func copy(_ en: String, _ it: String) -> String { italian ? it : en }
+    var args = ["--profile", "1"]
+    if route == "save" {
+        try require(url.hasPrefix("http://127.0.0.1:"), .isolation)
+        args += ["--open", url]
+    }
+    try controlled(executable, args, home: home.path) { ui, window in
+        let desired = copy("Switch to Italian", "Passa all’inglese")
+        let other = copy("Passa all’inglese", "Switch to Italian")
+        let language = try until(5, .control) {
+            try ui.foreground()
+            let hits = try descendants(window).filter {
+                string($0, kAXRoleAttribute) == kAXButtonRole && (matches($0, desired) || matches($0, other))
+            }
+            try require(hits.count <= 1, .control)
+            return hits.first
+        }
+        if matches(language, other) { try ui.click(window, language, window) }
+        _ = try ui.named(desired, role: kAXButtonRole, in: window)
+
+        if route == "setup" {
+            try ui.button(copy("Choose settings", "Scegli le impostazioni"), window: window)
+        } else {
+            try ui.button(copy("Browser options", "Opzioni del browser"), window: window)
+            try ui.button(copy("Settings", "Impostazioni"), window: window)
+        }
+
+        if mode == "undo" {
+            try ui.button(copy("Import history", "Cronologia importazioni"), window: window)
+            try ui.button(copy("Undo… · Import 2", "Annulla… · Importazione 2"), window: window)
+            _ = try ui.named(copy("Undo import 2?", "Annullare l’importazione 2?"),
+                             role: "AXHeading", in: window)
+            try ui.button(copy("Undo import", "Annulla importazione"), window: window)
+            _ = try ui.named(copy("Import 2 undone", "Importazione 2 annullata"),
+                             role: "AXHeading", in: window)
+        } else if route == "save" {
+            try ui.button(copy("Save text…", "Salva testo…"), window: window)
+            try ui.dialog(copy("Save an anonymous text copy", "Salva una copia anonima del testo"),
+                          window: window, path: file, saving: true, replacing: mode == "collision")
+            let status = mode == "cancel" ? copy("Save cancelled.", "Salvataggio annullato.")
+                : mode == "collision" ? copy("A file with that name already exists.", "Esiste già un file con questo nome.")
+                : copy("Text saved.", "Testo salvato.")
+            _ = try ui.named(status, role: kAXStaticTextRole, in: window)
+        } else {
+            try ui.button(copy("Import files…", "Importa file…"), window: window)
+            try ui.dialog(copy("Preview Edge favorites or a Rustriva session",
+                               "Anteprima dei preferiti di Edge o di una sessione Rustriva"),
+                          window: window, path: file, saving: false)
+            if mode == "cancel" {
+                try ui.focus(copy("Browser options", "Opzioni del browser"), window: window)
+            } else {
+                _ = try ui.named(copy("Import preview", "Anteprima importazione"), role: "AXHeading", in: window)
+                if mode == "preview-cancel" {
+                    try ui.button(copy("Cancel", "Annulla"), window: window)
+                    try ui.focus(copy("Browser options", "Opzioni del browser"), window: window)
+                } else {
+                    try ui.button(copy("Import to collection", "Importa nella raccolta"), window: window)
+                    let done = mode == "append" ? copy("Import 2 complete", "Importazione 2 completata")
+                        : copy("Import 1 complete", "Importazione 1 completata")
+                    _ = try ui.named(done,
+                                     role: "AXHeading", in: window)
+                }
+            }
+        }
+        try ui.close(window)
+    }
+}
+
+private func run() throws {
+    let args = Array(CommandLine.arguments.dropFirst())
+    let own = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+    func url(_ value: String) -> URL { URL(fileURLWithPath: value).resolvingSymlinksInPath() }
+    switch args.first {
+    case "preflight" where args.count == 1:
+        try beforeInput()
+        print("ready")
+    case "helper" where args.count == 4 && ["open", "save"].contains(args[1]):
+        try helper(args[1], expecting: args[3] == "-" ? nil : url(args[3]), folder: url(args[2]))
+    case "control" where args.count == 2:
+        try positiveControl(own, workspace: url(args[1]))
+        print("appkit-control-complete")
+    case "regular" where args.count == 8 && ["en", "it"].contains(args[4])
+        && ["setup", "settings", "save"].contains(args[5])
+        && ["cancel", "preview-cancel", "accept", "collision", "append", "undo"].contains(args[6]):
+        try regular(url(args[1]), home: url(args[2]), file: args[3] == "-" ? nil : url(args[3]),
+                    locale: args[4], route: args[5], mode: args[6], url: args[7])
+        print("regular-ui-complete")
+    default:
+        throw Stop.isolation
+    }
+}
+
+do {
+    try run()
+} catch let failure as Stop {
+    print(failure.rawValue)
+    exit([Stop.aquaUnavailable, .accessibilityUnavailable, .targetedInputUnavailable].contains(failure) ? 77 : 1)
+} catch {
+    print(Stop.result.rawValue)
+    exit(1)
+}

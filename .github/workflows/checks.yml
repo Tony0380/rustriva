@@ -66,6 +66,14 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: cargo build --locked -p rustriva -p rustriva-inspect
+      - name: Check system access for the native macOS picker controller
+        if: matrix.os == 'macos-15'
+        id: macos_picker
+        run: python3 -I -B -S -W error tools/check-macos-pickers.py --ci-preflight
+      - name: Exercise regular macOS Open and Save panels in English and Italian
+        if: matrix.os == 'macos-15' && steps.macos_picker.outputs.ready == 'true'
+        timeout-minutes: 8
+        run: python3 -I -B -S -W error tools/check-macos-pickers.py --ci-exercise ${{ matrix.binary }}
       - run: cargo build --locked --release -p rustriva-inspect
       - name: Check native binary identity and release inspector output
         run: ${{ matrix.python }} -I -B -S tools/check-native-artifact.py ${{ matrix.host }} ${{ matrix.binary }}

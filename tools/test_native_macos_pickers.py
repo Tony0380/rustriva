@@ -1,0 +1,168 @@
+"""Portable negative controls for the AppKit picker test contract."""
+
+import importlib.util
+from email.message import Message
+from pathlib import Path
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+from urllib.request import ProxyHandler, Request, build_opener
+
+
+SPEC = importlib.util.spec_from_file_location("macos_pickers", Path(__file__).with_name("check-macos-pickers.py"))
+pickers = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(pickers)
+
+
+def process(code, out, error=""):
+    return subprocess.CompletedProcess([], code, out + "\n", error)
+
+
+class CapabilityTests(unittest.TestCase):
+    def test_only_exact_live_outcomes_are_accepted(self):
+        self.assertEqual(pickers.capability(process(0, "ready")), "ready")
+        for label in pickers.BLOCKED:
+            with self.subTest(label=label):
+                self.assertEqual(pickers.capability(process(77, label)), label)
+                with self.assertRaises(pickers.Failure):
+                    pickers.capability(process(0, label))
+        for outcome in (process(1, "ready"), process(77, "ready"), process(77, "other"),
+                        process(0, "ready\nother"), process(0, "ready", "unexpected")):
+            with self.assertRaises(pickers.Failure):
+                pickers.capability(outcome)
+
+    def test_revoked_access_cannot_start_a_control(self):
+        with tempfile.TemporaryDirectory() as root:
+            artifact = Path(root) / "artifact"
+            artifact.write_bytes(b"synthetic executable")
+            with patch.object(pickers, "preflight", return_value="accessibility-unavailable"), \
+                    patch.object(pickers, "controller_action") as action:
+                with self.assertRaisesRegex(pickers.Failure, "capability-changed"):
+                    pickers.exercise(artifact, artifact, artifact.parent)
+                action.assert_not_called()
+
+    def test_appkit_failure_cannot_start_regular_browser(self):
+        with tempfile.TemporaryDirectory() as root:
+            artifact = Path(root) / "artifact"
+            artifact.write_bytes(b"synthetic executable")
+            with patch.object(pickers, "preflight", return_value="ready"), \
+                    patch.object(pickers, "controller_action", side_effect=pickers.Failure("sheet")) as action, \
+                    patch.object(pickers, "observe_import") as imported, \
+                    patch.object(pickers, "observe_save") as saved:
+                with self.assertRaisesRegex(pickers.Failure, "sheet"):
+                    pickers.exercise(artifact, artifact, artifact.parent)
+                self.assertEqual(action.call_args.args[1:3], ("appkit-control-complete", "control"))
+                imported.assert_not_called()
+                saved.assert_not_called()
+            self.assertEqual(list(artifact.parent.iterdir()), [artifact])
+
+
+class TrafficTests(unittest.TestCase):
+    def test_anonymous_worker_and_wrong_traffic(self):
+        headers = Message()
+        headers["Host"] = "127.0.0.1:1234"
+        host = headers["Host"]
+        self.assertEqual(pickers.request_category("GET", "/text", headers, host), "page")
+        headers["Accept"] = "text/plain"
+        self.assertEqual(pickers.request_category("GET", "/text", headers, host), "unexpected")
+        headers["Accept-Encoding"] = "identity"
+        self.assertEqual(pickers.request_category("GET", "/text", headers, host), "worker")
+        for method, path, authority in (("POST", "/text", host), ("GET", "/text?x", host),
+                                         ("GET", "/text", "127.0.0.1:4321")):
+            self.assertEqual(pickers.request_category(method, path, headers, authority), "unexpected")
+        for field in ("Cookie", "Authorization", "Referer", "Range", "Content-Length"):
+            headers[field] = "synthetic"
+            self.assertEqual(pickers.request_category("GET", "/text", headers, host), "unexpected")
+            del headers[field]
+        headers["Host"] = host
+        self.assertEqual(pickers.request_category("GET", "/text", headers, host), "unexpected")
+
+    def test_closed_listener_reports_empty_and_completed_exchanges(self):
+        opener = build_opener(ProxyHandler({}))
+        with pickers.traffic() as server:
+            address = server.origin + "/text"
+            with opener.open(address, timeout=3) as reply:
+                self.assertEqual(reply.read(), pickers.BODY)
+            worker = Request(address, headers={"Accept": "text/plain", "Accept-Encoding": "identity"})
+            with opener.open(worker, timeout=3) as reply:
+                self.assertEqual(reply.read(), pickers.BODY)
+            with socket.create_connection(server.server_address, timeout=3):
+                pass
+            self.assertTrue(server.wait_for(3))
+        self.assertEqual(server.events, ["page", "worker", "incomplete"])
+
+    def test_shutdown_drains_work_queued_before_accept(self):
+        with pickers.Traffic() as server:
+            host = f"127.0.0.1:{server.server_port}"
+            # There is no serve_forever thread. Both connections stay in the listen backlog.
+            with socket.create_connection(server.server_address, timeout=3):
+                pass
+            with socket.create_connection(server.server_address, timeout=3) as client:
+                client.sendall(f"GET /wrong HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
+                client.shutdown(socket.SHUT_WR)
+                self.assertEqual(server.events, [])
+                server.drain_pending()
+                self.assertTrue(server.wait_for(2))
+        self.assertCountEqual(server.events, ["incomplete", "unexpected"])
+
+
+class ReadbackTests(unittest.TestCase):
+    def test_closed_destination_rejects_replaced_first_object_and_hot_journal(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            store = home / pickers.IMPORT_RELATIVE
+            store.mkdir(parents=True)
+            (store / "imports.lock").touch()
+            first = ("Native picker bookmark one", "http://127.0.0.1:1234/never-load-one")
+            payload = '{"title":"Native picker bookmark one","url":"http://127.0.0.1:1234/never-load-one"}'
+            with sqlite3.connect(store / "imports.sqlite") as db:
+                db.executescript("""
+                    PRAGMA application_id = 0x5256494d;
+                    PRAGMA user_version = 1;
+                    CREATE TABLE destination (profile BLOB, revision INTEGER);
+                    CREATE TABLE batches (batch INTEGER, revision INTEGER, undone INTEGER);
+                    CREATE TABLE objects (batch INTEGER, kind INTEGER, position INTEGER, id BLOB, payload TEXT);
+                    INSERT INTO destination VALUES (x'00000000000000000000000000000001', 1);
+                    INSERT INTO batches VALUES (10, 1, NULL);
+                """)
+                db.execute("INSERT INTO objects VALUES (10, 0, 0, ?, ?)", (b"1" * 16, payload))
+            db.close()
+            self.assertEqual(pickers.imported(home, 1, [first]), [(*first, b"1" * 16)])
+            with self.assertRaisesRegex(pickers.Failure, "import-contents"):
+                pickers.imported(home, 1, [("Wrong", first[1])])
+            (store / "imports.sqlite-journal").touch()
+            with self.assertRaisesRegex(pickers.Failure, "import-files"):
+                pickers.imported(home, 1, [first])
+
+    def test_save_requires_exact_bytes_and_quarantine(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "output.txt"
+            pickers.saved(output, "cancel")
+            output.write_bytes(pickers.BODY)
+            with self.assertRaisesRegex(pickers.Failure, "cancel-created-output"):
+                pickers.saved(output, "cancel")
+            with patch.object(pickers, "command", return_value=process(0, "0081;ff;Rustriva;")):
+                pickers.saved(output, "accept")
+            with patch.object(pickers, "command", return_value=process(1, "")):
+                with self.assertRaisesRegex(pickers.Failure, "save-quarantine"):
+                    pickers.saved(output, "accept")
+            with self.assertRaisesRegex(pickers.Failure, "collision-changed-output"):
+                pickers.saved(output, "collision")
+            output.write_bytes(pickers.SENTINEL)
+            with patch.object(pickers, "command", return_value=process(0, "com.apple.quarantine")):
+                with self.assertRaisesRegex(pickers.Failure, "collision-changed-metadata"):
+                    pickers.saved(output, "collision")
+            with patch.object(pickers, "command", return_value=process(0, "")):
+                pickers.saved(output, "collision")
+
+    def test_hosted_fixture_does_not_accept_a_self_hosted_runner(self):
+        with patch.dict(pickers.os.environ, {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "self-hosted"}):
+            with self.assertRaisesRegex(pickers.Failure, "requires-github-hosted-aqua"):
+                pickers.ci_workspace()
+
+
+if __name__ == "__main__":
+    unittest.main()
