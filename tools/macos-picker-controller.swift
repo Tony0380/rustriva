@@ -136,7 +136,9 @@ private struct Creation: Equatable {
 }
 
 private func nativeExecutable(_ pid: pid_t) throws -> URL {
-    var buffer = [CChar](repeating: 0, count: Int(PROC_PIDPATHINFO_MAXSIZE))
+    // Darwin defines PROC_PIDPATHINFO_MAXSIZE as four times MAXPATHLEN.
+    // Swift imports PATH_MAX, the Darwin value of MAXPATHLEN.
+    var buffer = [CChar](repeating: 0, count: 4 * Int(PATH_MAX))
     let length = buffer.withUnsafeMutableBytes {
         proc_pidpath(pid, $0.baseAddress, UInt32($0.count))
     }
