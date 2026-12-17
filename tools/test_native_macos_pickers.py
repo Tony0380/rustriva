@@ -105,6 +105,35 @@ class CapabilityTests(unittest.TestCase):
                 with self.assertRaisesRegex(pickers.Failure, f"^{label}$"):
                     pickers.controller_action("compiled", "appkit-control-complete", "control")
 
+    def test_requires_all_four_appkit_cases_in_order(self):
+        complete = "appkit-control-complete"
+        progress = list(pickers.APPKIT_PROGRESS)
+        with patch.object(pickers, "command", return_value=process(0, "\n".join([*progress, complete]))):
+            pickers.controller_action("compiled", complete, "control")
+        for attempted in ([], progress[:2], progress[1:], progress[::-1]):
+            with patch.object(pickers, "command", return_value=process(0, "\n".join([*attempted, complete]))):
+                with self.assertRaisesRegex(pickers.Failure, "^controller-process$"):
+                    pickers.controller_action("compiled", complete, "control")
+
+    def test_picker_diagnostic_uses_only_closed_stages_roles_scopes_and_counts(self):
+        failure = "appkit-open-accept-control"
+        stage = "fixture-stage=panel-visible"
+        completed = list(pickers.APPKIT_PROGRESS[:2])
+        diagnosis = "picker-stage=folder-selector role=combo-box scope=owned count=1"
+        with patch.object(pickers, "command", return_value=process(
+                1, "\n".join([*completed, failure, stage, diagnosis]))):
+            with self.assertRaisesRegex(pickers.Failure, "^" + " ".join(
+                    [failure, stage, diagnosis, *completed]) + "$"):
+                pickers.controller_action("compiled", "appkit-control-complete", "control")
+        for unsafe in (
+                diagnosis + " filename=opaque", diagnosis.replace("count=1", "count=17"),
+                diagnosis.replace("combo-box", "unexpected-role"), diagnosis.replace("owned", "/private"),
+                diagnosis.replace("folder-selector", "arbitrary-label"), diagnosis + "\n" + diagnosis):
+            with patch.object(pickers, "command", return_value=process(
+                    1, "\n".join([*completed, failure, stage, unsafe]))):
+                with self.assertRaisesRegex(pickers.Failure, "^controller-process$"):
+                    pickers.controller_action("compiled", "appkit-control-complete", "control")
+
 
 class TrafficTests(unittest.TestCase):
     def test_anonymous_worker_and_wrong_traffic(self):

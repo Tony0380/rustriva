@@ -34,6 +34,14 @@ APPKIT_FAILURES = {f"appkit-{panel}-{choice}-{reason}" for panel in ("open", "sa
                    for choice in ("accept", "cancel") for reason in FAILURES}
 APPKIT_STAGES = {"fixture-stage=started", "fixture-stage=window-ready",
                  "fixture-stage=key-window-ready", "fixture-stage=panel-requested", "fixture-stage=panel-visible"}
+APPKIT_CASES = ("open-cancel", "save-cancel", "open-accept", "save-accept")
+APPKIT_PROGRESS = tuple(f"appkit-{case}-complete" for case in APPKIT_CASES)
+PICKER_OBSERVATION = re.compile(
+    r"picker-stage=(initial-focus|folder-shortcut|folder-selector|folder-confirm|folder-location|"
+    r"file-selection|final-button|panel-dismissal) "
+    r"role=(absent|sheet|overlay|text-field|combo-box|row|cell|item|button|list|path|other) "
+    r"scope=(absent|owned|outside) count=[012]"
+)
 LOCALES = ("en", "it")
 BODY = "Rustriva native picker: café.\n".encode()
 SENTINEL = b"Rustriva owned replacement sentinel\n"
@@ -93,14 +101,28 @@ def build_controller(work):
 def controller_action(exe, expected, *args):
     result = command((str(exe), *map(str, args)), 60)
     lines = result.stdout.splitlines()
+    control = args[0] == "control"
+    completed = []
+    if control:
+        for marker in APPKIT_PROGRESS:
+            if not lines or lines[0] != marker:
+                break
+            completed.append(lines.pop(0))
     if result.returncode == 0 and lines == [expected] and not result.stderr:
-        return
+        if not control or tuple(completed) == APPKIT_PROGRESS:
+            return
     if result.returncode == 1 and lines:
-        if args[0] == "control" and lines[0] in APPKIT_FAILURES:
-            if len(lines) == 1 or (len(lines) == 2 and lines[1] in APPKIT_STAGES):
+        category, *details = lines
+        if control and category in APPKIT_FAILURES:
+            if completed and (len(completed) == len(APPKIT_CASES)
+                              or not category.startswith(f"appkit-{APPKIT_CASES[len(completed)]}-")):
+                raise Failure("controller-process")
+            stage = [details.pop(0)] if details and details[0] in APPKIT_STAGES else []
+            if not details or (len(details) == 1 and PICKER_OBSERVATION.fullmatch(details[0])):
+                raise Failure(" ".join([category, *stage, *details, *completed]))
+        if args[0] == "regular" and category in FAILURES:
+            if not details or (len(details) == 1 and PICKER_OBSERVATION.fullmatch(details[0])):
                 raise Failure(" ".join(lines))
-        if args[0] == "regular" and len(lines) == 1 and lines[0] in FAILURES:
-            raise Failure(lines[0])
     raise Failure("controller-process")
 
 
