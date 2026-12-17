@@ -62,8 +62,10 @@ class CapabilityTests(unittest.TestCase):
     def test_controller_reports_only_fixed_subcases_after_preflight(self):
         labels = ("appkit-open-accept-initial-activation", "appkit-open-cancel-initial-foreground",
                   "appkit-save-accept-process-exited", "appkit-save-cancel-identity",
-                  "appkit-save-accept-foreground-lost", "appkit-open-accept-fixture-signal",
-                  "appkit-save-cancel-aqua-unavailable")
+                  "appkit-save-accept-foreground-lost", "appkit-open-accept-fixture-signal-panel-visible",
+                  "appkit-open-cancel-fixture-signal-panel-requested",
+                  "appkit-save-accept-unexpected-fixture-file", "appkit-save-accept-unexpected-fixture-cancel",
+                  "appkit-open-cancel-unexpected-fixture-accept", "appkit-save-cancel-aqua-unavailable")
         for label in labels:
             with self.subTest(label=label), patch.object(pickers, "command", return_value=process(1, label)):
                 with self.assertRaisesRegex(pickers.Failure, f"^{label}$"):

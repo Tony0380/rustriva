@@ -9,7 +9,14 @@ private enum Stop: String, Error {
     case isolation, launch, window, sheet, control, timeout, action, result, cleanup
     case identity
     case processExited = "process-exited"
-    case fixtureSignal = "fixture-signal"
+    case fixtureSignalNoStage = "fixture-signal-no-stage"
+    case fixtureSignalStarted = "fixture-signal-started"
+    case fixtureSignalWindow = "fixture-signal-window-ready"
+    case fixtureSignalPanelRequested = "fixture-signal-panel-requested"
+    case fixtureSignalPanelVisible = "fixture-signal-panel-visible"
+    case unexpectedFixtureFile = "unexpected-fixture-file"
+    case unexpectedFixtureCancel = "unexpected-fixture-cancel"
+    case unexpectedFixtureAccept = "unexpected-fixture-accept"
     case foregroundLost = "foreground-lost"
     case initialActivation = "initial-activation"
     case initialForeground = "initial-foreground"
@@ -17,18 +24,25 @@ private enum Stop: String, Error {
 }
 
 private enum FixtureExit: Int32 {
-    case selection = 64
+    case wrongFile = 64
+    case unexpectedCancel
+    case unexpectedAccept
     case aqua
     case window
     case activation
+    case sheet
     case result
 
     var reason: Stop {
         switch self {
-        case .selection, .result: return .result
+        case .wrongFile: return .unexpectedFixtureFile
+        case .unexpectedCancel: return .unexpectedFixtureCancel
+        case .unexpectedAccept: return .unexpectedFixtureAccept
+        case .result: return .result
         case .aqua: return .aquaUnavailable
         case .window: return .window
         case .activation: return .initialActivation
+        case .sheet: return .sheet
         }
     }
 
@@ -37,7 +51,37 @@ private enum FixtureExit: Int32 {
         case .aquaUnavailable: self = .aqua
         case .window: self = .window
         case .initialActivation: self = .activation
+        case .sheet: self = .sheet
         default: self = .result
+        }
+    }
+}
+
+private enum FixtureStage: String, CaseIterable {
+    case started
+    case windowReady = "window-ready"
+    case panelRequested = "panel-requested"
+    case panelVisible = "panel-visible"
+
+    func report() {
+        FileHandle.standardOutput.write(Data((rawValue + "\n").utf8))
+    }
+
+    static func signal(_ log: FileHandle?) -> Stop {
+        guard let log, let bytes = try? log.read(upToCount: 64),
+              let text = String(data: bytes, encoding: .ascii),
+              text.hasSuffix("\n") else { return .fixtureSignalNoStage }
+        let announced = text.split(separator: "\n").map(String.init)
+        // Accept only the fixed staged prefix emitted by the exact owned fixture.
+        guard announced == allCases.prefix(announced.count).map(\.rawValue),
+              let lastName = announced.last, let last = Self(rawValue: lastName) else {
+            return .fixtureSignalNoStage
+        }
+        switch last {
+        case .started: return .fixtureSignalStarted
+        case .windowReady: return .fixtureSignalWindow
+        case .panelRequested: return .fixtureSignalPanelRequested
+        case .panelVisible: return .fixtureSignalPanelVisible
         }
     }
 }
@@ -137,13 +181,13 @@ private struct UI {
     let process: Process
     let executable: URL
     let app: AXUIElement
-    let fixture: Bool
+    let fixtureLog: FileHandle?
 
     var pid: pid_t { process.processIdentifier }
 
     func exitFailure() -> Stop {
-        if fixture {
-            if process.terminationReason == .uncaughtSignal { return .fixtureSignal }
+        if fixtureLog != nil {
+            if process.terminationReason == .uncaughtSignal { return FixtureStage.signal(fixtureLog) }
             if let event = FixtureExit(rawValue: process.terminationStatus) { return event.reason }
         }
         return .processExited
@@ -426,10 +470,13 @@ private func controlled(_ executable: URL, _ args: [String], home: String?,
         // HOME directs ordinary Rustriva profile paths into the owned fixture only.
         child.environment = ["HOME": home, "PATH": "/usr/bin:/bin", "TMPDIR": home]
     }
-    child.standardOutput = FileHandle.nullDevice
+    let stagePipe = home == nil ? Pipe() : nil
+    if let stagePipe { child.standardOutput = stagePipe }
+    else { child.standardOutput = FileHandle.nullDevice }
     child.standardError = FileHandle.nullDevice
     child.standardInput = FileHandle.nullDevice
     do { try child.run() } catch { throw Stop.launch }
+    try? stagePipe?.fileHandleForWriting.close()
     defer {
         if child.isRunning {
             child.terminate()
@@ -442,7 +489,7 @@ private func controlled(_ executable: URL, _ args: [String], home: String?,
     }
     let app = AXUIElementCreateApplication(child.processIdentifier)
     try require(AXUIElementSetMessagingTimeout(app, 1) == .success, .action)
-    let ui = UI(process: child, executable: executable, app: app, fixture: home == nil)
+    let ui = UI(process: child, executable: executable, app: app, fixtureLog: stagePipe?.fileHandleForReading)
     let running: NSRunningApplication = try until(6, .launch) {
         guard let app = try ui.runningApp(), app.isFinishedLaunching else { return nil }
         return app
@@ -468,12 +515,13 @@ private func controlled(_ executable: URL, _ args: [String], home: String?,
 private let controlMessage = "Rustriva native picker control"
 
 private final class FixtureWindow: NSObject, NSWindowDelegate {
-    var status = FixtureExit.selection.rawValue
+    var status = FixtureExit.result.rawValue
 
     func windowWillClose(_ notification: Notification) { exit(status) }
 }
 
 private func helper(_ mode: String, expecting: URL?, folder: URL) throws {
+    FixtureStage.started.report()
     let app = NSApplication.shared
     if app.activationPolicy() != .regular {
         try require(app.setActivationPolicy(.regular), .initialActivation)
@@ -486,6 +534,7 @@ private func helper(_ mode: String, expecting: URL?, folder: URL) throws {
     window.makeKeyAndOrderFront(nil)
     try aqua()
     _ = try until(3, .window) { window.isVisible && !window.isMiniaturized ? true : nil as Bool? }
+    FixtureStage.windowReady.report()
     app.activate()
     let owner = FixtureWindow()
     window.delegate = owner
@@ -493,12 +542,23 @@ private func helper(_ mode: String, expecting: URL?, folder: URL) throws {
     panel.message = controlMessage
     panel.directoryURL = folder
     if mode == "save" { panel.nameFieldStringValue = "initial.txt" }
+    FixtureStage.panelRequested.report()
     panel.beginSheetModal(for: window) { answer in
-        let correct = expecting.map {
-            answer == .OK && panel.url?.standardizedFileURL == $0.standardizedFileURL
-        } ?? (answer == .cancel)
-        owner.status = correct ? 0 : FixtureExit.selection.rawValue
+        if let expecting {
+            if answer == .OK {
+                owner.status = panel.url?.standardizedFileURL == expecting.standardizedFileURL
+                    ? 0 : FixtureExit.wrongFile.rawValue
+            } else if answer == .cancel {
+                owner.status = FixtureExit.unexpectedCancel.rawValue
+            }
+        } else if answer == .cancel {
+            owner.status = 0
+        } else if answer == .OK {
+            owner.status = FixtureExit.unexpectedAccept.rawValue
+        }
     }
+    _ = try until(3, .sheet) { window.attachedSheet === panel && panel.isVisible ? true : nil as Bool? }
+    FixtureStage.panelVisible.report()
     withExtendedLifetime(owner) { app.run() }
     throw Stop.result
 }
