@@ -1,11 +1,19 @@
+use rustriva_webview2_filter::shutdown::Retirement;
 use std::{
+    cell::Cell,
     collections::BTreeSet,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
-use tao::{event_loop::EventLoop, window::WindowBuilder};
+use tao::{
+    event::Event,
+    event_loop::{ControlFlow, EventLoop, EventLoopBuilder},
+    platform::run_return::EventLoopExtRunReturn,
+    window::WindowBuilder,
+};
 use webview2_com::{
     BrowserExtensionRemoveCompletedHandler, ExecuteScriptCompletedHandler,
     Microsoft::Web::WebView2::Win32::{
@@ -16,16 +24,23 @@ use webview2_com::{
     take_pwstr,
 };
 use windows::core::{BOOL, HSTRING, Interface, PWSTR};
-use wry::{WebContext, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
+use wry::{WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
+
+const RETIREMENT_TIMEOUT: Duration = Duration::from_secs(6);
+type RetirementReceipt = Result<(), &'static str>;
 
 fn main() {
-    if let Err(stage) = run() {
+    let mut teardown_failure = None;
+    if let Err(stage) = run(&mut teardown_failure) {
         eprintln!("WebView2 extension fixture failed at {stage}");
+        if let Some(teardown) = teardown_failure {
+            eprintln!("WebView2 extension fixture teardown also failed at {teardown}");
+        }
         std::process::exit(1);
     }
 }
 
-fn run() -> Result<(), &'static str> {
+fn run(teardown_failure: &mut Option<&'static str>) -> Result<(), &'static str> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [root, identity, seed, replacement] = args.as_slice() else {
         return Err("arguments");
@@ -48,7 +63,7 @@ fn run() -> Result<(), &'static str> {
     let data = root.join("profile");
     std::fs::create_dir(&data).map_err(|_| "fresh profile")?;
     let data = data.canonicalize().map_err(|_| "fresh profile path")?;
-    let event_loop = EventLoop::new();
+    let mut event_loop = EventLoopBuilder::<RetirementReceipt>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_visible(false)
         .build(&event_loop)
@@ -69,20 +84,88 @@ fn run() -> Result<(), &'static str> {
         .build(&window)
         .map_err(|_| "WebView2 host")?;
 
+    require_owned_profile(&view, &data)?;
+    let proxy = event_loop.create_proxy();
+    let closing = Rc::new(Cell::new(false));
+    let callback_phase = Rc::clone(&closing);
+    let retirement = Retirement::watch(&view, move |normal| {
+        let _ = proxy.send_event(retirement_receipt(callback_phase.get(), normal));
+    })
+    .map_err(|_| "browser exit subscription")?;
+
+    // The profile and any extension handles remain inside exercise and drop on every return.
+    let primary = exercise(&view, root, identity, seed, replacement, &allowed);
+    let deadline = Instant::now() + RETIREMENT_TIMEOUT;
+    closing.set(true);
+    drop(view);
+    drop(context);
+    let cleanup = wait_for_retirement(&mut event_loop, deadline);
+    drop(retirement);
+    if primary.is_err() {
+        *teardown_failure = cleanup.err();
+        return primary;
+    }
+    cleanup?;
+    println!("PASS WebView2 local MV3 fixture removed and profile released");
+    Ok(())
+}
+
+fn require_owned_profile(view: &WebView, data: &Path) -> Result<(), &'static str> {
     // The Wry instance owns these COM objects on the current UI apartment.
-    let (version, profile) = unsafe {
+    let actual = unsafe {
         let env = view.environment();
         let env7 = env
             .cast::<ICoreWebView2Environment7>()
             .map_err(|_| "environment")?;
         let mut path = PWSTR::null();
         env7.UserDataFolder(&mut path).map_err(|_| "profile path")?;
-        let actual = PathBuf::from(take_pwstr(path))
+        PathBuf::from(take_pwstr(path))
             .canonicalize()
-            .map_err(|_| "profile path")?;
-        if actual != data {
-            return Err("isolated profile path");
+            .map_err(|_| "profile path")?
+    };
+    if actual != data {
+        return Err("isolated profile path");
+    }
+    Ok(())
+}
+
+fn retirement_receipt(closing: bool, normal: bool) -> RetirementReceipt {
+    match (closing, normal) {
+        (false, _) => Err("browser exit before controller teardown"),
+        (true, false) => Err("browser exit identity or disposition"),
+        (true, true) => Ok(()),
+    }
+}
+
+fn wait_for_retirement(
+    event_loop: &mut EventLoop<RetirementReceipt>,
+    deadline: Instant,
+) -> RetirementReceipt {
+    let mut result = Err("browser exit event loop");
+    event_loop.run_return(|event, _, control| {
+        *control = ControlFlow::WaitUntil(deadline);
+        if Instant::now() >= deadline {
+            result = Err("browser exit deadline");
+            *control = ControlFlow::Exit;
+        } else if let Event::UserEvent(receipt) = event {
+            result = receipt;
+            *control = ControlFlow::Exit;
         }
+    });
+    result
+}
+
+fn exercise(
+    view: &WebView,
+    root: &Path,
+    identity: &str,
+    seed: &str,
+    replacement: &str,
+    allowed: &[String; 2],
+) -> Result<(), &'static str> {
+    // Only the already attributed view is used on its COM apartment.
+    let (version, profile) = unsafe {
+        let env = view.environment();
         let mut version = PWSTR::null();
         env.BrowserVersionString(&mut version)
             .map_err(|_| "runtime version")?;
@@ -136,7 +219,7 @@ fn run() -> Result<(), &'static str> {
     if inventory(&profile)? != baseline {
         return Err("post-removal inventory");
     }
-    println!("PASS WebView2 local MV3 fixture removed");
+    println!("WebView2 fixture removal verified");
     Ok(())
 }
 
@@ -258,4 +341,17 @@ fn observe(core: &ICoreWebView2, address: &str, expected: &str) -> Result<(), &'
         thread::sleep(Duration::from_millis(100));
     }
     Err("service worker reply timeout")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::retirement_receipt;
+
+    #[test]
+    fn browser_retirement_requires_post_close_normal_exit() {
+        assert!(retirement_receipt(true, true).is_ok());
+        assert!(retirement_receipt(true, false).is_err());
+        assert!(retirement_receipt(false, true).is_err());
+        assert!(retirement_receipt(false, false).is_err());
+    }
 }

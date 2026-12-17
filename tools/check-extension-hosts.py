@@ -70,6 +70,7 @@ tao = {{ version = {json.dumps(pin("tao"))}, default-features = false, features 
 wry = {{ version = {json.dumps(pin("wry"))}, default-features = false }}
 windows = {{ version = {json.dumps(pin("windows"))}, features = ["Win32_Foundation"] }}
 webview2-com = {json.dumps(pin("webview2-com"))}
+rustriva-webview2-filter = {{ path = {json.dumps(str(ROOT / "crates/webview2-filter"), ensure_ascii=False)} }}
 """
     (root / "Cargo.toml").write_text(manifest, encoding="utf-8")
     (root / "src").mkdir()
@@ -106,16 +107,20 @@ def main():
     args = parser.parse_args()
     native = runpy.run_path(str(ROOT / "native/phase7/probe.py"))
     target = native["native_platform"]()
-    with native["temporary_workspace"]() as scratch:
-        binary = (build_webview2(scratch, native["packages"])
-                  if target == WINDOWS_TARGET else build_webkit(scratch))
-        for trial in range(1, args.trials + 1):
-            root = scratch / f"trial-{trial}"
-            root.mkdir()
-            identity = create_fixtures(root)
-            print(f"{target} local MV3 trial {trial}", flush=True)
-            subprocess.run([binary, root, identity, secrets.token_hex(16), secrets.token_hex(16)],
-                           cwd=root, check=True, timeout=90)
+    try:
+        with native["temporary_workspace"]() as scratch:
+            binary = (build_webview2(scratch, native["packages"])
+                      if target == WINDOWS_TARGET else build_webkit(scratch))
+            for trial in range(1, args.trials + 1):
+                root = scratch / f"trial-{trial}"
+                root.mkdir()
+                identity = create_fixtures(root)
+                print(f"{target} local MV3 trial {trial}", flush=True)
+                subprocess.run([binary, root, identity, secrets.token_hex(16), secrets.token_hex(16)],
+                               cwd=root, check=True, timeout=90)
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+        native["report_scratch_cleanup"](error)
+        raise
     print("PASS: disposable fixture and build directories removed")
 
 

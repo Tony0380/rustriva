@@ -436,7 +436,8 @@ impl Scenario {
                 if text == "desktop-ok" && *started {
                     verify_desktop(b, target, key)?;
                     if let Some(path) = witness {
-                        restart::write_witness(path, &b.profiles[&2].control)?;
+                        restart::write_witness(path, &b.profiles[&2].control)
+                            .map_err(|_| "Desktop fixture failed. stage=witness-write")?;
                     }
                     *done = true;
                     return Ok(Some(true));
@@ -711,10 +712,11 @@ pub(in crate::host) fn desktop_seed(port: u16) -> Result {
 }
 
 pub(in crate::host) fn desktop(port: u16) -> Result {
-    let dir = scratch()?;
+    let dir = scratch().map_err(|_| "Desktop fixture failed. stage=setup")?;
     let result = desktop_roundtrip(dir.path(), port);
-    privacy::remove(dir.path())?;
+    let cleanup = privacy::remove(dir.path());
     result?;
+    cleanup.map_err(|_| "Desktop fixture failed. stage=cleanup")?;
     println!(
         "PASS: profile 2, two explicit opens, favorites, two windows, moved workspace, 50 tabs and restart"
     );
@@ -722,15 +724,30 @@ pub(in crate::host) fn desktop(port: u16) -> Result {
 }
 
 fn desktop_roundtrip(dir: &Path, port: u16) -> Result {
-    let output = Command::new(std::env::current_exe().map_err(|_| FAILED)?)
+    let executable =
+        std::env::current_exe().map_err(|_| "Desktop fixture failed. stage=seed-executable")?;
+    let seed = Command::new(executable)
         .args(["--check-desktop-seed", &port.to_string()])
         .env(restart::WITNESS_REQUEST, "1")
         .current_dir(dir)
         .stdin(Stdio::null())
-        .output()
-        .map_err(|_| FAILED)?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| "Desktop fixture failed. stage=seed-launch")?;
+    let output = seed
+        .wait_with_output()
+        .map_err(|_| "Desktop fixture failed. stage=seed-collect")?;
     if !output.status.success() || output.stdout != b"DESKTOP SAVED\n" {
+        if output.status.success() {
+            return Err("Desktop fixture failed. stage=seed-output".into());
+        }
         let errors = String::from_utf8_lossy(&output.stderr);
+        let reported = |code: &str| {
+            errors
+                .lines()
+                .any(|line| line.strip_prefix("Rustriva: ") == Some(code))
+        };
         for line in errors.lines() {
             if let Some((stage, id)) = line
                 .strip_prefix(&format!("Rustriva: {DESKTOP_FAILURE} stage="))
@@ -752,7 +769,7 @@ fn desktop_roundtrip(dir: &Path, port: u16) -> Result {
             "tabs",
         ] {
             let timeout = format!("Desktop verification timed out. stage={stage}");
-            if errors.contains(&timeout) {
+            if reported(&timeout) {
                 return Err(timeout);
             }
         }
@@ -769,8 +786,9 @@ fn desktop_roundtrip(dir: &Path, port: u16) -> Result {
             "Cannot attach browser keyboard controls.",
             "Desktop seed windows changed.",
             "Desktop seed workspace order or metadata changed.",
+            "Desktop fixture failed. stage=witness-write",
         ] {
-            if errors.contains(code) {
+            if reported(code) {
                 return Err(code.into());
             }
         }
@@ -782,11 +800,19 @@ fn desktop_roundtrip(dir: &Path, port: u16) -> Result {
     }
     let mut test = Scenario::Restart {
         port,
-        witness: restart::read_witness(&dir.join(restart::WITNESS_FILE))?,
+        witness: restart::read_witness(&dir.join(restart::WITNESS_FILE))
+            .map_err(|_| "Desktop fixture failed. stage=witness-read")?,
         seen: HashSet::new(),
     };
-    super::run(first.clone(), 2, &mut test)?;
-    test.finish()?;
+    super::run(first.clone(), 2, &mut test).map_err(|error| match error.as_str() {
+        "Reopened desktop graph differs from its seed."
+        | "Reopened native windows differ from the saved graph."
+        | "Reopened desktop toolbar mismatch."
+        | "Desktop verification timed out. stage=restore" => error,
+        _ => "Desktop fixture failed. stage=restart-run".into(),
+    })?;
+    test.finish()
+        .map_err(|_| "Desktop fixture failed. stage=restart-exit")?;
     if first.exists() {
         return Err(FAILED.into());
     }

@@ -11,6 +11,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -262,20 +263,112 @@ def run(binary, scratch, target):
             raise RuntimeError("Worker response was not independently confirmed by the listener.")
 
 
+class ScratchCleanupError(RuntimeError):
+    """A fixed error category with no operating-system path or message."""
+
+
+def scratch_relative(scratch, path):
+    try:
+        relative = Path(path).relative_to(scratch)
+    except (TypeError, ValueError):
+        return None
+    return relative if ".." not in relative.parts else None
+
+
+def scratch_cleanup_error(scratch, error):
+    relative = scratch_relative(scratch, error.filename)
+    scope = "unknown"
+    if relative is not None:
+        first, *rest = relative.parts or (None,)
+        if first is None:
+            scope = "root"
+        elif first in {"target", "src"}:
+            scope = "build"
+        elif re.fullmatch(r"trial-[1-3]", first):
+            scope = "trial-profile" if rest and rest[0] in {"profile", "Profile"} else "trial"
+        else:
+            scope = "other-owned"
+    if isinstance(error, PermissionError):
+        kind = "permission"
+    elif isinstance(error, FileNotFoundError):
+        kind = "missing"
+    else:
+        kind = "os"
+    code = "".join(f" {key}={value}" for key in ("errno", "winerror")
+                   if type(value := getattr(error, key, None)) is int and 0 <= value <= 0xffffffff)
+    return ScratchCleanupError(f"scratch-cleanup scope={scope} error={kind}{code}")
+
+
+def scratch_identity(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if (not stat.S_ISDIR(info.st_mode) or not info.st_ino
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ScratchCleanupError("scratch-cleanup scope=root error=ownership")
+    return info.st_dev, info.st_ino
+
+
+def remove_scratch(scratch, identity):
+    def handle_error(_call, value, exception):
+        error = exception[1]
+        relative = scratch_relative(scratch, value)
+        if isinstance(error, FileNotFoundError) and relative is not None and relative.parts:
+            child = scratch / relative
+            try:
+                owned_parent = child.parent.resolve().is_relative_to(scratch)
+            except (OSError, RuntimeError):
+                raise error from None
+            if owned_parent:
+                try:
+                    child.lstat()
+                except FileNotFoundError:
+                    return
+        raise error
+
+    deadline = time.monotonic() + 6
+    while True:
+        try:
+            current = scratch_identity(scratch)
+            if current is None:
+                return
+            if current != identity:
+                raise ScratchCleanupError("scratch-cleanup scope=root error=ownership")
+            shutil.rmtree(scratch, onerror=handle_error)
+            if scratch_identity(scratch) is not None:
+                raise ScratchCleanupError("scratch-cleanup scope=root error=incomplete")
+            return
+        except PermissionError as error:
+            if time.monotonic() >= deadline:
+                raise scratch_cleanup_error(scratch, error) from None
+            time.sleep(0.1)
+        except OSError as error:
+            raise scratch_cleanup_error(scratch, error) from None
+
+
+def report_scratch_cleanup(error):
+    secondary = getattr(error, "probe_scratch_cleanup", None)
+    if isinstance(secondary, ScratchCleanupError):
+        print(f"Secondary {secondary}", file=sys.stderr)
+
+
 @contextmanager
 def temporary_workspace():
     scratch = Path(tempfile.mkdtemp(prefix="rustriva-phase7-native-")).resolve()
+    identity = scratch_identity(scratch)
+    if identity is None:
+        raise ScratchCleanupError("scratch-cleanup scope=root error=ownership")
     try:
         yield scratch
-    finally:
-        deadline = time.monotonic() + 6
-        while scratch.exists():
-            try:
-                shutil.rmtree(scratch)
-            except PermissionError:
-                if time.monotonic() >= deadline:
-                    raise RuntimeError(f"Could not remove probe scratch at {scratch}.") from None
-                time.sleep(0.1)
+    except BaseException as primary:
+        try:
+            remove_scratch(scratch, identity)
+        except ScratchCleanupError as cleanup:
+            primary.probe_scratch_cleanup = cleanup
+        raise
+    else:
+        remove_scratch(scratch, identity)
 
 
 def main():
@@ -291,6 +384,7 @@ def main():
                 root.mkdir()
                 run(binary, root, target)
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+        report_scratch_cleanup(error)
         print(f"Phase seven probe stopped. {error}", file=sys.stderr)
         return 1
     return 0
