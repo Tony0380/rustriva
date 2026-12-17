@@ -79,6 +79,45 @@ def fixture_stage_error(stderr):
     return None
 
 
+def desktop_scenario_error(stderr):
+    """Classify only complete lines emitted by the desktop fixture."""
+    if marker := fixture_stage_error(stderr):
+        return marker
+    causes = {
+        b"AppKit did not move focus into the address bar.",
+        b"AppKit fixture window did not become key.",
+        b"AppKit content input did not receive focus.",
+        b"AppKit F6 did not reach the shortcut router.",
+        b"AppKit F6 lost its active projection.",
+        b"AppKit toolbar did not become first responder.",
+        b"Web content did not receive focus.",
+        b"Desktop verification timed out.",
+        b"Desktop toolbar check failed.",
+        b"Cannot attach browser keyboard controls.",
+        b"The desktop writer failed to exit cleanly.",
+        b"Desktop seed windows changed.",
+        b"Desktop seed workspace order or metadata changed.",
+        b"Reopened desktop toolbar mismatch.",
+        b"Reopened desktop graph differs from its seed.",
+        b"Reopened native windows differ from the saved graph.",
+        b"Desktop fixture failed. stage=setup",
+        b"Desktop fixture failed. stage=seed-executable",
+        b"Desktop fixture failed. stage=seed-launch",
+        b"Desktop fixture failed. stage=seed-collect",
+        b"Desktop fixture failed. stage=seed-output",
+        b"Desktop fixture failed. stage=witness-write",
+        b"Desktop fixture failed. stage=witness-read",
+        b"Desktop fixture failed. stage=restart-run",
+        b"Desktop fixture failed. stage=restart-exit",
+        b"Desktop fixture failed. stage=cleanup",
+    }
+    for line in stderr.splitlines():
+        line = line.removeprefix(b"Rustriva: ")
+        if line in causes:
+            return line.decode("ascii")
+    return None
+
+
 def control(server):
     opener = build_opener(ProxyHandler({}))
     with opener.open(f"http://127.0.0.1:{server.server_port}/control", timeout=5) as response:
@@ -106,27 +145,25 @@ def check(executable, server, home):
                 "unexpected policy result")
         require(not list(Path(home).rglob("Rustriva")) and server.events == ["control"],
                 "denied activation created state or made a request")
-    result = subprocess.run(
-        [executable, "--check-desktop", port], env=env, capture_output=True,
-        stdin=subprocess.DEVNULL, timeout=65,
-    )
+    try:
+        result = subprocess.run(
+            [executable, "--check-desktop", port], env=env, capture_output=True,
+            stdin=subprocess.DEVNULL, timeout=65,
+        )
+    except subprocess.TimeoutExpired:
+        raise SystemExit(f"FAIL: desktop runner timed out after {server.events.count('page')} page requests") from None
+    except OSError:
+        raise SystemExit(
+            f"FAIL: desktop runner launch or collection failed after {server.events.count('page')} page requests"
+        ) from None
     expected = (b"PASS: profile 2, two explicit opens, favorites, two windows, "
                 b"moved workspace, 50 tabs and restart")
-    if result.returncode and (marker := fixture_stage_error(result.stderr)):
+    if result.returncode and (marker := desktop_scenario_error(result.stderr)):
         require(False, f"{marker} page_requests={server.events.count('page')}")
-    for cause in (b"AppKit did not move focus into the address bar.",
-                  b"AppKit fixture window did not become key.",
-                  b"AppKit content input did not receive focus.",
-                  b"AppKit F6 did not reach the shortcut router.",
-                  b"AppKit F6 lost its active projection.",
-                  b"AppKit toolbar did not become first responder.",
-                  b"Web content did not receive focus.", b"Desktop verification timed out.",
-                  b"Desktop toolbar check failed.", b"Cannot attach browser keyboard controls.",
-                  b"Reopened desktop toolbar mismatch.", b"The desktop writer failed to exit cleanly."):
-        if result.returncode and cause in result.stderr:
-            raise SystemExit("FAIL: " + cause.decode("ascii"))
-    require(result.returncode == 0 and result.stdout.strip() == expected,
+    require(result.returncode == 0,
             f"desktop scenario exit {result.returncode} after {server.events.count('page')} page requests")
+    require(result.stdout.strip() == expected,
+            f"desktop scenario output mismatch after {server.events.count('page')} page requests")
     control(server)
 
 
