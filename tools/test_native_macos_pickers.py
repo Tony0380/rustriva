@@ -59,6 +59,20 @@ class CapabilityTests(unittest.TestCase):
                 saved.assert_not_called()
             self.assertEqual(list(artifact.parent.iterdir()), [artifact])
 
+    def test_controller_reports_only_fixed_subcases_after_preflight(self):
+        labels = ("appkit-open-accept-initial-activation", "appkit-open-cancel-initial-foreground",
+                  "appkit-save-accept-process-exited", "appkit-save-cancel-identity",
+                  "appkit-save-accept-foreground-lost")
+        for label in labels:
+            with self.subTest(label=label), patch.object(pickers, "command", return_value=process(1, label)):
+                with self.assertRaisesRegex(pickers.Failure, f"^{label}$"):
+                    pickers.controller_action("compiled", "appkit-control-complete", "control")
+        for outcome in (process(1, "appkit-open-accept-title:/any"), process(77, "aqua-unavailable"),
+                        process(1, "appkit-open-unplanned-initial-activation")):
+            with patch.object(pickers, "command", return_value=outcome):
+                with self.assertRaisesRegex(pickers.Failure, "^controller-process$"):
+                    pickers.controller_action("compiled", "appkit-control-complete", "control")
+
 
 class TrafficTests(unittest.TestCase):
     def test_anonymous_worker_and_wrong_traffic(self):

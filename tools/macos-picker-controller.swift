@@ -6,21 +6,36 @@ private enum Stop: String, Error {
     case aquaUnavailable = "aqua-unavailable"
     case accessibilityUnavailable = "accessibility-unavailable"
     case targetedInputUnavailable = "targeted-input-unavailable"
-    case isolation, launch, foreground, window, sheet, control, timeout, action, result, cleanup
+    case isolation, launch, window, sheet, control, timeout, action, result, cleanup
+    case identity
+    case processExited = "process-exited"
+    case foregroundLost = "foreground-lost"
+    case initialActivation = "initial-activation"
+    case initialForeground = "initial-foreground"
     case collisionUnverified = "collision-unverified"
+}
+
+private struct AppKitFailure: Error {
+    let panel: String
+    let selection: String
+    let reason: Stop
 }
 
 private func require(_ value: Bool, _ failure: Stop) throws {
     if !value { throw failure }
 }
 
-private func beforeInput() throws {
+private func aqua() throws {
     guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
           session[kCGSessionOnConsoleKey] as? Bool == true,
           session[kCGSessionLoginDoneKey] as? Bool == true,
           session[kCGSessionUserIDKey] as? UInt32 == getuid() else {
         throw Stop.aquaUnavailable
     }
+}
+
+private func beforeInput() throws {
+    try aqua()
     try require(AXIsProcessTrusted(), .accessibilityUnavailable)
     try require(CGPreflightPostEventAccess(), .targetedInputUnavailable)
 }
@@ -98,15 +113,16 @@ private struct UI {
 
     var pid: pid_t { process.processIdentifier }
 
-    func runningApp() -> NSRunningApplication? {
-        guard process.isRunning, let running = NSRunningApplication(processIdentifier: pid),
-              running.executableURL?.resolvingSymlinksInPath() == executable else { return nil }
+    func runningApp() throws -> NSRunningApplication? {
+        try require(process.isRunning, .processExited)
+        guard let running = NSRunningApplication(processIdentifier: pid) else { return nil }
+        try require(running.executableURL?.resolvingSymlinksInPath() == executable, .identity)
         return running
     }
 
     func foreground() throws {
-        try require(runningApp() != nil && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-                    .foreground)
+        guard try runningApp() != nil else { throw Stop.identity }
+        try require(NSWorkspace.shared.frontmostApplication?.processIdentifier == pid, .foregroundLost)
     }
 
     func focusedWindow(_ window: AXUIElement) throws {
@@ -116,13 +132,14 @@ private struct UI {
         }
     }
 
-    func mainWindow() throws -> AXUIElement {
-        try foreground()
+    func readyWindow() throws -> AXUIElement {
         return try until(3, .window) {
-            try foreground()
+            guard let running = try runningApp(), running.isFinishedLaunching,
+                  running.activationPolicy == .regular, !running.isHidden else { return nil }
             let windows = elements(app, kAXWindowsAttribute).filter {
                 string($0, kAXRoleAttribute) == kAXWindowRole &&
-                    string($0, kAXSubroleAttribute) == kAXStandardWindowSubrole
+                    string($0, kAXSubroleAttribute) == kAXStandardWindowSubrole &&
+                    value($0, kAXMinimizedAttribute) as? Bool == false
             }
             try require(windows.count <= 1, .window)
             return windows.first
@@ -387,16 +404,24 @@ private func controlled(_ executable: URL, _ args: [String], home: String?,
     let app = AXUIElementCreateApplication(child.processIdentifier)
     try require(AXUIElementSetMessagingTimeout(app, 1) == .success, .action)
     let ui = UI(process: child, executable: executable, app: app)
-    let running = try until(6, .launch) { ui.runningApp() }
+    let running: NSRunningApplication = try until(6, .launch) {
+        guard let app = try ui.runningApp(), app.isFinishedLaunching else { return nil }
+        return app
+    }
+    guard let created = running.launchDate else { throw Stop.identity }
+    let window = try ui.readyWindow()
+    try beforeInput()
     // Give only the freshly launched, attributed app its initial activation.
     // After that point any foreground loss vetoes input rather than restoring it.
-    if NSWorkspace.shared.frontmostApplication?.processIdentifier != ui.pid {
-        try require(running.activate(options: []), .foreground)
-        _ = try until(3, .foreground) {
-            NSWorkspace.shared.frontmostApplication?.processIdentifier == ui.pid ? true : nil as Bool?
-        }
+    if home != nil && NSWorkspace.shared.frontmostApplication?.processIdentifier != ui.pid {
+        guard try ui.runningApp()?.launchDate == created else { throw Stop.identity }
+        try require(running.activate(options: []), .initialActivation)
     }
-    let window = try ui.mainWindow()
+    _ = try until(5, .initialForeground) {
+        guard try ui.runningApp()?.launchDate == created else { throw Stop.identity }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == ui.pid ? true : nil as Bool?
+    }
+    try ui.focusedWindow(window)
     try work(ui, window)
     try require(!child.isRunning, .cleanup)
 }
@@ -411,13 +436,16 @@ private final class FixtureWindow: NSObject, NSWindowDelegate {
 
 private func helper(_ mode: String, expecting: URL?, folder: URL) throws {
     let app = NSApplication.shared
-    app.setActivationPolicy(.regular)
+    try require(app.setActivationPolicy(.regular), .initialActivation)
     app.finishLaunching()
     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 240),
                           styleMask: [.titled, .closable], backing: .buffered, defer: false)
     window.title = controlMessage
     window.center()
     window.makeKeyAndOrderFront(nil)
+    try aqua()
+    try require(window.isVisible && !window.isMiniaturized, .window)
+    app.activate()
     let owner = FixtureWindow()
     window.delegate = owner
     let panel: NSSavePanel = mode == "save" ? NSSavePanel() : NSOpenPanel()
@@ -434,15 +462,19 @@ private func helper(_ mode: String, expecting: URL?, folder: URL) throws {
     throw Stop.result
 }
 
-private func positiveControl(_ own: URL, workspace: URL) throws {
+private func positiveControl(_ fixture: URL, workspace: URL) throws {
     let input = workspace.appendingPathComponent("control-input.txt")
     let output = workspace.appendingPathComponent("control-output.txt")
     let cases: [(String, URL?)] = [("open", input), ("open", nil), ("save", output), ("save", nil)]
     for (mode, file) in cases {
         let args = ["helper", mode, workspace.path, file?.path ?? "-"]
-        try controlled(own, args, home: nil) { ui, window in
-            try ui.dialog(controlMessage, window: window, path: file, saving: mode == "save")
-            try ui.close(window)
+        do {
+            try controlled(fixture, args, home: nil) { ui, window in
+                try ui.dialog(controlMessage, window: window, path: file, saving: mode == "save")
+                try ui.close(window)
+            }
+        } catch let reason as Stop {
+            throw AppKitFailure(panel: mode, selection: file == nil ? "cancel" : "accept", reason: reason)
         }
     }
 }
@@ -520,7 +552,6 @@ private func regular(_ executable: URL, home: URL, file: URL?, locale: String, r
 
 private func run() throws {
     let args = Array(CommandLine.arguments.dropFirst())
-    let own = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
     func url(_ value: String) -> URL { URL(fileURLWithPath: value).resolvingSymlinksInPath() }
     switch args.first {
     case "preflight" where args.count == 1:
@@ -528,8 +559,8 @@ private func run() throws {
         print("ready")
     case "helper" where args.count == 4 && ["open", "save"].contains(args[1]):
         try helper(args[1], expecting: args[3] == "-" ? nil : url(args[3]), folder: url(args[2]))
-    case "control" where args.count == 2:
-        try positiveControl(own, workspace: url(args[1]))
+    case "control" where args.count == 3:
+        try positiveControl(url(args[1]), workspace: url(args[2]))
         print("appkit-control-complete")
     case "regular" where args.count == 8 && ["en", "it"].contains(args[4])
         && ["setup", "settings", "save"].contains(args[5])
@@ -544,6 +575,9 @@ private func run() throws {
 
 do {
     try run()
+} catch let failure as AppKitFailure {
+    print("appkit-\(failure.panel)-\(failure.selection)-\(failure.reason.rawValue)")
+    exit(1)
 } catch let failure as Stop {
     print(failure.rawValue)
     exit([Stop.aquaUnavailable, .accessibilityUnavailable, .targetedInputUnavailable].contains(failure) ? 77 : 1)

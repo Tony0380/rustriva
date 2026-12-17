@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import plistlib
 import re
 import shutil
 import sqlite3
@@ -20,8 +21,11 @@ import threading
 ROOT = Path(__file__).resolve().parents[1]
 CONTROLLER = "tools/macos-picker-controller.swift"
 BLOCKED = {"aqua-unavailable", "accessibility-unavailable", "targeted-input-unavailable"}
-FAILURES = {"isolation", "launch", "foreground", "window", "sheet", "control",
-            "timeout", "action", "result", "cleanup", "collision-unverified", *BLOCKED}
+FAILURES = {"isolation", "launch", "foreground-lost", "window", "sheet", "control",
+            "timeout", "action", "result", "cleanup", "identity", "initial-activation",
+            "initial-foreground", "process-exited", "collision-unverified", *BLOCKED}
+APPKIT_FAILURES = {f"appkit-{panel}-{choice}-{reason}" for panel in ("open", "save")
+                   for choice in ("accept", "cancel") for reason in FAILURES}
 LOCALES = ("en", "it")
 BODY = "Rustriva native picker: café.\n".encode()
 SENTINEL = b"Rustriva owned replacement sentinel\n"
@@ -83,7 +87,25 @@ def controller_action(exe, expected, *args):
     label = result.stdout.strip()
     if result.returncode == 0 and label == expected and not result.stderr:
         return
-    raise Failure(label if label in FAILURES else "controller-process")
+    allowed = APPKIT_FAILURES if args[0] == "control" else FAILURES
+    raise Failure(label if result.returncode == 1 and label in allowed else "controller-process")
+
+
+def appkit_fixture(controller, work):
+    contents = work / "PickerControl.app" / "Contents"
+    macos = contents / "MacOS"
+    macos.mkdir(parents=True)
+    executable = macos / "PickerControl"
+    shutil.copy2(controller, executable)
+    require(digest(executable) == digest(controller), "control-identity")
+    (contents / "Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleIdentifier": "org.rustriva.tests.native-picker-control",
+        "CFBundleName": "Picker Control",
+        "CFBundleExecutable": executable.name,
+        "CFBundlePackageType": "APPL",
+        "LSMinimumSystemVersion": "14.0",
+    }))
+    return executable
 
 
 def preflight(exe):
@@ -296,10 +318,13 @@ def exercise(controller, binary, work):
     require(preflight(controller) == "ready", "capability-changed")
     with tempfile.TemporaryDirectory(prefix="native-picker-control-", dir=work) as owned:
         control = Path(owned).resolve()
-        (control / "control-input.txt").write_bytes(SENTINEL)
-        controller_action(controller, "appkit-control-complete", "control", control)
-        require({p.name for p in control.iterdir()} == {"control-input.txt"}
-                and (control / "control-input.txt").read_bytes() == SENTINEL, "control-state")
+        fixture = appkit_fixture(controller, control)
+        files = control / "files"
+        files.mkdir()
+        (files / "control-input.txt").write_bytes(SENTINEL)
+        controller_action(controller, "appkit-control-complete", "control", fixture, files)
+        require({p.name for p in files.iterdir()} == {"control-input.txt"}
+                and (files / "control-input.txt").read_bytes() == SENTINEL, "control-state")
         print("PASS: AppKit Open and Save accept and cancel control", flush=True)
 
     def driver(home, path, locale, route, mode, url):
