@@ -46,7 +46,8 @@ PICKER_OBSERVATION = re.compile(
     r"scope=(absent|owned|outside) count=[012]"
     r"(?:(?P<ax> ax=(?:success|unavailable|unsupported|denied|failed|other))|"
     r"(?P<nav> tree=(?:same|changed) focus=(?:same|changed|absent|outside) fields=[012]"
-    r" overlays=[012] recipient=(?:owned|other|unread)))?"
+    r" overlays=[012] recipient=(?:owned|other|unread)"
+    r" entries=[012] entry-action=(?:unread|absent|ambiguous|press|unsupported)))?"
 )
 LOCALES = ("en", "it")
 BODY = "Rustriva native picker: café.\n".encode()
@@ -108,20 +109,25 @@ def controller_action(exe, expected, *args):
     result = command((str(exe), *map(str, args)), 60)
     lines = result.stdout.splitlines()
     control = args[0] == "control"
+    cases = APPKIT_CASES
+    if control and len(args) == 4:
+        cases = tuple(case for case in APPKIT_CASES if case.endswith("-cancel") == (args[3] == "cancel"))
+    progress = tuple(f"appkit-{case}-complete" for case in cases)
     completed = []
     if control:
-        for marker in APPKIT_PROGRESS:
+        for marker in progress:
             if not lines or lines[0] != marker:
                 break
             completed.append(lines.pop(0))
     if result.returncode == 0 and lines == [expected] and not result.stderr:
-        if not control or tuple(completed) == APPKIT_PROGRESS:
+        if not control or tuple(completed) == progress:
             return
     if result.returncode == 1 and lines:
         category, *details = lines
         if control and category in APPKIT_FAILURES:
-            if completed and (len(completed) == len(APPKIT_CASES)
-                              or not category.startswith(f"appkit-{APPKIT_CASES[len(completed)]}-")):
+            if (len(completed) == len(cases)
+                    or (len(args) == 4 or completed)
+                    and not category.startswith(f"appkit-{cases[len(completed)]}-")):
                 raise Failure("controller-process")
             stage = [details.pop(0)] if details and details[0] in APPKIT_STAGES else []
             if picker_details(details):
@@ -363,10 +369,8 @@ def observe_save(driver, temp, locale, mode):
         require(set(case.iterdir()) == ({home} if mode == "cancel" else {home, file}), "save-staging")
 
 
-def exercise(controller, binary, work):
-    original = digest(binary)
-    driver_hash = digest(controller)
-    require(preflight(controller) == "ready", "capability-changed")
+def exercise_appkit(controller, work, suite):
+    require(suite in {"cancel", "select"}, "controller-process")
     with tempfile.TemporaryDirectory(prefix="native-picker-control-", dir=work) as owned:
         control = Path(owned).resolve()
         fixture = appkit_fixture(controller, control)
@@ -376,24 +380,42 @@ def exercise(controller, binary, work):
         moved = files / "moved"
         moved.mkdir()
         (moved / "control-input.txt").write_bytes(SENTINEL)
-        controller_action(controller, "appkit-control-complete", "control", fixture, files)
+        controller_action(controller, "appkit-control-complete", "control", fixture, files, suite)
         require({p.name for p in files.iterdir()} == {"control-input.txt", "moved"}
                 and {p.name for p in moved.iterdir()} == {"control-input.txt"}
                 and (files / "control-input.txt").read_bytes() == SENTINEL
                 and (moved / "control-input.txt").read_bytes() == SENTINEL, "control-state")
-        print("PASS: AppKit Open and Save, cancellation, initial folder and changed folder", flush=True)
+    if suite == "cancel":
+        print("PASS: AppKit Open and Save cancellation", flush=True)
+    else:
+        print("PASS: AppKit Open and Save acceptance in initial and changed folders", flush=True)
+
+
+def exercise(controller, binary, work):
+    original = digest(binary)
+    driver_hash = digest(controller)
+    require(preflight(controller) == "ready", "capability-changed")
 
     def driver(home, path, locale, route, mode, url):
         require(digest(binary) == original and digest(controller) == driver_hash, "native-binary-changed")
         controller_action(controller, "regular-ui-complete", "regular", binary, home, path, locale, route, mode, url)
         require(digest(binary) == original and digest(controller) == driver_hash, "native-binary-changed")
 
+    exercise_appkit(controller, work, "cancel")
     for locale in LOCALES:
         for route in ("setup", "settings"):
-            for mode in ("cancel", "preview-cancel", "accept"):
+            observe_import(driver, work, locale, route, "cancel")
+            print(f"PASS: regular {route} import {locale} cancel", flush=True)
+        observe_save(driver, work, locale, "cancel")
+        print(f"PASS: regular text save {locale} cancel", flush=True)
+
+    exercise_appkit(controller, work, "select")
+    for locale in LOCALES:
+        for route in ("setup", "settings"):
+            for mode in ("preview-cancel", "accept"):
                 observe_import(driver, work, locale, route, mode)
                 print(f"PASS: regular {route} import {locale} {mode}", flush=True)
-        for mode in ("cancel", "accept", "collision"):
+        for mode in ("accept", "collision"):
             observe_save(driver, work, locale, mode)
             print(f"PASS: regular text save {locale} {mode}", flush=True)
 

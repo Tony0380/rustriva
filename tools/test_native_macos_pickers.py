@@ -59,6 +59,27 @@ class CapabilityTests(unittest.TestCase):
                 saved.assert_not_called()
             self.assertEqual(list(artifact.parent.iterdir()), [artifact])
 
+    def test_regular_cancellation_is_exercised_before_independent_location_failure(self):
+        with tempfile.TemporaryDirectory() as root:
+            artifact = Path(root) / "artifact"
+            artifact.write_bytes(b"synthetic executable")
+            def appkit(_controller, _work, suite):
+                if suite == "select":
+                    raise pickers.Failure("appkit-open-move-folder-no-transition")
+            with (patch.object(pickers, "preflight", return_value="ready"),
+                  patch.object(pickers, "exercise_appkit", side_effect=appkit) as controls,
+                  patch.object(pickers, "observe_import") as imported,
+                  patch.object(pickers, "observe_save") as saved,
+                  patch("builtins.print")):
+                with self.assertRaisesRegex(pickers.Failure, "^appkit-open-move-folder-no-transition$"):
+                    pickers.exercise(artifact, artifact, artifact.parent)
+            self.assertEqual([call.args[-1] for call in controls.call_args_list], ["cancel", "select"])
+            self.assertEqual([(call.args[2], call.args[3], call.args[4]) for call in imported.call_args_list],
+                             [("en", "setup", "cancel"), ("en", "settings", "cancel"),
+                              ("it", "setup", "cancel"), ("it", "settings", "cancel")])
+            self.assertEqual([(call.args[2], call.args[3]) for call in saved.call_args_list],
+                             [("en", "cancel"), ("it", "cancel")])
+
     def test_controller_reports_only_fixed_subcases_after_preflight(self):
         labels = ("appkit-open-accept-initial-activation", "appkit-open-cancel-initial-foreground",
                   "appkit-save-accept-process-exited", "appkit-save-cancel-native-creation-changed",
@@ -126,7 +147,8 @@ class CapabilityTests(unittest.TestCase):
         }
         for reason, evidence in cases.items():
             lines = [*progress, f"appkit-open-move-{reason}", stage,
-                     f"picker-stage=folder-selector role=list scope=owned count=1 {evidence}"]
+                     f"picker-stage=folder-selector role=list scope=owned count=1 {evidence}"
+                     " entries=0 entry-action=absent"]
             with (self.subTest(reason=reason),
                   patch.object(pickers, "command", return_value=process(1, "\n".join(lines)))):
                 with self.assertRaisesRegex(pickers.Failure, f"^appkit-open-move-{reason} "):
@@ -134,7 +156,7 @@ class CapabilityTests(unittest.TestCase):
         for unsafe in ("fields=3", "recipient=123456", "recipient=/tmp", "pid=1"):
             lines = [*progress, "appkit-open-move-folder-outside-scope", stage,
                      "picker-stage=folder-selector role=list scope=owned count=1 tree=changed focus=outside "
-                     f"fields=0 overlays=0 recipient=other {unsafe}"]
+                     f"fields=0 overlays=0 recipient=other entries=0 entry-action=absent {unsafe}"]
             with patch.object(pickers, "command", return_value=process(1, "\n".join(lines))):
                 with self.assertRaisesRegex(pickers.Failure, "^controller-process$"):
                     pickers.controller_action("compiled", complete, "control")

@@ -180,16 +180,31 @@ private struct FolderNavigation {
     let fields: Int
     let overlays: Int
     let recipient: AXRecipient
+    let directoryEntries: Int
+    let directoryAction: DirectoryAction
 
     var status: String {
         "tree=\(treeChanged ? "changed" : "same") focus=\(focus.rawValue) fields=\(min(2, fields))"
             + " overlays=\(min(2, overlays)) recipient=\(recipient.rawValue)"
+            + " entries=\(min(2, directoryEntries)) entry-action=\(directoryAction.rawValue)"
     }
 
     var rejection: Stop {
         if focus == .outside { return .folderOutsideScope }
         if focus == .same { return treeChanged ? .folderFocusUnchanged : .folderNoTransition }
         return .folderSelectorAmbiguous
+    }
+}
+
+private enum DirectoryAction: String {
+    case unread, absent, ambiguous, press, unsupported
+}
+
+private enum DirectoryCheckpoint: String, CaseIterable, Hashable {
+    case initial, selecting, confirming
+
+    func file(_ gate: URL, result: String) -> URL {
+        gate.appendingPathComponent("directory-\(rawValue)-\(result)")
     }
 }
 
@@ -603,6 +618,34 @@ private final class UI {
         return owner == pid ? .owned : .other
     }
 
+    private func directoryActions(_ nodes: [AXUIElement], target: URL,
+                                  in sheet: AXUIElement) -> (Int, DirectoryAction) {
+        let rows = nodes.filter { node in
+            recipient(node) == .owned && below(node, sheet)
+                && [kAXRowRole, kAXCellRole, "AXIcon", "AXListItem"].contains(string(node, kAXRoleAttribute) ?? "")
+                && fileURL(node, kAXURLAttribute)?.path == target.path
+        }
+        guard rows.count == 1 else { return (rows.count, rows.isEmpty ? .absent : .ambiguous) }
+        var actions: CFArray?
+        guard AXUIElementCopyActionNames(rows[0], &actions) == .success,
+              let names = actions as? [String] else { return (1, .unread) }
+        return (1, names.contains(kAXPressAction) ? .press : .unsupported)
+    }
+
+    private func attestFixtureDirectory(_ gate: URL?, _ checkpoint: DirectoryCheckpoint,
+                                        in sheet: AXUIElement, window: AXUIElement) throws -> Bool {
+        guard let gate else { return false }
+        try samePanel(sheet, window: window)
+        try markPanelGate(checkpoint.file(gate, result: "request"))
+        return try until(3, .fixtureFolder) {
+            try samePanel(sheet, window: window)
+            let match = try hasPanelGate(checkpoint.file(gate, result: "match"))
+            let other = try hasPanelGate(checkpoint.file(gate, result: "different"))
+            try require(!(match && other), .fixtureFolder)
+            return (match || other) ? match : nil
+        }
+    }
+
     func send(_ key: CGKeyCode, flags: CGEventFlags = [], focused: AXUIElement,
               within root: AXUIElement, window: AXUIElement) throws {
         try focusedWindow(window)
@@ -638,7 +681,8 @@ private final class UI {
             let current = reference(app, kAXFocusedUIElementAttribute)
             let owner = recipient(current)
             let scope = FolderNavigation(treeChanged: false, focus: current == nil ? .absent : .same,
-                                         fields: 0, overlays: 0, recipient: owner)
+                                         fields: 0, overlays: 0, recipient: owner,
+                                         directoryEntries: 0, directoryAction: .unread)
             observePicker(.initialFocus, owner == .owned ? current : nil, in: sheet,
                           count: current == nil ? 0 : 1, navigation: scope)
             if current != nil { try require(owner == .owned, .folderRecipient) }
@@ -656,8 +700,10 @@ private final class UI {
         }
         let prior = try descendants(sheet)
         let previousWindows = elements(app, kAXWindowsAttribute)
+        let (originalEntries, originalAction) = directoryActions(prior, target: path, in: sheet)
         var progress = FolderNavigation(treeChanged: false, focus: .same, fields: 0, overlays: 0,
-                                        recipient: recipient(focused))
+                                        recipient: recipient(focused), directoryEntries: originalEntries,
+                                        directoryAction: originalAction)
         observePicker(.folderShortcut, focused, in: sheet, count: 1, navigation: progress)
         try send(5, flags: [.maskCommand, .maskShift], focused: focused, within: sheet, window: window)
         let input: (AXUIElement, AXUIElement)
@@ -683,8 +729,10 @@ private final class UI {
                 } else {
                     focus = .absent
                 }
+                let (entries, action) = directoryActions(now, target: path, in: sheet)
                 progress = FolderNavigation(treeChanged: treeChanged, focus: focus, fields: fields.count,
-                                            overlays: overlays.count, recipient: owner)
+                                            overlays: overlays.count, recipient: owner,
+                                            directoryEntries: entries, directoryAction: action)
                 observePicker(.folderSelector, owner == .owned && focus != .outside ? candidate : nil, in: sheet,
                               count: candidate == nil ? 0 : 1, navigation: progress)
                 try require(focus != .outside, .folderOutsideScope)
@@ -731,11 +779,12 @@ private final class UI {
         return paths.first
     }
 
-    private func fileItem(_ path: URL, in sheet: AXUIElement) throws -> AXUIElement? {
+    private func fileItem(_ path: URL, in sheet: AXUIElement,
+                          fixtureFolderMatches: Bool = false) throws -> AXUIElement? {
         let directory = path.deletingLastPathComponent().path
         let presented = try visibleFolder(sheet)
         if let presented, presented != directory { return nil }
-        let folderKnown = presented == directory
+        let folderKnown = presented == directory || (presented == nil && fixtureFolderMatches)
         let itemRoles = [kAXRowRole, kAXCellRole, "AXIcon", "AXListItem"]
         func itemMatches(_ item: AXUIElement) throws -> Bool {
             let labels = try descendants(item).filter { below($0, item) }
@@ -777,15 +826,17 @@ private final class UI {
         let owner: (AXUIElement, String)?
     }
 
-    private func selectFile(_ path: URL, in sheet: AXUIElement, window: AXUIElement) throws -> SelectedFile {
+    private func selectFile(_ path: URL, in sheet: AXUIElement, window: AXUIElement,
+                            fixtureFolderMatches: Bool) throws -> SelectedFile {
         let item: AXUIElement = try until(6, .control) {
             try samePanel(sheet, window: window)
-            return try fileItem(path, in: sheet)
+            return try fileItem(path, in: sheet, fixtureFolderMatches: fixtureFolderMatches)
         }
         try samePanel(sheet, window: window)
         try focusedWindow(window)
         try require(recipient(sheet) == .owned && recipient(item) == .owned, .folderRecipient)
-        try require(try fileItem(path, in: sheet).map { CFEqual($0, item) } == true, .control)
+        try require(try fileItem(path, in: sheet, fixtureFolderMatches: fixtureFolderMatches)
+                    .map { CFEqual($0, item) } == true, .control)
         let selection = SelectedFile(item: item, owner: selectionOwner(item, in: sheet))
         if let (container, attribute) = selection.owner {
             try require(recipient(container) == .owned, .folderRecipient)
@@ -798,14 +849,17 @@ private final class UI {
         }
         _ = try until(3, .control) {
             try samePanel(sheet, window: window)
-            return try selectedFile(selection, path: path, in: sheet) ? true : nil as Bool?
+            return try selectedFile(selection, path: path, in: sheet, fixtureFolderMatches: fixtureFolderMatches)
+                ? true : nil as Bool?
         }
         return selection
     }
 
-    private func selectedFile(_ selected: SelectedFile, path: URL, in sheet: AXUIElement) throws -> Bool {
+    private func selectedFile(_ selected: SelectedFile, path: URL, in sheet: AXUIElement,
+                              fixtureFolderMatches: Bool) throws -> Bool {
         let item = selected.item
-        guard try fileItem(path, in: sheet).map({ CFEqual($0, item) }) == true else { return false }
+        guard try fileItem(path, in: sheet, fixtureFolderMatches: fixtureFolderMatches)
+            .map({ CFEqual($0, item) }) == true else { return false }
         if let (container, attribute) = selected.owner {
             guard below(container, sheet), let selection = value(container, attribute) as? [AXUIElement] else {
                 return false
@@ -882,7 +936,7 @@ private final class UI {
     }
 
     func dialog(_ message: String, window: AXUIElement, path: URL?, saving: Bool,
-                replacing: Bool = false, changingDirectory: Bool = false) throws {
+                replacing: Bool = false, changingDirectory: Bool = false, fixtureGate: URL? = nil) throws {
         let sheet = try panel(message, window: window)
         awaitingFixturePanel = false
         var selected: SelectedFile?
@@ -894,7 +948,9 @@ private final class UI {
                 try require(try visibleFolder(sheet) != directory.path, .fixtureFolder)
                 alreadyThere = false
             } else {
-                let matchingDirectory = try visibleFolder(sheet) == directory.path
+                let observed = try visibleFolder(sheet)
+                let fixtureMatches = try attestFixtureDirectory(fixtureGate, .initial, in: sheet, window: window)
+                let matchingDirectory = observed == directory.path || (observed == nil && fixtureMatches)
                 if matchingDirectory || saving {
                     alreadyThere = matchingDirectory
                 } else {
@@ -902,13 +958,16 @@ private final class UI {
                 }
             }
             if !alreadyThere { try folder(directory, panel: sheet, window: window) }
+            let fixtureMatches = try attestFixtureDirectory(fixtureGate, .selecting, in: sheet, window: window)
+            try require(fixtureGate == nil || fixtureMatches, .fixtureFolder)
             if saving {
-                try require(try visibleFolder(sheet) == directory.path, .control)
+                let observed = try visibleFolder(sheet)
+                try require(observed == directory.path || (observed == nil && fixtureMatches), .control)
                 let field = try saveName(sheet, window: window)
                 try set(path.lastPathComponent, on: field, in: sheet)
                 filename = field
             } else {
-                selected = try selectFile(path, in: sheet, window: window)
+                selected = try selectFile(path, in: sheet, window: window, fixtureFolderMatches: fixtureMatches)
             }
         }
         let attribute = path == nil ? kAXCancelButtonAttribute : kAXDefaultButtonAttribute
@@ -922,11 +981,22 @@ private final class UI {
             original = nil
         }
         try samePanel(sheet, window: window)
+        // Only the owned AppKit helper supplies this additional path proof. The
+        // normal browser never receives a gate or a test path through this channel.
+        let fixtureMatches: Bool
+        if path != nil {
+            fixtureMatches = try attestFixtureDirectory(fixtureGate, .confirming, in: sheet, window: window)
+        } else {
+            fixtureMatches = false
+        }
+        try require(path == nil || fixtureGate == nil || fixtureMatches, .fixtureFolder)
         if let path, let selected {
-            try require(try selectedFile(selected, path: path, in: sheet), .control)
+            try require(try selectedFile(selected, path: path, in: sheet, fixtureFolderMatches: fixtureMatches), .control)
         }
         if let path, let filename {
-            try require(try visibleFolder(sheet) == path.deletingLastPathComponent().path, .control)
+            let observed = try visibleFolder(sheet)
+            try require(observed == path.deletingLastPathComponent().path || (observed == nil && fixtureMatches),
+                        .control)
             observePicker(.fileSelection, filename, in: sheet, count: 1)
             try require(below(filename, sheet) && string(filename, kAXValueAttribute) == path.lastPathComponent,
                         .control)
@@ -1119,6 +1189,23 @@ private func helper(_ mode: String, expecting: URL?, folder: URL, gate: URL) thr
     func keyWindow() -> Bool {
         window.isVisible && !window.isMiniaturized && window.isKeyWindow && app.keyWindow === window
     }
+    var answered: Set<DirectoryCheckpoint> = []
+    func observeDirectoryRequests() {
+        guard let expecting, panel.isVisible, window.attachedSheet === panel, !owner.windowClosed,
+              frontmost() else { return }
+        do {
+            for checkpoint in DirectoryCheckpoint.allCases where !answered.contains(checkpoint) {
+                guard try hasPanelGate(checkpoint.file(gate, result: "request")) else { continue }
+                let current = panel.directoryURL?.resolvingSymlinksInPath().standardizedFileURL.path
+                let target = expecting.deletingLastPathComponent().standardizedFileURL.path
+                try markPanelGate(checkpoint.file(gate, result: current == target ? "match" : "different"))
+                answered.insert(checkpoint)
+            }
+        } catch { exit(FixtureExit.initialFolder.rawValue) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50)) {
+            observeDirectoryRequests()
+        }
+    }
     var acknowledged = false
     func markClose(_ name: String, stage: FixtureStage) {
         do { try markPanelGate(gate.appendingPathComponent(name)) }
@@ -1180,6 +1267,7 @@ private func helper(_ mode: String, expecting: URL?, folder: URL, gate: URL) thr
             catch { exit(FixtureExit.authorization.rawValue) }
             owner.panelAttached = true
             FixtureStage.panelVisible.report()
+            observeDirectoryRequests()
         }
     }
     func waitForController() {
@@ -1221,7 +1309,7 @@ private func helper(_ mode: String, expecting: URL?, folder: URL, gate: URL) thr
     exit(owner.status)
 }
 
-private func positiveControl(_ fixture: URL, workspace: URL) throws {
+private func positiveControl(_ fixture: URL, workspace: URL, suite: String) throws {
     let input = workspace.appendingPathComponent("control-input.txt")
     let output = workspace.appendingPathComponent("control-output.txt")
     let otherFolder = workspace.appendingPathComponent("moved")
@@ -1234,6 +1322,7 @@ private func positiveControl(_ fixture: URL, workspace: URL) throws {
     ]
     for (index, test) in cases.enumerated() {
         let (mode, file, moving) = test
+        if (file == nil) != (suite == "cancel") { continue }
         let selection = moving ? "move" : file == nil ? "cancel" : "accept"
         let gate = workspace.deletingLastPathComponent().appendingPathComponent("panel-permit-\(index)")
         try require(!FileManager.default.fileExists(atPath: gate.path), .isolation)
@@ -1242,7 +1331,7 @@ private func positiveControl(_ fixture: URL, workspace: URL) throws {
         do {
             try controlled(fixture, args, home: nil, stagePipe: stagePipe, panelGate: gate) { ui, window in
                 try ui.dialog(controlMessage, window: window, path: file, saving: mode == "save",
-                              changingDirectory: moving)
+                              changingDirectory: moving, fixtureGate: gate)
                 try ui.closeFixture(window, gate: gate)
             }
         } catch let reason as Stop {
@@ -1337,8 +1426,8 @@ private func run() throws {
     case "helper" where args.count == 5 && ["open", "save"].contains(args[1]):
         try helper(args[1], expecting: args[3] == "-" ? nil : url(args[3]),
                    folder: url(args[2]), gate: url(args[4]))
-    case "control" where args.count == 3:
-        try positiveControl(url(args[1]), workspace: url(args[2]))
+    case "control" where args.count == 4 && ["cancel", "select"].contains(args[3]):
+        try positiveControl(url(args[1]), workspace: url(args[2]), suite: args[3])
         print("appkit-control-complete")
     case "regular" where args.count == 8 && ["en", "it"].contains(args[4])
         && ["setup", "settings", "save"].contains(args[5])
