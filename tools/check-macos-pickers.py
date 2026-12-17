@@ -22,13 +22,17 @@ ROOT = Path(__file__).resolve().parents[1]
 CONTROLLER = "tools/macos-picker-controller.swift"
 BLOCKED = {"aqua-unavailable", "accessibility-unavailable", "targeted-input-unavailable"}
 FAILURES = {"isolation", "launch", "foreground-lost", "window", "sheet", "control",
-            "timeout", "action", "result", "cleanup", "identity", "initial-activation",
-            "initial-foreground", "process-exited", "fixture-signal-no-stage", "fixture-signal-started",
-            "fixture-signal-window-ready", "fixture-signal-panel-requested", "fixture-signal-panel-visible",
+            "timeout", "action", "result", "cleanup", "initial-activation", "initial-foreground",
+            "native-process-unavailable", "native-executable-unavailable", "native-executable-mismatch",
+            "native-creation-changed", "app-not-registered", "app-executable-unavailable",
+            "app-executable-mismatch", "app-launch-date-lost", "app-launch-date-changed",
+            "process-exited", "fixture-signal",
             "unexpected-fixture-file", "unexpected-fixture-cancel", "unexpected-fixture-accept",
             "collision-unverified", *BLOCKED}
 APPKIT_FAILURES = {f"appkit-{panel}-{choice}-{reason}" for panel in ("open", "save")
                    for choice in ("accept", "cancel") for reason in FAILURES}
+APPKIT_STAGES = {"fixture-stage=started", "fixture-stage=window-ready",
+                 "fixture-stage=panel-requested", "fixture-stage=panel-visible"}
 LOCALES = ("en", "it")
 BODY = "Rustriva native picker: café.\n".encode()
 SENTINEL = b"Rustriva owned replacement sentinel\n"
@@ -87,11 +91,16 @@ def build_controller(work):
 
 def controller_action(exe, expected, *args):
     result = command((str(exe), *map(str, args)), 60)
-    label = result.stdout.strip()
-    if result.returncode == 0 and label == expected and not result.stderr:
+    lines = result.stdout.splitlines()
+    if result.returncode == 0 and lines == [expected] and not result.stderr:
         return
-    allowed = APPKIT_FAILURES if args[0] == "control" else FAILURES
-    raise Failure(label if result.returncode == 1 and label in allowed else "controller-process")
+    if result.returncode == 1 and lines:
+        if args[0] == "control" and lines[0] in APPKIT_FAILURES:
+            if len(lines) == 1 or (len(lines) == 2 and lines[1] in APPKIT_STAGES):
+                raise Failure(" ".join(lines))
+        if args[0] == "regular" and len(lines) == 1 and lines[0] in FAILURES:
+            raise Failure(lines[0])
+    raise Failure("controller-process")
 
 
 def appkit_fixture(controller, work):

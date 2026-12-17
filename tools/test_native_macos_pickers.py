@@ -61,9 +61,11 @@ class CapabilityTests(unittest.TestCase):
 
     def test_controller_reports_only_fixed_subcases_after_preflight(self):
         labels = ("appkit-open-accept-initial-activation", "appkit-open-cancel-initial-foreground",
-                  "appkit-save-accept-process-exited", "appkit-save-cancel-identity",
-                  "appkit-save-accept-foreground-lost", "appkit-open-accept-fixture-signal-panel-visible",
-                  "appkit-open-cancel-fixture-signal-panel-requested",
+                  "appkit-save-accept-process-exited", "appkit-save-cancel-native-creation-changed",
+                  "appkit-save-accept-foreground-lost", "appkit-open-accept-fixture-signal",
+                  "appkit-open-cancel-native-executable-mismatch",
+                  "appkit-open-accept-app-not-registered", "appkit-open-accept-app-executable-unavailable",
+                  "appkit-open-accept-app-launch-date-changed", "appkit-open-accept-app-launch-date-lost",
                   "appkit-save-accept-unexpected-fixture-file", "appkit-save-accept-unexpected-fixture-cancel",
                   "appkit-open-cancel-unexpected-fixture-accept", "appkit-save-cancel-aqua-unavailable")
         for label in labels:
@@ -71,11 +73,20 @@ class CapabilityTests(unittest.TestCase):
                 with self.assertRaisesRegex(pickers.Failure, f"^{label}$"):
                     pickers.controller_action("compiled", "appkit-control-complete", "control")
         for outcome in (process(1, "appkit-open-accept-title:/any"), process(77, "aqua-unavailable"),
+                        process(1, "appkit-open-accept-window\nfixture-stage=/private"),
                         process(1, "appkit-open-unplanned-initial-activation")):
             with patch.object(pickers, "command", return_value=outcome):
                 with self.assertRaisesRegex(pickers.Failure, "^controller-process$"):
                     pickers.controller_action("compiled", "appkit-control-complete", "control")
 
+    def test_owned_fixture_stage_survives_exit_and_identity_failures(self):
+        labels = ("appkit-open-accept-fixture-signal", "appkit-save-accept-process-exited",
+                  "appkit-open-accept-native-executable-mismatch")
+        for label in labels:
+            with self.subTest(label=label), patch.object(
+                    pickers, "command", return_value=process(1, label + "\nfixture-stage=panel-requested")):
+                with self.assertRaisesRegex(pickers.Failure, f"^{label} fixture-stage=panel-requested$"):
+                    pickers.controller_action("compiled", "appkit-control-complete", "control")
 
 class TrafficTests(unittest.TestCase):
     def test_anonymous_worker_and_wrong_traffic(self):

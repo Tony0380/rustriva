@@ -1,19 +1,24 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import Darwin
 
 private enum Stop: String, Error {
     case aquaUnavailable = "aqua-unavailable"
     case accessibilityUnavailable = "accessibility-unavailable"
     case targetedInputUnavailable = "targeted-input-unavailable"
     case isolation, launch, window, sheet, control, timeout, action, result, cleanup
-    case identity
+    case nativeProcessUnavailable = "native-process-unavailable"
+    case nativeExecutableUnavailable = "native-executable-unavailable"
+    case nativeExecutableMismatch = "native-executable-mismatch"
+    case nativeCreationChanged = "native-creation-changed"
+    case appUnregistered = "app-not-registered"
+    case appExecutableUnavailable = "app-executable-unavailable"
+    case appExecutableMismatch = "app-executable-mismatch"
+    case appLaunchDateChanged = "app-launch-date-changed"
+    case appLaunchDateLost = "app-launch-date-lost"
     case processExited = "process-exited"
-    case fixtureSignalNoStage = "fixture-signal-no-stage"
-    case fixtureSignalStarted = "fixture-signal-started"
-    case fixtureSignalWindow = "fixture-signal-window-ready"
-    case fixtureSignalPanelRequested = "fixture-signal-panel-requested"
-    case fixtureSignalPanelVisible = "fixture-signal-panel-visible"
+    case fixtureSignal = "fixture-signal"
     case unexpectedFixtureFile = "unexpected-fixture-file"
     case unexpectedFixtureCancel = "unexpected-fixture-cancel"
     case unexpectedFixtureAccept = "unexpected-fixture-accept"
@@ -67,22 +72,16 @@ private enum FixtureStage: String, CaseIterable {
         FileHandle.standardOutput.write(Data((rawValue + "\n").utf8))
     }
 
-    static func signal(_ log: FileHandle?) -> Stop {
-        guard let log, let bytes = try? log.read(upToCount: 64),
+    static func last(_ pipe: Pipe) -> FixtureStage? {
+        try? pipe.fileHandleForWriting.close()
+        guard let bytes = try? pipe.fileHandleForReading.read(upToCount: 64),
               let text = String(data: bytes, encoding: .ascii),
-              text.hasSuffix("\n") else { return .fixtureSignalNoStage }
+              text.hasSuffix("\n") else { return nil }
         let announced = text.split(separator: "\n").map(String.init)
         // Accept only the fixed staged prefix emitted by the exact owned fixture.
         guard announced == allCases.prefix(announced.count).map(\.rawValue),
-              let lastName = announced.last, let last = Self(rawValue: lastName) else {
-            return .fixtureSignalNoStage
-        }
-        switch last {
-        case .started: return .fixtureSignalStarted
-        case .windowReady: return .fixtureSignalWindow
-        case .panelRequested: return .fixtureSignalPanelRequested
-        case .panelVisible: return .fixtureSignalPanelVisible
-        }
+              let lastName = announced.last else { return nil }
+        return Self(rawValue: lastName)
     }
 }
 
@@ -90,6 +89,62 @@ private struct AppKitFailure: Error {
     let panel: String
     let selection: String
     let reason: Stop
+    let stage: FixtureStage?
+}
+
+private struct FileIdentity: Equatable {
+    let device: dev_t
+    let inode: ino_t
+
+    init(_ info: stat) throws {
+        try require(info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), .nativeExecutableUnavailable)
+        device = info.st_dev
+        inode = info.st_ino
+    }
+
+    static func held(_ file: FileHandle) throws -> FileIdentity {
+        var info = stat()
+        try require(fstat(file.fileDescriptor, &info) == 0, .nativeExecutableUnavailable)
+        return try FileIdentity(info)
+    }
+
+    static func at(_ url: URL) throws -> FileIdentity {
+        var info = stat()
+        let result = url.withUnsafeFileSystemRepresentation { path in
+            path.map { lstat($0, &info) } ?? -1
+        }
+        try require(result == 0, .nativeExecutableUnavailable)
+        return try FileIdentity(info)
+    }
+}
+
+private struct Creation: Equatable {
+    let seconds: UInt64
+    let micros: UInt64
+
+    init(pid: pid_t) throws {
+        var info = proc_bsdinfo()
+        let count = Int32(MemoryLayout<proc_bsdinfo>.size)
+        try require(proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, count) == count,
+                    .nativeProcessUnavailable)
+        try require(info.pbi_ppid == UInt32(getpid()) && info.pbi_pid == UInt32(pid)
+                    && info.pbi_uid == getuid() && info.pbi_start_tvsec > 0
+                    && info.pbi_start_tvusec < 1_000_000, .nativeCreationChanged)
+        seconds = info.pbi_start_tvsec
+        micros = info.pbi_start_tvusec
+    }
+}
+
+private func nativeExecutable(_ pid: pid_t) throws -> URL {
+    var buffer = [CChar](repeating: 0, count: Int(PROC_PIDPATHINFO_MAXSIZE))
+    let length = buffer.withUnsafeMutableBytes {
+        proc_pidpath(pid, $0.baseAddress, UInt32($0.count))
+    }
+    try require(length > 0 && Int(length) < buffer.count && buffer[Int(length)] == 0,
+                .nativeExecutableUnavailable)
+    guard let path = buffer.withUnsafeBufferPointer({ String(validatingUTF8: $0.baseAddress!) }),
+          path.hasPrefix("/") else { throw Stop.nativeExecutableUnavailable }
+    return URL(fileURLWithPath: path).resolvingSymlinksInPath()
 }
 
 private func require(_ value: Bool, _ failure: Stop) throws {
@@ -177,32 +232,90 @@ private func descendants(_ element: AXUIElement) throws -> [AXUIElement] {
     return result
 }
 
-private struct UI {
+private final class UI {
     let process: Process
     let executable: URL
     let app: AXUIElement
-    let fixtureLog: FileHandle?
+    let file: FileHandle
+    let image: FileIdentity
+    let fixture: Bool
+    private var creation: Creation?
+    private var appLaunchDate: Date?
+
+    init(process: Process, executable: URL, file: FileHandle, image: FileIdentity, fixture: Bool) {
+        self.process = process
+        self.executable = executable
+        self.file = file
+        self.image = image
+        self.fixture = fixture
+        app = AXUIElementCreateApplication(process.processIdentifier)
+    }
 
     var pid: pid_t { process.processIdentifier }
 
     func exitFailure() -> Stop {
-        if fixtureLog != nil {
-            if process.terminationReason == .uncaughtSignal { return FixtureStage.signal(fixtureLog) }
+        if fixture {
+            if process.terminationReason == .uncaughtSignal { return .fixtureSignal }
             if let event = FixtureExit(rawValue: process.terminationStatus) { return event.reason }
         }
         return .processExited
     }
 
     func runningApp() throws -> NSRunningApplication? {
-        if !process.isRunning { throw exitFailure() }
-        guard let running = NSRunningApplication(processIdentifier: pid),
-              let image = running.executableURL else { return nil }
-        try require(image.resolvingSymlinksInPath() == executable, .identity)
-        return running
+        do {
+            if !process.isRunning { throw exitFailure() }
+            let current = try Creation(pid: pid)
+            let path = try nativeExecutable(pid)
+            try require(path == executable, .nativeExecutableMismatch)
+            let observed = try FileIdentity.at(path)
+            let retained = try FileIdentity.held(file)
+            try require(observed == image && retained == image,
+                        .nativeExecutableMismatch)
+            let again = try Creation(pid: pid)
+            try require(again == current && (creation == nil || creation == current), .nativeCreationChanged)
+            creation = current
+            guard let running = NSRunningApplication(processIdentifier: pid) else { throw Stop.appUnregistered }
+            guard let url = running.executableURL?.resolvingSymlinksInPath() else {
+                throw Stop.appExecutableUnavailable
+            }
+            try require(url == path, .appExecutableMismatch)
+            let providerImage = try FileIdentity.at(url)
+            try require(providerImage == image, .appExecutableMismatch)
+            if let date = appLaunchDate {
+                guard let observedDate = running.launchDate else { throw Stop.appLaunchDateLost }
+                try require(observedDate == date, .appLaunchDateChanged)
+            } else {
+                // The retained child and kernel creation timestamp remain authoritative.
+                appLaunchDate = running.launchDate
+            }
+            return running.isFinishedLaunching ? running : nil
+        } catch {
+            if !process.isRunning { throw exitFailure() }
+            throw error
+        }
+    }
+
+    func readyApp() throws -> NSRunningApplication {
+        var transient: Stop = .launch
+        do {
+            return try until(6, .launch) {
+                do {
+                    if let app = try runningApp() { return app }
+                    transient = .launch
+                } catch let reason as Stop where [.nativeProcessUnavailable, .nativeExecutableUnavailable,
+                                                   .appUnregistered, .appExecutableUnavailable].contains(reason) {
+                    transient = reason
+                }
+                return nil
+            }
+        } catch Stop.launch {
+            if !process.isRunning { throw exitFailure() }
+            throw transient
+        }
     }
 
     func foreground() throws {
-        guard try runningApp() != nil else { throw Stop.identity }
+        guard try runningApp() != nil else { throw Stop.launch }
         try require(NSWorkspace.shared.frontmostApplication?.processIdentifier == pid, .foregroundLost)
     }
 
@@ -459,9 +572,13 @@ private struct UI {
     }
 }
 
-private func controlled(_ executable: URL, _ args: [String], home: String?,
+private func controlled(_ executable: URL, _ args: [String], home: String?, stagePipe: Pipe? = nil,
                         _ work: (UI, AXUIElement) throws -> Void) throws {
     try beforeInput()
+    let file = try FileHandle(forReadingFrom: executable)
+    defer { try? file.close() }
+    let image = try FileIdentity.held(file)
+    try require(try FileIdentity.at(executable) == image, .nativeExecutableMismatch)
     let child = Process()
     child.executableURL = executable
     child.arguments = args
@@ -470,7 +587,6 @@ private func controlled(_ executable: URL, _ args: [String], home: String?,
         // HOME directs ordinary Rustriva profile paths into the owned fixture only.
         child.environment = ["HOME": home, "PATH": "/usr/bin:/bin", "TMPDIR": home]
     }
-    let stagePipe = home == nil ? Pipe() : nil
     if let stagePipe { child.standardOutput = stagePipe }
     else { child.standardOutput = FileHandle.nullDevice }
     child.standardError = FileHandle.nullDevice
@@ -487,24 +603,19 @@ private func controlled(_ executable: URL, _ args: [String], home: String?,
             child.waitUntilExit()
         }
     }
-    let app = AXUIElementCreateApplication(child.processIdentifier)
-    try require(AXUIElementSetMessagingTimeout(app, 1) == .success, .action)
-    let ui = UI(process: child, executable: executable, app: app, fixtureLog: stagePipe?.fileHandleForReading)
-    let running: NSRunningApplication = try until(6, .launch) {
-        guard let app = try ui.runningApp(), app.isFinishedLaunching else { return nil }
-        return app
-    }
-    guard let created = running.launchDate else { throw Stop.identity }
+    let ui = UI(process: child, executable: executable, file: file, image: image, fixture: stagePipe != nil)
+    let running = try ui.readyApp()
+    try require(AXUIElementSetMessagingTimeout(ui.app, 1) == .success, .action)
     let window = try ui.readyWindow()
     try beforeInput()
     // Give only the freshly launched, attributed app its initial activation.
     // After that point any foreground loss vetoes input rather than restoring it.
     if home != nil && NSWorkspace.shared.frontmostApplication?.processIdentifier != ui.pid {
-        guard try ui.runningApp()?.launchDate == created else { throw Stop.identity }
+        guard try ui.runningApp() != nil else { throw Stop.launch }
         try require(running.activate(options: []), .initialActivation)
     }
     _ = try until(5, .initialForeground) {
-        guard try ui.runningApp()?.launchDate == created else { throw Stop.identity }
+        guard try ui.runningApp() != nil else { throw Stop.launch }
         return NSWorkspace.shared.frontmostApplication?.processIdentifier == ui.pid ? true : nil as Bool?
     }
     try ui.focusedWindow(window)
@@ -520,6 +631,19 @@ private final class FixtureWindow: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) { exit(status) }
 }
 
+private func observeFixture(_ deadline: TimeInterval, _ error: FixtureExit,
+                            _ observe: @escaping () -> Bool, _ ready: @escaping () -> Void) {
+    if observe() {
+        ready()
+    } else if ProcessInfo.processInfo.systemUptime >= deadline {
+        exit(error.rawValue)
+    } else {
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50)) {
+            observeFixture(deadline, error, observe, ready)
+        }
+    }
+}
+
 private func helper(_ mode: String, expecting: URL?, folder: URL) throws {
     FixtureStage.started.report()
     let app = NSApplication.shared
@@ -531,34 +655,40 @@ private func helper(_ mode: String, expecting: URL?, folder: URL) throws {
                           styleMask: [.titled, .closable], backing: .buffered, defer: false)
     window.title = controlMessage
     window.center()
-    window.makeKeyAndOrderFront(nil)
-    try aqua()
-    _ = try until(3, .window) { window.isVisible && !window.isMiniaturized ? true : nil as Bool? }
-    FixtureStage.windowReady.report()
-    app.activate()
     let owner = FixtureWindow()
     window.delegate = owner
     let panel: NSSavePanel = mode == "save" ? NSSavePanel() : NSOpenPanel()
     panel.message = controlMessage
     panel.directoryURL = folder
     if mode == "save" { panel.nameFieldStringValue = "initial.txt" }
-    FixtureStage.panelRequested.report()
-    panel.beginSheetModal(for: window) { answer in
-        if let expecting {
-            if answer == .OK {
-                owner.status = panel.url?.standardizedFileURL == expecting.standardizedFileURL
-                    ? 0 : FixtureExit.wrongFile.rawValue
-            } else if answer == .cancel {
-                owner.status = FixtureExit.unexpectedCancel.rawValue
+    DispatchQueue.main.async {
+        window.makeKeyAndOrderFront(nil)
+        observeFixture(ProcessInfo.processInfo.systemUptime + 3, .window,
+                       { window.isVisible && !window.isMiniaturized }) {
+            do { try aqua() } catch { exit(FixtureExit.aqua.rawValue) }
+            FixtureStage.windowReady.report()
+            app.activate()
+            FixtureStage.panelRequested.report()
+            panel.beginSheetModal(for: window) { answer in
+                if let expecting {
+                    if answer == .OK {
+                        owner.status = panel.url?.standardizedFileURL == expecting.standardizedFileURL
+                            ? 0 : FixtureExit.wrongFile.rawValue
+                    } else if answer == .cancel {
+                        owner.status = FixtureExit.unexpectedCancel.rawValue
+                    }
+                } else if answer == .cancel {
+                    owner.status = 0
+                } else if answer == .OK {
+                    owner.status = FixtureExit.unexpectedAccept.rawValue
+                }
             }
-        } else if answer == .cancel {
-            owner.status = 0
-        } else if answer == .OK {
-            owner.status = FixtureExit.unexpectedAccept.rawValue
+            observeFixture(ProcessInfo.processInfo.systemUptime + 3, .sheet,
+                           { window.attachedSheet === panel && panel.isVisible }) {
+                FixtureStage.panelVisible.report()
+            }
         }
     }
-    _ = try until(3, .sheet) { window.attachedSheet === panel && panel.isVisible ? true : nil as Bool? }
-    FixtureStage.panelVisible.report()
     withExtendedLifetime(owner) { app.run() }
     throw Stop.result
 }
@@ -569,13 +699,15 @@ private func positiveControl(_ fixture: URL, workspace: URL) throws {
     let cases: [(String, URL?)] = [("open", input), ("open", nil), ("save", output), ("save", nil)]
     for (mode, file) in cases {
         let args = ["helper", mode, workspace.path, file?.path ?? "-"]
+        let stagePipe = Pipe()
         do {
-            try controlled(fixture, args, home: nil) { ui, window in
+            try controlled(fixture, args, home: nil, stagePipe: stagePipe) { ui, window in
                 try ui.dialog(controlMessage, window: window, path: file, saving: mode == "save")
                 try ui.close(window)
             }
         } catch let reason as Stop {
-            throw AppKitFailure(panel: mode, selection: file == nil ? "cancel" : "accept", reason: reason)
+            throw AppKitFailure(panel: mode, selection: file == nil ? "cancel" : "accept",
+                                reason: reason, stage: FixtureStage.last(stagePipe))
         }
     }
 }
@@ -678,6 +810,7 @@ do {
     try run()
 } catch let failure as AppKitFailure {
     print("appkit-\(failure.panel)-\(failure.selection)-\(failure.reason.rawValue)")
+    if let stage = failure.stage { print("fixture-stage=\(stage.rawValue)") }
     exit(1)
 } catch let failure as Stop {
     if CommandLine.arguments.dropFirst().first == "helper" {
