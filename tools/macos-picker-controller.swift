@@ -131,9 +131,20 @@ private struct UI {
 
     func attachedSheets(_ window: AXUIElement) throws -> [AXUIElement] {
         try foreground()
-        let sheets = elements(window, kAXSheetsAttribute)
+        return try sheetChildren(window)
+    }
+
+    func sheetChildren(_ parent: AXUIElement) throws -> [AXUIElement] {
+        guard let children = value(parent, kAXChildrenAttribute) as? [AXUIElement] else {
+            throw Stop.sheet
+        }
+        let sheets = try children.filter {
+            guard let role = string($0, kAXRoleAttribute) else { throw Stop.sheet }
+            try require(role != kAXWindowRole && role != "AXDialog", .sheet)
+            return role == kAXSheetRole
+        }
         try require(sheets.count <= 1 && sheets.allSatisfy {
-            string($0, kAXRoleAttribute) == kAXSheetRole && below($0, window)
+            below($0, parent)
         }, .sheet)
         return sheets
     }
@@ -314,10 +325,7 @@ private struct UI {
         if let original, let path {
             let prompt: AXUIElement = try until(6, .sheet) {
                 try samePanel(sheet, window: window)
-                let prompts = elements(sheet, kAXSheetsAttribute).filter {
-                    string($0, kAXRoleAttribute) == kAXSheetRole && below($0, sheet)
-                }
-                try require(prompts.count <= 1, .sheet)
+                let prompts = try sheetChildren(sheet)
                 guard let prompt = prompts.first else { return nil }
                 let names = try descendants(prompt).filter { string($0, kAXRoleAttribute) == kAXStaticTextRole }
                 try require(names.contains { node in
