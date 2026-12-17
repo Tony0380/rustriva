@@ -21,6 +21,73 @@ use windows::{
 };
 use wry::{WebView, WebViewExtWindows};
 
+/// A fixed diagnostic for the isolated toolbar check. Never format the error itself.
+pub fn toolbar_startup_diagnostic(error: &wry::Error) -> String {
+    use webview2_com::Error as WebView2Error;
+
+    let category = match error {
+        wry::Error::WebView2Error(WebView2Error::WindowsError(native)) => {
+            return format!(
+                "stage=toolbar category=webview2-native code=0x{:08X}",
+                native.code().0 as u32
+            );
+        }
+        wry::Error::WebView2Error(WebView2Error::CallbackError(_)) => "webview2-callback",
+        wry::Error::WebView2Error(WebView2Error::TaskCanceled) => "webview2-cancelled",
+        wry::Error::WebView2Error(WebView2Error::SendError) => "webview2-send",
+        wry::Error::WindowHandleError(_) | wry::Error::UnsupportedWindowHandle => "wry-handle",
+        wry::Error::NotMainThread => "wry-thread",
+        wry::Error::InitScriptError => "wry-script",
+        wry::Error::Io(io) => {
+            if let Some(code) = io.raw_os_error() {
+                return format!("stage=toolbar category=wry-io code={code}");
+            }
+            "wry-io"
+        }
+        _ => "wry-other",
+    };
+    format!("stage=toolbar category={category}")
+}
+
+#[cfg(test)]
+#[test]
+fn toolbar_startup_diagnostic_keeps_only_categories_and_numeric_codes() {
+    use webview2_com::Error as WebView2Error;
+    use windows::Win32::Foundation::E_ACCESSDENIED;
+
+    let cases = [
+        (
+            wry::Error::WebView2Error(E_ACCESSDENIED.into()),
+            "stage=toolbar category=webview2-native code=0x80070005",
+        ),
+        (
+            wry::Error::WebView2Error(WebView2Error::CallbackError(
+                "synthetic profile path".into(),
+            )),
+            "stage=toolbar category=webview2-callback",
+        ),
+        (
+            wry::Error::WebView2Error(WebView2Error::TaskCanceled),
+            "stage=toolbar category=webview2-cancelled",
+        ),
+        (
+            wry::Error::Io(std::io::Error::from_raw_os_error(5)),
+            "stage=toolbar category=wry-io code=5",
+        ),
+        (
+            wry::Error::Io(std::io::Error::other("synthetic profile path")),
+            "stage=toolbar category=wry-io",
+        ),
+        (
+            wry::Error::DuplicateCustomProtocol("synthetic URL".into()),
+            "stage=toolbar category=wry-other",
+        ),
+    ];
+    for (error, expected) in cases {
+        assert_eq!(toolbar_startup_diagnostic(&error), expected);
+    }
+}
+
 /// Check the actual foreground window without transferring activation.
 #[allow(unsafe_code)]
 pub fn is_foreground_window(window: isize) -> bool {

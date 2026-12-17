@@ -379,6 +379,7 @@ fn toolbar(
     html: &str,
     role: Role,
     temporary: bool,
+    startup_diagnostics: bool,
 ) -> Result<WebView, String> {
     let shell_proxy = route.clone();
     // Only the initial bundled document may load in the privileged view.
@@ -398,7 +399,17 @@ fn toolbar(
             }
         })
         .build_as_child(window)
-        .map_err(|_| "Cannot start the platform WebView.".into())
+        .map_err(|error| {
+            #[cfg(windows)]
+            if startup_diagnostics {
+                return format!(
+                    "Cannot start the platform WebView. {}",
+                    rustriva_webview2_filter::toolbar_startup_diagnostic(&error)
+                );
+            }
+            let _ = (error, startup_diagnostics);
+            "Cannot start the platform WebView.".into()
+        })
 }
 
 fn desktop(options: Options, dir: &std::path::Path, policy: Policy) -> Result<(), String> {
@@ -449,7 +460,15 @@ fn desktop(options: Options, dir: &std::path::Path, policy: Policy) -> Result<()
         generation: None,
     };
     let role = if agent { Role::Agent } else { Role::Check };
-    let toolbar = toolbar(&window, &mut context, &route, &html, role, true)?;
+    let toolbar = toolbar(
+        &window,
+        &mut context,
+        &route,
+        &html,
+        role,
+        true,
+        matches!(options.check, Some(Check::Toolbar)),
+    )?;
     let mut host = Host {
         views: HashMap::new(),
         shortcuts: HashMap::new(),

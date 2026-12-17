@@ -11,6 +11,7 @@ mod content;
 #[cfg(target_os = "macos")]
 mod focus;
 mod modes;
+mod restart;
 mod startup;
 mod workspaces;
 
@@ -35,6 +36,7 @@ pub(super) enum Scenario {
         ready: bool,
         done: bool,
         stage: Option<&'static str>,
+        witness: Option<PathBuf>,
         #[cfg(target_os = "macos")]
         focus: focus::Probe,
     },
@@ -53,6 +55,7 @@ pub(super) enum Scenario {
     },
     Restart {
         port: u16,
+        witness: [u8; 32],
         seen: HashSet<u32>,
     },
     Seed(u16),
@@ -381,30 +384,16 @@ impl Scenario {
                     .into());
                 }
             }
-            Self::Restart { port, seen } => {
+            Self::Restart { witness, seen, .. } => {
                 if text == "ready" {
-                    verify_books(&b.profiles[&2].control, *port)?;
+                    restart::verify(b, witness)?;
                     let h = b.host_mut(key)?;
-                    if h.role != Role::Regular(2) || !h.views.is_empty() {
-                        return Err(FAILED.into());
-                    }
                     h.send_state()?;
                     b.shell(target, key, "favorites")?;
+                    let id = b.hosts[&key].window_id;
+                    let control = &b.profiles[&2].control;
+                    let script = restart::projection_script(control, id)?;
                     let h = b.host_mut(key)?;
-                    let script = format!(
-                        r#"(() => {{
-                       const tabs = [...document.querySelectorAll('#tabs .choose')];
-                       const choices=document.querySelectorAll('#favorite-list .favorite-open');
-                       const ok = state.profile===2 && !state.live && state.windowId==={id}
-                         && tabs.length===({id}===1 ? 3 : 46)
-                         && tabs.at(-1).id==='tab-'+state.active
-                         && document.querySelector('#tabs .active .choose')===tabs.at(-1)
-                         && document.getElementById('favorites-dialog').open
-                         && choices.length===1 && document.querySelector('#favorite-list bdi')?.textContent==='Synthetic favorite';
-                       window.ipc.postMessage(ok?'resumed':'resume-error');
-                    }})()"#,
-                        id = h.window_id
-                    );
                     h.toolbar.evaluate_script(&script).map_err(|_| FAILED)?;
                     return Ok(Some(false));
                 }
@@ -412,6 +401,7 @@ impl Scenario {
                     return Err("Reopened desktop toolbar mismatch.".into());
                 }
                 if text == "resumed" {
+                    restart::verify(b, witness)?;
                     seen.insert(b.hosts[&key].window_id);
                     return Ok(Some(seen.len() == 2));
                 }
@@ -421,6 +411,7 @@ impl Scenario {
                 ready,
                 done,
                 stage,
+                witness,
                 #[cfg(target_os = "macos")]
                 focus,
                 ..
@@ -444,6 +435,9 @@ impl Scenario {
                 }
                 if text == "desktop-ok" && *started {
                     verify_desktop(b, target, key)?;
+                    if let Some(path) = witness {
+                        restart::write_witness(path, &b.profiles[&2].control)?;
+                    }
                     *done = true;
                     return Ok(Some(true));
                 }
@@ -694,13 +688,19 @@ fn verify(b: &Browser, port: u16) -> Result {
     Ok(())
 }
 pub(in crate::host) fn desktop_seed(port: u16) -> Result {
-    let first = checked_seed_dir()?.join("Preview-0.2");
+    let root = checked_seed_dir()?;
+    // The restart parent opts in inside its fresh scratch root. Standalone
+    // seeding, including rollback, retains the existing output and files.
+    let witness = (std::env::var(restart::WITNESS_REQUEST).as_deref() == Ok("1"))
+        .then(|| root.join(restart::WITNESS_FILE));
+    let first = root.join("Preview-0.2");
     let mut test = Scenario::Desktop {
         port,
         ready: false,
         started: false,
         done: false,
         stage: None,
+        witness,
         #[cfg(target_os = "macos")]
         focus: focus::Probe::default(),
     };
@@ -724,6 +724,7 @@ pub(in crate::host) fn desktop(port: u16) -> Result {
 fn desktop_roundtrip(dir: &Path, port: u16) -> Result {
     let output = Command::new(std::env::current_exe().map_err(|_| FAILED)?)
         .args(["--check-desktop-seed", &port.to_string()])
+        .env(restart::WITNESS_REQUEST, "1")
         .current_dir(dir)
         .stdin(Stdio::null())
         .output()
@@ -766,6 +767,8 @@ fn desktop_roundtrip(dir: &Path, port: u16) -> Result {
             "Desktop verification timed out.",
             DESKTOP_FAILURE,
             "Cannot attach browser keyboard controls.",
+            "Desktop seed windows changed.",
+            "Desktop seed workspace order or metadata changed.",
         ] {
             if errors.contains(code) {
                 return Err(code.into());
@@ -779,6 +782,7 @@ fn desktop_roundtrip(dir: &Path, port: u16) -> Result {
     }
     let mut test = Scenario::Restart {
         port,
+        witness: restart::read_witness(&dir.join(restart::WITNESS_FILE))?,
         seen: HashSet::new(),
     };
     super::run(first.clone(), 2, &mut test)?;
@@ -795,38 +799,6 @@ fn desktop_roundtrip(dir: &Path, port: u16) -> Result {
         || favorites.entries[0].url != format!("http://127.0.0.1:{port}/favorite")
     {
         return Err("Favorite edits did not persist.".into());
-    }
-    Ok(())
-}
-
-fn verify_books(control: &Desktop, port: u16) -> Result {
-    let [(1, a), (2, b)] = control.windows() else {
-        return Err(FAILED.into());
-    };
-    let [original] = a.layouts.as_slice() else {
-        return Err(FAILED.into());
-    };
-    let [_, studio] = b.layouts.as_slice() else {
-        return Err(FAILED.into());
-    };
-    let expected = format!("http://127.0.0.1:{port}/favorite");
-    if control.active() != 2
-        || b.active != 1
-        || original.tabs.len() != 3
-        || original.selected != 2
-        || original.tabs[1..]
-            .iter()
-            .any(|t| t.address.as_ref() != Some(&expected))
-        || original.tabs[1].id == original.tabs[2].id
-        || studio.name != "Studio"
-        || studio.tabs.len() != 46
-        || !studio.tabs[0].pinned
-        || studio.selected != 45
-        || studio.groups.len() != 1
-        || studio.groups[0].name != "Study"
-        || studio.tabs[1].group != Some(studio.groups[0].id)
-    {
-        return Err("Workspace projection and selection changed.".into());
     }
     Ok(())
 }
@@ -884,5 +856,10 @@ fn verify_desktop(b: &mut Browser, t: &Target, a: u64) -> Result {
     if b.key(2, 2).is_none() || b.key(2, 2) == Some(z) {
         return Err("Closed window not recreated.".into());
     }
-    verify_books(&b.profiles[&2].control, b.test_port.ok_or(FAILED)?)
+    let control = &b.profiles[&2].control;
+    restart::verify_seed(
+        control.active(),
+        control.windows(),
+        b.test_port.ok_or(FAILED)?,
+    )
 }

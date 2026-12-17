@@ -354,7 +354,15 @@ impl Browser {
         #[cfg(windows)]
         set_window_icons(&window, window.scale_factor());
         let mut context = WebContext::new(Some(dir.join("WebView")));
-        let toolbar = toolbar(&window, &mut context, &route, &self.html, role, disposable)?;
+        let toolbar = toolbar(
+            &window,
+            &mut context,
+            &route,
+            &self.html,
+            role,
+            disposable,
+            false,
+        )?;
         let access = match self.test_port {
             Some(port) => Access::Agent([format!("http://127.0.0.1:{port}")].into()),
             None => Access::Regular,
