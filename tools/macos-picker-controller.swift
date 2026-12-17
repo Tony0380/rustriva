@@ -9,10 +9,37 @@ private enum Stop: String, Error {
     case isolation, launch, window, sheet, control, timeout, action, result, cleanup
     case identity
     case processExited = "process-exited"
+    case fixtureSignal = "fixture-signal"
     case foregroundLost = "foreground-lost"
     case initialActivation = "initial-activation"
     case initialForeground = "initial-foreground"
     case collisionUnverified = "collision-unverified"
+}
+
+private enum FixtureExit: Int32 {
+    case selection = 64
+    case aqua
+    case window
+    case activation
+    case result
+
+    var reason: Stop {
+        switch self {
+        case .selection, .result: return .result
+        case .aqua: return .aquaUnavailable
+        case .window: return .window
+        case .activation: return .initialActivation
+        }
+    }
+
+    init(_ reason: Stop) {
+        switch reason {
+        case .aquaUnavailable: self = .aqua
+        case .window: self = .window
+        case .initialActivation: self = .activation
+        default: self = .result
+        }
+    }
 }
 
 private struct AppKitFailure: Error {
@@ -110,13 +137,23 @@ private struct UI {
     let process: Process
     let executable: URL
     let app: AXUIElement
+    let fixture: Bool
 
     var pid: pid_t { process.processIdentifier }
 
+    func exitFailure() -> Stop {
+        if fixture {
+            if process.terminationReason == .uncaughtSignal { return .fixtureSignal }
+            if let event = FixtureExit(rawValue: process.terminationStatus) { return event.reason }
+        }
+        return .processExited
+    }
+
     func runningApp() throws -> NSRunningApplication? {
-        try require(process.isRunning, .processExited)
-        guard let running = NSRunningApplication(processIdentifier: pid) else { return nil }
-        try require(running.executableURL?.resolvingSymlinksInPath() == executable, .identity)
+        if !process.isRunning { throw exitFailure() }
+        guard let running = NSRunningApplication(processIdentifier: pid),
+              let image = running.executableURL else { return nil }
+        try require(image.resolvingSymlinksInPath() == executable, .identity)
         return running
     }
 
@@ -372,7 +409,9 @@ private struct UI {
 
     func finished() throws {
         _ = try until(6, .timeout) { process.isRunning ? nil as Bool? : true }
-        try require(process.terminationReason == .exit && process.terminationStatus == 0, .result)
+        guard process.terminationReason == .exit && process.terminationStatus == 0 else {
+            throw exitFailure()
+        }
     }
 }
 
@@ -403,7 +442,7 @@ private func controlled(_ executable: URL, _ args: [String], home: String?,
     }
     let app = AXUIElementCreateApplication(child.processIdentifier)
     try require(AXUIElementSetMessagingTimeout(app, 1) == .success, .action)
-    let ui = UI(process: child, executable: executable, app: app)
+    let ui = UI(process: child, executable: executable, app: app, fixture: home == nil)
     let running: NSRunningApplication = try until(6, .launch) {
         guard let app = try ui.runningApp(), app.isFinishedLaunching else { return nil }
         return app
@@ -429,14 +468,16 @@ private func controlled(_ executable: URL, _ args: [String], home: String?,
 private let controlMessage = "Rustriva native picker control"
 
 private final class FixtureWindow: NSObject, NSWindowDelegate {
-    var status: Int32 = 1
+    var status = FixtureExit.selection.rawValue
 
     func windowWillClose(_ notification: Notification) { exit(status) }
 }
 
 private func helper(_ mode: String, expecting: URL?, folder: URL) throws {
     let app = NSApplication.shared
-    try require(app.setActivationPolicy(.regular), .initialActivation)
+    if app.activationPolicy() != .regular {
+        try require(app.setActivationPolicy(.regular), .initialActivation)
+    }
     app.finishLaunching()
     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 240),
                           styleMask: [.titled, .closable], backing: .buffered, defer: false)
@@ -444,7 +485,7 @@ private func helper(_ mode: String, expecting: URL?, folder: URL) throws {
     window.center()
     window.makeKeyAndOrderFront(nil)
     try aqua()
-    try require(window.isVisible && !window.isMiniaturized, .window)
+    _ = try until(3, .window) { window.isVisible && !window.isMiniaturized ? true : nil as Bool? }
     app.activate()
     let owner = FixtureWindow()
     window.delegate = owner
@@ -456,7 +497,7 @@ private func helper(_ mode: String, expecting: URL?, folder: URL) throws {
         let correct = expecting.map {
             answer == .OK && panel.url?.standardizedFileURL == $0.standardizedFileURL
         } ?? (answer == .cancel)
-        owner.status = correct ? 0 : 1
+        owner.status = correct ? 0 : FixtureExit.selection.rawValue
     }
     withExtendedLifetime(owner) { app.run() }
     throw Stop.result
@@ -579,6 +620,9 @@ do {
     print("appkit-\(failure.panel)-\(failure.selection)-\(failure.reason.rawValue)")
     exit(1)
 } catch let failure as Stop {
+    if CommandLine.arguments.dropFirst().first == "helper" {
+        exit(FixtureExit(failure).rawValue)
+    }
     print(failure.rawValue)
     exit([Stop.aquaUnavailable, .accessibilityUnavailable, .targetedInputUnavailable].contains(failure) ? 77 : 1)
 } catch {

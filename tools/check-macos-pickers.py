@@ -23,7 +23,7 @@ CONTROLLER = "tools/macos-picker-controller.swift"
 BLOCKED = {"aqua-unavailable", "accessibility-unavailable", "targeted-input-unavailable"}
 FAILURES = {"isolation", "launch", "foreground-lost", "window", "sheet", "control",
             "timeout", "action", "result", "cleanup", "identity", "initial-activation",
-            "initial-foreground", "process-exited", "collision-unverified", *BLOCKED}
+            "initial-foreground", "process-exited", "fixture-signal", "collision-unverified", *BLOCKED}
 APPKIT_FAILURES = {f"appkit-{panel}-{choice}-{reason}" for panel in ("open", "save")
                    for choice in ("accept", "cancel") for reason in FAILURES}
 LOCALES = ("en", "it")
