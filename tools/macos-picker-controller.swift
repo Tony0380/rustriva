@@ -28,6 +28,7 @@ private enum Stop: String, Error {
     case initialKeyWindow = "initial-key-window"
     case panelAuthorization = "panel-authorization"
     case panelForegroundLost = "panel-foreground-lost"
+    case fixtureCloseHandshake = "fixture-close-handshake"
     case collisionUnverified = "collision-unverified"
 }
 
@@ -45,6 +46,7 @@ private enum FixtureExit: Int32 {
     case authorization
     case openingForeground
     case lostForeground
+    case closeHandshake
 
     var reason: Stop {
         switch self {
@@ -61,6 +63,7 @@ private enum FixtureExit: Int32 {
         case .authorization: return .panelAuthorization
         case .openingForeground: return .panelForegroundLost
         case .lostForeground: return .foregroundLost
+        case .closeHandshake: return .fixtureCloseHandshake
         }
     }
 
@@ -75,6 +78,7 @@ private enum FixtureExit: Int32 {
         case .panelAuthorization: self = .authorization
         case .panelForegroundLost: self = .openingForeground
         case .foregroundLost: self = .lostForeground
+        case .fixtureCloseHandshake: self = .closeHandshake
         default: self = .result
         }
     }
@@ -86,6 +90,8 @@ private enum FixtureStage: String, CaseIterable {
     case keyWindowReady = "key-window-ready"
     case panelRequested = "panel-requested"
     case panelVisible = "panel-visible"
+    case panelResponded = "panel-responded"
+    case windowClosed = "window-closed"
 
     func report() {
         FileHandle.standardOutput.write(Data((rawValue + "\n").utf8))
@@ -121,6 +127,22 @@ private enum PickerStage: String {
     case fileSelection = "file-selection"
     case finalButton = "final-button"
     case panelDismissal = "panel-dismissal"
+    case closeWindow = "close-window"
+}
+
+private enum CloseAXResult: String {
+    case success, unavailable, unsupported, denied, failed, other
+
+    init(_ result: AXError) {
+        switch result {
+        case .success: self = .success
+        case .cannotComplete, .invalidUIElement: self = .unavailable
+        case .actionUnsupported, .notImplemented: self = .unsupported
+        case .apiDisabled: self = .denied
+        case .failure: self = .failed
+        default: self = .other
+        }
+    }
 }
 
 private struct PickerObservation {
@@ -128,8 +150,12 @@ private struct PickerObservation {
     let role: String
     let scope: String
     let count: Int
+    let ax: CloseAXResult?
 
-    var status: String { "picker-stage=\(stage.rawValue) role=\(role) scope=\(scope) count=\(count)" }
+    var status: String {
+        "picker-stage=\(stage.rawValue) role=\(role) scope=\(scope) count=\(count)"
+            + (ax.map { " ax=\($0.rawValue)" } ?? "")
+    }
 }
 
 private struct PickerFailure: Error {
@@ -512,10 +538,11 @@ private final class UI {
     }
 
     private func observePicker(_ stage: PickerStage, _ element: AXUIElement?,
-                               in sheet: AXUIElement, count: Int) {
+                               in sheet: AXUIElement, count: Int, ax: CloseAXResult? = nil) {
         let role: String
         switch element.flatMap({ string($0, kAXRoleAttribute) }) {
         case "AXSheet": role = "sheet"
+        case "AXWindow": role = "window"
         case "AXPopover", "AXDialog": role = "overlay"
         case "AXTextField": role = "text-field"
         case "AXComboBox": role = "combo-box"
@@ -529,7 +556,7 @@ private final class UI {
         default: role = "other"
         }
         let scope = element.map { below($0, sheet) ? "owned" : "outside" } ?? "absent"
-        pickerObservation = PickerObservation(stage: stage, role: role, scope: scope, count: min(2, count))
+        pickerObservation = PickerObservation(stage: stage, role: role, scope: scope, count: min(2, count), ax: ax)
     }
 
     func send(_ key: CGKeyCode, flags: CGEventFlags = [], focused: AXUIElement,
@@ -848,6 +875,35 @@ private final class UI {
         try finished()
     }
 
+    func closeFixture(_ window: AXUIElement, gate: URL) throws {
+        observePicker(.closeWindow, window, in: window, count: 1)
+        _ = try until(5, .fixtureCloseHandshake) {
+            try focusedWindow(window)
+            return try hasPanelGate(gate.appendingPathComponent("panel-responded")) ? true : nil as Bool?
+        }
+        try require(attachedSheets(window).isEmpty, .sheet)
+        let control = reference(window, kAXCloseButtonAttribute)
+        observePicker(.closeWindow, control, in: window, count: control == nil ? 0 : 1)
+        guard let control, below(control, window), string(control, kAXRoleAttribute) == kAXButtonRole,
+              value(control, kAXEnabledAttribute) as? Bool == true else { throw Stop.window }
+        try markPanelGate(gate.appendingPathComponent("close-requested"))
+        try focusedWindow(window)
+        let action = CloseAXResult(AXUIElementPerformAction(control, kAXPressAction as CFString))
+        // The returned code remains readable even if AppKit invalidated the AX element.
+        pickerObservation = PickerObservation(stage: .closeWindow, role: "button", scope: "owned",
+                                              count: 1, ax: action)
+        try require(action == .success, .action)
+        _ = try until(5, .fixtureCloseHandshake) {
+            // The acknowledged Close can remove the app from foreground. Retained
+            // process identity and the delegate's private close marker are still required.
+            guard try runningApp() != nil else { throw Stop.launch }
+            return try hasPanelGate(gate.appendingPathComponent("window-closed")) ? true : nil as Bool?
+        }
+        try markPanelGate(gate.appendingPathComponent("finish"))
+        try finished()
+        pickerObservation = nil
+    }
+
     func finished() throws {
         _ = try until(6, .timeout) { process.isRunning ? nil as Bool? : true }
         guard process.terminationReason == .exit && process.terminationStatus == 0 else {
@@ -922,8 +978,9 @@ private final class FixtureWindow: NSObject, NSWindowDelegate {
     var status = FixtureExit.result.rawValue
     var windowKey = false
     var panelAttached = false
+    var windowClosed = false
 
-    func windowWillClose(_ notification: Notification) { exit(status) }
+    func windowWillClose(_ notification: Notification) { windowClosed = true }
 }
 
 private func observeFixture(_ deadline: TimeInterval, _ error: FixtureExit,
@@ -948,6 +1005,7 @@ private func helper(_ mode: String, expecting: URL?, folder: URL, gate: URL) thr
     app.finishLaunching()
     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 240),
                           styleMask: [.titled, .closable], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
     window.title = controlMessage
     window.center()
     let owner = FixtureWindow()
@@ -961,6 +1019,32 @@ private func helper(_ mode: String, expecting: URL?, folder: URL, gate: URL) thr
     }
     func keyWindow() -> Bool {
         window.isVisible && !window.isMiniaturized && window.isKeyWindow && app.keyWindow === window
+    }
+    var acknowledged = false
+    func markClose(_ name: String, stage: FixtureStage) {
+        do { try markPanelGate(gate.appendingPathComponent(name)) }
+        catch { exit(FixtureExit.closeHandshake.rawValue) }
+        stage.report()
+    }
+    func awaitClose() {
+        observeFixture(ProcessInfo.processInfo.systemUptime + 6, .closeHandshake, { owner.windowClosed }) {
+            guard (try? hasPanelGate(gate.appendingPathComponent("close-requested"))) == true else {
+                exit(FixtureExit.closeHandshake.rawValue)
+            }
+            markClose("window-closed", stage: .windowClosed)
+            observeFixture(ProcessInfo.processInfo.systemUptime + 5, .closeHandshake, {
+                (try? hasPanelGate(gate.appendingPathComponent("finish"))) == true
+            }) {
+                guard let wake = NSEvent.otherEvent(with: .applicationDefined, location: .zero,
+                                                    modifierFlags: [], timestamp: 0, windowNumber: 0,
+                                                    context: nil, subtype: 0, data1: 0, data2: 0) else {
+                    exit(FixtureExit.closeHandshake.rawValue)
+                }
+                acknowledged = true
+                app.stop(nil)
+                app.postEvent(wake, atStart: false)
+            }
+        }
     }
     func openPanel() {
         do { try aqua() } catch { exit(FixtureExit.aqua.rawValue) }
@@ -981,6 +1065,9 @@ private func helper(_ mode: String, expecting: URL?, folder: URL, gate: URL) thr
             } else if answer == .OK {
                 owner.status = FixtureExit.unexpectedAccept.rawValue
             }
+            guard owner.panelAttached && !owner.windowClosed else { exit(FixtureExit.closeHandshake.rawValue) }
+            markClose("panel-responded", stage: .panelResponded)
+            awaitClose()
         }
         observeFixture(ProcessInfo.processInfo.systemUptime + 3, .sheet, {
             guard frontmost() else { exit(FixtureExit.openingForeground.rawValue) }
@@ -1009,6 +1096,7 @@ private func helper(_ mode: String, expecting: URL?, folder: URL, gate: URL) thr
             observeFixture(ProcessInfo.processInfo.systemUptime + 12, .foreground, frontmost) {
                 _ = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification,
                                                            object: app, queue: .main) { _ in
+                    if owner.windowClosed { return }
                     let reason: FixtureExit = owner.windowKey && !owner.panelAttached
                         ? .openingForeground : .lostForeground
                     exit(reason.rawValue)
@@ -1025,8 +1113,9 @@ private func helper(_ mode: String, expecting: URL?, folder: URL, gate: URL) thr
             }
         }
     }
-    withExtendedLifetime(owner) { app.run() }
-    throw Stop.result
+    withExtendedLifetime((window, panel, owner)) { app.run() }
+    guard acknowledged && owner.windowClosed else { throw Stop.fixtureCloseHandshake }
+    exit(owner.status)
 }
 
 private func positiveControl(_ fixture: URL, workspace: URL) throws {
@@ -1043,7 +1132,7 @@ private func positiveControl(_ fixture: URL, workspace: URL) throws {
         do {
             try controlled(fixture, args, home: nil, stagePipe: stagePipe, panelGate: gate) { ui, window in
                 try ui.dialog(controlMessage, window: window, path: file, saving: mode == "save")
-                try ui.close(window)
+                try ui.closeFixture(window, gate: gate)
             }
         } catch let reason as Stop {
             throw AppKitFailure(panel: mode, selection: selection, reason: reason,

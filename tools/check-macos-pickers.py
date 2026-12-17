@@ -23,7 +23,7 @@ CONTROLLER = "tools/macos-picker-controller.swift"
 BLOCKED = {"aqua-unavailable", "accessibility-unavailable", "targeted-input-unavailable"}
 FAILURES = {"isolation", "launch", "foreground-lost", "window", "sheet", "control",
             "timeout", "action", "result", "cleanup", "initial-activation", "initial-foreground",
-            "initial-key-window", "panel-authorization", "panel-foreground-lost",
+            "initial-key-window", "panel-authorization", "panel-foreground-lost", "fixture-close-handshake",
             "native-process-unavailable", "native-executable-unavailable", "native-executable-mismatch",
             "native-creation-changed", "app-not-registered", "app-executable-unavailable",
             "app-executable-mismatch", "app-launch-date-lost", "app-launch-date-changed",
@@ -33,14 +33,15 @@ FAILURES = {"isolation", "launch", "foreground-lost", "window", "sheet", "contro
 APPKIT_FAILURES = {f"appkit-{panel}-{choice}-{reason}" for panel in ("open", "save")
                    for choice in ("accept", "cancel") for reason in FAILURES}
 APPKIT_STAGES = {"fixture-stage=started", "fixture-stage=window-ready",
-                 "fixture-stage=key-window-ready", "fixture-stage=panel-requested", "fixture-stage=panel-visible"}
+                 "fixture-stage=key-window-ready", "fixture-stage=panel-requested", "fixture-stage=panel-visible",
+                 "fixture-stage=panel-responded", "fixture-stage=window-closed"}
 APPKIT_CASES = ("open-cancel", "save-cancel", "open-accept", "save-accept")
 APPKIT_PROGRESS = tuple(f"appkit-{case}-complete" for case in APPKIT_CASES)
 PICKER_OBSERVATION = re.compile(
     r"picker-stage=(initial-focus|folder-shortcut|folder-selector|folder-confirm|folder-location|"
-    r"file-selection|final-button|panel-dismissal) "
-    r"role=(absent|sheet|overlay|text-field|combo-box|row|cell|item|button|list|path|other) "
-    r"scope=(absent|owned|outside) count=[012]"
+    r"file-selection|final-button|panel-dismissal|close-window) "
+    r"role=(absent|sheet|window|overlay|text-field|combo-box|row|cell|item|button|list|path|other) "
+    r"scope=(absent|owned|outside) count=[012](?: ax=(success|unavailable|unsupported|denied|failed|other))?"
 )
 LOCALES = ("en", "it")
 BODY = "Rustriva native picker: café.\n".encode()
@@ -118,12 +119,20 @@ def controller_action(exe, expected, *args):
                               or not category.startswith(f"appkit-{APPKIT_CASES[len(completed)]}-")):
                 raise Failure("controller-process")
             stage = [details.pop(0)] if details and details[0] in APPKIT_STAGES else []
-            if not details or (len(details) == 1 and PICKER_OBSERVATION.fullmatch(details[0])):
+            if picker_details(details):
                 raise Failure(" ".join([category, *stage, *details, *completed]))
         if args[0] == "regular" and category in FAILURES:
-            if not details or (len(details) == 1 and PICKER_OBSERVATION.fullmatch(details[0])):
+            if picker_details(details):
                 raise Failure(" ".join(lines))
     raise Failure("controller-process")
+
+
+def picker_details(details):
+    if not details:
+        return True
+    observation = PICKER_OBSERVATION.fullmatch(details[0])
+    return (len(details) == 1 and observation is not None
+            and (observation[4] is None or observation[1] == "close-window"))
 
 
 def appkit_fixture(controller, work):

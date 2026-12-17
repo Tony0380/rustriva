@@ -134,6 +134,25 @@ class CapabilityTests(unittest.TestCase):
                 with self.assertRaisesRegex(pickers.Failure, "^controller-process$"):
                     pickers.controller_action("compiled", "appkit-control-complete", "control")
 
+    def test_close_distinguishes_ax_failure_and_exit_after_acknowledgement(self):
+        complete = "appkit-control-complete"
+        for reason, stage, ax in (
+                ("action", "panel-responded", "unavailable"),
+                ("fixture-close-handshake", "window-closed", "success"),
+                ("unexpected-fixture-accept", "window-closed", "success")):
+            label = f"appkit-open-cancel-{reason}"
+            observation = f"picker-stage=close-window role=button scope=owned count=1 ax={ax}"
+            output = f"{label}\nfixture-stage={stage}\n{observation}"
+            with self.subTest(reason=reason), patch.object(pickers, "command", return_value=process(1, output)):
+                with self.assertRaisesRegex(pickers.Failure, "^" + output.replace("\n", " ") + "$"):
+                    pickers.controller_action("compiled", complete, "control")
+        for invalid in ("picker-stage=final-button role=button scope=owned count=1 ax=unavailable",
+                        "picker-stage=close-window role=button scope=owned count=1 ax=some-raw-error"):
+            output = "appkit-open-cancel-action\nfixture-stage=panel-responded\n" + invalid
+            with patch.object(pickers, "command", return_value=process(1, output)):
+                with self.assertRaisesRegex(pickers.Failure, "^controller-process$"):
+                    pickers.controller_action("compiled", complete, "control")
+
 
 class TrafficTests(unittest.TestCase):
     def test_anonymous_worker_and_wrong_traffic(self):
